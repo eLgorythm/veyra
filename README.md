@@ -197,9 +197,9 @@ for the default build; external crates are pure Rust. The `real-text`
 feature fetches fontdb/rustybuzz once from crates.io.
 
 ```sh
-git clone <repository-url> veyra
+git clone https://github.com/eLgorythm/veyra.git
 cd veyra
-cargo build --offline          # debug build (use --release for release)
+cargo build                    # debug build (use --release for release; --offline works with a warm cargo cache)
 cargo test                     # unit + integration tests
 ```
 
