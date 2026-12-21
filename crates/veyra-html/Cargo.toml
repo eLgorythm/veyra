@@ -1,0 +1,9 @@
+[package]
+name = "veyra-html"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Veyra Core HTML parser: hand-written WHATWG-inspired tokenizer and tree builder"
+
+[dependencies]
+veyra-dom = { path = "../veyra-dom" }
