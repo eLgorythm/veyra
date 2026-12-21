@@ -1,0 +1,1770 @@
+[
+  {
+    "feature": "Accessibility tree (M153)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap5-logs-v/reg-playwright-ax-tree.mjs.log",
+    "since": "M153",
+    "status": "VERIFIED",
+    "test": "playwright-ax-tree.mjs"
+  },
+  {
+    "feature": "Auth (Basic + Digest)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates `puppeteer-network-auth-bidi.mjs`, `raw-network-auth-bidi.mjs`"
+  },
+  {
+    "feature": "BiDi `browser.createUserContext` (context isolation)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates M42"
+  },
+  {
+    "feature": "BiDi `browsingContext.locateNodes` (CSS + innerText + XPath + accessibility)",
+    "last_result": "",
+    "last_run": "",
+    "since": "M164",
+    "status": "VERIFIED",
+    "test": "raw-bidi-locate-nodes.mjs (12/12), puppeteer-locate-nodes-accessibility-bidi.mjs (2/2)"
+  },
+  {
+    "feature": "BiDi `input.performActions` / `releaseActions`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 M67 scripts"
+  },
+  {
+    "feature": "BiDi `input.setFiles`",
+    "last_result": "PASS",
+    "last_run": "m195-logs-v/gate-puppeteer-bidi1.log",
+    "since": "M195",
+    "status": "VERIFIED",
+    "test": "puppeteer-file-upload-bidi.mjs (3/3)"
+  },
+  {
+    "feature": "BiDi `network.addDataCollector`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "NOT_IMPLEMENTED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "BiDi `script.addPreloadScript` (+ `sandbox`)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/raw.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-preload-contexts-bidi.mjs`"
+  },
+  {
+    "feature": "BiDi `script.evaluate` / `callFunction` (+ `awaitPromise`)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 BiDi scripts"
+  },
+  {
+    "feature": "BiDi `script.getRealms` / `script.createRealm`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/raw.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`raw-create-realm-bidi.mjs`"
+  },
+  {
+    "feature": "BiDi `storage.*` cookies",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates M42"
+  },
+  {
+    "feature": "BiDi `userContext` on create / navigation / network / realm payloads (M155)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap6-logs-v/reg-bidi-puppeteer-user-context.mjs.log",
+    "since": "M155",
+    "status": "VERIFIED",
+    "test": "puppeteer-user-context.mjs"
+  },
+  {
+    "feature": "BiDi navigation + `traverseHistory`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 BiDi scripts"
+  },
+  {
+    "feature": "BiDi network events + `network.getData`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates M59/M65"
+  },
+  {
+    "feature": "BiDi network interception (both phases)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates `raw-network-intercept-bidi.mjs`, `puppeteer-network-intercept-bidi.mjs`"
+  },
+  {
+    "feature": "BiDi sandbox realms (runtime-per-sandbox)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/testcap-sandbox-realms.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-sandbox-realms-bidi.mjs`"
+  },
+  {
+    "feature": "BiDi server + session management",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 BiDi scripts"
+  },
+  {
+    "feature": "CDP Accessibility domain (M153)",
+    "last_result": "",
+    "last_run": "",
+    "since": "M153",
+    "status": "IMPLEMENTED",
+    "test": "playwright-ax-tree.mjs"
+  },
+  {
+    "feature": "CDP DOM domain",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 CDP DOM scripts"
+  },
+  {
+    "feature": "CDP `Emulation.*`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/cdp-emulation-media.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "cdp-emulation-media.mjs"
+  },
+  {
+    "feature": "CDP `Emulation.setTimezoneOverride` (M147, CDP-surface)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap4-logs-v/reg-playwright-timezone-cdp.mjs.log",
+    "since": "M147",
+    "status": "VERIFIED",
+    "test": "playwright-timezone-cdp.mjs"
+  },
+  {
+    "feature": "CDP `Page.addScriptToEvaluateOnNewDocument`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 scripts"
+  },
+  {
+    "feature": "CDP `Page.captureScreenshot` (+ clip)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 screenshot scripts"
+  },
+  {
+    "feature": "CDP `Page.createIsolatedWorld`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/cdp-create-isolated-world.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "cdp-create-isolated-world.mjs"
+  },
+  {
+    "feature": "CDP `Page.getLayoutMetrics`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 M25 scripts"
+  },
+  {
+    "feature": "CDP `Runtime.evaluate` / `callFunctionOn` (+ `returnByValue`)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 CDP scripts"
+  },
+  {
+    "feature": "CDP `Storage.*` cookies",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 M42 scripts"
+  },
+  {
+    "feature": "CDP `Target.attachToBrowserTarget` (M148, CDP-surface)",
+    "last_result": "",
+    "last_run": "",
+    "since": "M148",
+    "status": "IMPLEMENTED",
+    "test": "playwright-target-attach-browser.mjs"
+  },
+  {
+    "feature": "CDP auth stage: `Fetch.authRequired` + `Fetch.continueWithAuth` (M146, CDP-surface)",
+    "last_result": "",
+    "last_run": "",
+    "since": "M146",
+    "status": "IMPLEMENTED",
+    "test": "playwright-network-auth.mjs (8/8)"
+  },
+  {
+    "feature": "CDP cross-driver sandbox read (BiDi sandbox \u2192 CDP read)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "BLOCKED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "CDP input (mouse/touch/keyboard)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 3 CDP input scripts"
+  },
+  {
+    "feature": "CDP navigation + history",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 CDP scripts"
+  },
+  {
+    "feature": "CDP network events + `Network.getResponseBody`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 M39 scripts"
+  },
+  {
+    "feature": "CDP server + session/target management",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate 1 CDP scripts"
+  },
+  {
+    "feature": "CLI (`veyra devtools` / `bidi` / `both` / `fuzz` / `bench`)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`veyra fuzz --iterations 2000 --seed 42`"
+  },
+  {
+    "feature": "CORS",
+    "last_result": "",
+    "last_run": "",
+    "since": "M138",
+    "status": "IMPLEMENTED",
+    "test": "puppeteer-credentials-bidi.mjs (9/9), playwright-credentials.mjs (9/9), puppeteer-cross-origin-modules-bidi.mjs (19/19)"
+  },
+  {
+    "feature": "CSS parser (stylesheet + declaration list)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-css`"
+  },
+  {
+    "feature": "CSS tokenizer",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-css`"
+  },
+  {
+    "feature": "Canvas 2D",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate `puppeteer-canvas-bidi`"
+  },
+  {
+    "feature": "Cascade",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-css-cascade.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-css-cascade.mjs"
+  },
+  {
+    "feature": "Combined CDP+BiDi server (`veyra both`) (M122)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap2-logs-v/reg-bidi-puppeteer-combined-bidi-cdp.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-combined-bidi-cdp.mjs` (13/13)"
+  },
+  {
+    "feature": "Combined-mode pause arbitration (M165)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m165-logs/reg-bidi-puppeteer-combined-pause-arbitration-bidi.mjs.log",
+    "since": "M165",
+    "status": "VERIFIED",
+    "test": "puppeteer-combined-pause-arbitration-bidi.mjs (10/10)"
+  },
+  {
+    "feature": "Compositor (software)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-compositor`; `playwright-paint-pixels.mjs` (3/3) + `puppeteer-paint-pixels-bidi.mjs` (3/3)"
+  },
+  {
+    "feature": "Concurrent subresource fetch (cap 6)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-fetch-cap.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-fetch-cap.mjs"
+  },
+  {
+    "feature": "Cookies (jar, partitioned per context)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates `puppeteer-network-auth-bidi.mjs`, `raw-network-auth-bidi.mjs`"
+  },
+  {
+    "feature": "Credentials channel for `fetch()` / XHR (M140)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-credentials-bidi.mjs.log",
+    "since": "M140",
+    "status": "VERIFIED",
+    "test": "puppeteer-credentials-bidi.mjs (9/9), playwright-credentials.mjs (9/9)"
+  },
+  {
+    "feature": "Cross-realm handle honesty",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/testcap-sandbox-realms.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-sandbox-realms-bidi.mjs` \u00a7(5)"
+  },
+  {
+    "feature": "Custom properties (`--*`)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-css-var.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-css-var.mjs"
+  },
+  {
+    "feature": "DOM integration (`install_globals`)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Battery"
+  },
+  {
+    "feature": "DOM serialization (`outerHTML`/`innerHTML`)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps7-build-logs-v/reg-playwright-outer-html.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`cargo test -p veyra-dom`; gates `playwright-outer-html.mjs` + twin (re-run 7 T-12)"
+  },
+  {
+    "feature": "DOM serialization via `page.content()` (M129)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-page-content-bidi.mjs.log",
+    "since": "M129",
+    "status": "VERIFIED",
+    "test": "puppeteer-page-content-bidi.mjs (7/7), playwright-page-content.mjs (7/7)"
+  },
+  {
+    "feature": "Document creation",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-dom`"
+  },
+  {
+    "feature": "Document loading",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/smoke-table.md",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Battery + probe runs"
+  },
+  {
+    "feature": "ES module identity per realm (M118)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap2-logs-v/reg-bidi-puppeteer-module-identity-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-module-identity-bidi.mjs` (5/5)"
+  },
+  {
+    "feature": "ES modules",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-js` (12 M142 tests); M10 Test262 subset 581/582; gates `puppeteer-cross-origin-modules-bidi.mjs` (19/19), `playwright-cross-origin-modules.mjs` (18/18)"
+  },
+  {
+    "feature": "Element creation",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-dom`"
+  },
+  {
+    "feature": "Event propagation (capture/target/bubble)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps8-build-logs-v/reg-playwright-event-propagation.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`cargo test -p veyra-dom`; gates `cdp-dispatch-event.mjs`, `playwright-event-propagation.mjs` + twin (re-run 7 T-13)"
+  },
+  {
+    "feature": "Form submission (GET/POST, `submit` event, Enter)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates `playwright-form.mjs`, `puppeteer-form-bidi.mjs`"
+  },
+  {
+    "feature": "Fuzzing (HTML/CSS/layout/paint/JS/net/resource/image/composite)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Battery `fuzz.log`"
+  },
+  {
+    "feature": "GlobalEventHandlers (`on*` IDL attributes)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates `puppeteer-event-handlers-bidi.mjs`, `testcap-sandbox-deferred-handlers-bidi.mjs`"
+  },
+  {
+    "feature": "HTML tokenization",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-html`"
+  },
+  {
+    "feature": "HTTP cache (memory) + `setCacheBehavior`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates `puppeteer-network-cache-bidi.mjs`, `raw-network-cache-bidi.mjs`"
+  },
+  {
+    "feature": "HTTP(S) requests (hyper + rustls)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/smoke-table.md",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`cargo test -p veyra-net`"
+  },
+  {
+    "feature": "HTTP/3, proxy",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "NOT_IMPLEMENTED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "History API (`back/forward/go/pushState/replaceState`)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps8-build-logs-v/jscompat-cdp.err",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-history-js.mjs`, `puppeteer-traverse-history-bidi.mjs`"
+  },
+  {
+    "feature": "Image decoding (PNG/JPEG/GIF/WebP)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-img-decode.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-img-decode.mjs"
+  },
+  {
+    "feature": "Import maps",
+    "last_result": "",
+    "last_run": "",
+    "since": "M136",
+    "status": "IMPLEMENTED",
+    "test": "puppeteer-import-maps-bidi.mjs (8/8), playwright-import-maps.mjs (8/8); scopes (M173): puppeteer-import-map-scopes-bidi.mjs (15/15 discriminating, 18/18 total)"
+  },
+  {
+    "feature": "Inheritance",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-css-cascade.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-css-cascade.mjs"
+  },
+  {
+    "feature": "Inline `on*` from sandbox \u2192 main, SYNC (merged walk, M121)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap2-logs-v/reg-bidi-testcap-sandbox-deferred-handlers-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "NEW `testcap-sandbox-deferred-handlers-bidi.mjs` (\u00a73.5.7, rewritten M121)"
+  },
+  {
+    "feature": "Inline style (`style` attribute)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate `puppeteer-element-style-bidi`"
+  },
+  {
+    "feature": "Keep-alive pool reuse after idle (M123)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-stale-keepalive-bidi.mjs.log",
+    "since": "M123",
+    "status": "VERIFIED",
+    "test": "puppeteer-stale-keepalive-bidi.mjs (8/8); autocompat-stale-keepalive.mjs (7/7 both paths)"
+  },
+  {
+    "feature": "Layout (block/inline/flex/grid)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-flex-grid.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-flex-grid.mjs"
+  },
+  {
+    "feature": "Live `HTMLCollection` / `NodeList` (M158)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap6-logs-v/reg-playwright-live-collections.mjs.log",
+    "since": "M158",
+    "status": "VERIFIED",
+    "test": "playwright-live-collections.mjs"
+  },
+  {
+    "feature": "Main `addEventListener` on sandbox dispatch: fires synchronously in merged walk (M121)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap2-logs-v/reg-bidi-testcap-sandbox-deferred-handlers-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "NEW `testcap-sandbox-deferred-handlers-bidi.mjs` (\u00a73.5.8a-sync/8a-deferred, rewritten M121)"
+  },
+  {
+    "feature": "Meter / progress / output value IDL (M159)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap6-logs-v/reg-playwright-meter-progress-output.mjs.log",
+    "since": "M159",
+    "status": "VERIFIED",
+    "test": "playwright-meter-progress-output.mjs"
+  },
+  {
+    "feature": "Mouse click moves focus to the clicked element (M126)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-click-focus-bidi.mjs.log",
+    "since": "M126",
+    "status": "VERIFIED",
+    "test": "puppeteer-click-focus-bidi.mjs (9/9), playwright-click-focus.mjs (9/9)"
+  },
+  {
+    "feature": "Navigation + history (back/forward/go/pushState/replaceState)",
+    "last_result": "bfcache Tier 1: state survives back/forward, cap 2 LRU evict reloads, reload fresh",
+    "last_run": "",
+    "since": "M181",
+    "status": "IMPLEMENTED",
+    "test": "puppeteer-bfcache-bidi.mjs (13/13), playwright-bfcache.mjs (13/13)"
+  },
+  {
+    "feature": "Node traversal (parent/child/sibling, `querySelector`)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-dom`"
+  },
+  {
+    "feature": "Paint (software raster, tiny-skia)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-paint-pixels.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-paint-pixels.mjs"
+  },
+  {
+    "feature": "Playwright `page.evaluate` on pre-existing tabs (M130)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-playwright-evaluate-preexisting.mjs.log",
+    "since": "M130",
+    "status": "VERIFIED",
+    "test": "playwright-evaluate-preexisting.mjs (8/8)"
+  },
+  {
+    "feature": "Playwright attaching to an arbitrary BiDi endpoint",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "BLOCKED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "Preload scanning (byte-level HTML)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Battery"
+  },
+  {
+    "feature": "Preload script in sandbox realm",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/raw.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-preload-contexts-bidi.mjs`"
+  },
+  {
+    "feature": "Preload scripts run in registration order across realms (M115)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap2-logs-v/reg-bidi-puppeteer-run-scripts-order-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-run-scripts-order-bidi.mjs` (8/8)"
+  },
+  {
+    "feature": "Promise",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-js`"
+  },
+  {
+    "feature": "RTL / bidi text",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "NOT_IMPLEMENTED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "Redirect header hygiene, Fetch \u00a74.5 steps 12+13 (M145)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-cors-fetch-bidi.mjs.log",
+    "since": "M145",
+    "status": "VERIFIED",
+    "test": "puppeteer-cors-fetch-bidi.mjs (18/18), playwright-cors-fetch.mjs (17/17)"
+  },
+  {
+    "feature": "Request interception (continue/fulfill/abort)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates `cdp-intercept.mjs`, `puppeteer-network-intercept-bidi.mjs`"
+  },
+  {
+    "feature": "Response handling + caps",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-resource`; `raw-network-response-bidi.mjs`"
+  },
+  {
+    "feature": "SVG element creation (`createElementNS`)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-js`; `puppeteer-svg-bidi.mjs` / `cdp-svg.mjs`"
+  },
+  {
+    "feature": "Sandbox global isolation (both directions)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/testcap-sandbox-realms.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-sandbox-realms-bidi.mjs` \u00a7(1)(2)(4)"
+  },
+  {
+    "feature": "Screenshot (PNG, viewport; CDP clip)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/regressions.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gate 1 screenshot scripts"
+  },
+  {
+    "feature": "Script loading (classic + module)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Battery"
+  },
+  {
+    "feature": "Script parsing + execution",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-js` (463 `#[test]`)"
+  },
+  {
+    "feature": "Scrolling (`scrollTo`/`scrollBy`/`scrollIntoView`, `scrollTop/Left`)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates M88 (CDP 28/28 + BiDi 22/22)"
+  },
+  {
+    "feature": "Selector matching",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-style`; M11 hash tripwire"
+  },
+  {
+    "feature": "Selector parsing",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-css`"
+  },
+  {
+    "feature": "Service worker",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "NOT_IMPLEMENTED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "Session-scoped preload scripts (M117)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap2-logs-v/reg-raw-raw-session-preload-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`raw-session-preload-bidi.mjs` (6 assertions)"
+  },
+  {
+    "feature": "Shadow DOM",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-playwright-shadow.mjs.log",
+    "since": "M180",
+    "status": "PARTIAL",
+    "test": "playwright-shadow.mjs + puppeteer-shadow-bidi.mjs (15/15 both)"
+  },
+  {
+    "feature": "Shared DOM across realms",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/testcap-sandbox-realms.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-sandbox-realms-bidi.mjs` \u00a7(3)"
+  },
+  {
+    "feature": "Style computation (incl. sharing cache, hash-consing)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-style`; M11 style hash"
+  },
+  {
+    "feature": "Stylesheet collection (`<link>` / `<style>`, external fetch)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Battery + probe runs; `playwright-css-cascade.mjs` (5/5) + `puppeteer-css-cascade-bidi.mjs` (5/5)"
+  },
+  {
+    "feature": "Stylesheet loading (external)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Battery + probe runs"
+  },
+  {
+    "feature": "Sync delivery \u2014 merged walk (M121)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap2-logs-v/reg-bidi-puppeteer-sync-delivery-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-sync-delivery-bidi.mjs` (14/14) + `raw-sync-delivery-bidi.mjs` (14/14)"
+  },
+  {
+    "feature": "Table IDL (`table.rows` / `caption` / `tHead` / `tFoot` / `tBodies`, row & cell indices) (M154)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap6-logs-v/reg-playwright-table-label-idl.mjs.log",
+    "since": "M154",
+    "status": "VERIFIED",
+    "test": "playwright-table-label-idl.mjs"
+  },
+  {
+    "feature": "Table mutation methods (`insertRow` / `deleteRow` / `insertCell` / `deleteCell` / `createCaption` / `createTHead` / `createTFoot` / `createTBody` + `delete*`) (M157)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap6-logs-v/reg-playwright-table-mutation.mjs.log",
+    "since": "M157",
+    "status": "VERIFIED",
+    "test": "playwright-table-mutation.mjs"
+  },
+  {
+    "feature": "Text measurement / shaping",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-text-fallback.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-text-fallback.mjs"
+  },
+  {
+    "feature": "Timers (`setTimeout` / `setInterval`)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap2-logs-v/reg-bidi-puppeteer-timer-clock-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-timer-clock-bidi.mjs` (5/5)"
+  },
+  {
+    "feature": "Tree construction",
+    "last_result": "",
+    "last_run": "",
+    "since": "M182",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-html`; `tests/wpt/tree-construction`"
+  },
+  {
+    "feature": "URL parsing",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-core`"
+  },
+  {
+    "feature": "WebAssembly",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "NOT_IMPLEMENTED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "Window dispatch from sandbox (M113)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap2-logs-v/reg-bidi-puppeteer-window-dispatch-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-window-dispatch-bidi.mjs` (6/6)"
+  },
+  {
+    "feature": "XPath 1.0",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-playwright-xpath-boundary.mjs.log",
+    "since": "",
+    "status": "PARTIAL",
+    "test": "`cargo test -p veyra-js`; gate `raw-locate-nodes-xpath-bidi`; `playwright-xpath-boundary.mjs` (3/3) + `puppeteer-xpath-boundary-bidi.mjs` (3/3)"
+  },
+  {
+    "feature": "`<base>` element",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "NOT_IMPLEMENTED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "`<iframe>` (sub-frame loading)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-playwright-iframe.mjs.log",
+    "since": "M179",
+    "status": "PARTIAL",
+    "test": "playwright-iframe.mjs"
+  },
+  {
+    "feature": "`<frameset>` / `<frame>`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-playwright-frameset.mjs.log",
+    "since": "M182",
+    "status": "PARTIAL",
+    "test": "playwright-frameset.mjs"
+  },
+  {
+    "feature": "`<template>` insertion modes",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-template.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-template.mjs"
+  },
+  {
+    "feature": "`@import`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-css-import.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-css-import.mjs"
+  },
+  {
+    "feature": "`@media`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/cdp-media-query.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "cdp-media-query.mjs"
+  },
+  {
+    "feature": "`@supports` at-rule evaluation (M147)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap4-logs-v/reg-bidi-puppeteer-five-gaps-bidi.mjs.log",
+    "since": "M147",
+    "status": "VERIFIED",
+    "test": "puppeteer-five-gaps-bidi.mjs"
+  },
+  {
+    "feature": "`AbortController`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-cdp-fetch-companions.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-fetch-companions.mjs` + `puppeteer-fetch-companions-bidi.mjs`"
+  },
+  {
+    "feature": "`Blob`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-cdp-fetch-companions.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-fetch-companions.mjs` + `puppeteer-fetch-companions-bidi.mjs`"
+  },
+  {
+    "feature": "`CSS.supports()`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps8-build-logs-v/jscompat-cdp.err",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`cargo test -p veyra-js`; gate `puppeteer-five-gaps-bidi` (48/48)"
+  },
+  {
+    "feature": "`Element.matches` / `closest`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-cdp-matches-closest.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-matches-closest.mjs`, `playwright-legacy-surface-batch.mjs` + twin (re-run 7 T-19)"
+  },
+  {
+    "feature": "`Element.style` (live `CSSStyleDeclaration`-like)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate `puppeteer-element-style-bidi`"
+  },
+  {
+    "feature": "`Event` / `CustomEvent` constructors + `dispatchEvent`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-cdp-node-dispatch.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-dispatch-event.mjs`, `playwright-event-propagation.mjs` + twin"
+  },
+  {
+    "feature": "`FileReader`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates `cdp-fetch-companions.mjs` + `puppeteer-fetch-companions-bidi.mjs`"
+  },
+  {
+    "feature": "`FormData`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-cdp-fetch-companions.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-fetch-companions.mjs` + `puppeteer-fetch-companions-bidi.mjs`"
+  },
+  {
+    "feature": "`HTMLMediaElement` surface (M147)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap4-logs-v/reg-bidi-puppeteer-five-gaps-bidi.mjs.log",
+    "since": "M147",
+    "status": "VERIFIED",
+    "test": "puppeteer-five-gaps-bidi.mjs"
+  },
+  {
+    "feature": "`IndexedDB`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-indexeddb-data-plane.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-indexeddb-data-plane.mjs"
+  },
+  {
+    "feature": "`IntersectionObserver`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-intersection-observer.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-intersection-observer.mjs"
+  },
+  {
+    "feature": "`MutationObserver`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps8-build-logs-v/reg-playwright-mutation-observer-merge.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `puppeteer-mutation-observer-bidi.mjs`, `testcap-sandbox-observer-bidi.mjs`, `playwright-mutation-observer-merge.mjs` + twin (re-run 7 T-11)"
+  },
+  {
+    "feature": "`MutationObserver` cross-realm",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/testcap-sandbox-observer.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "NEW `testcap-sandbox-observer-bidi.mjs` (\u00a73.5.5)"
+  },
+  {
+    "feature": "`Range` / `Selection` / `TreeWalker`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps8-build-logs-v/reg-playwright-range-selection-treewalker.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-selection.mjs`, `puppeteer-selection-bidi.mjs`, `playwright-range-selection-treewalker.mjs` + twin (re-run 7 T-15)"
+  },
+  {
+    "feature": "`ResizeObserver`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m198-logs-v/gate-playwright.log",
+    "since": "M198",
+    "status": "VERIFIED",
+    "test": "`playwright-resize-blob.mjs` (14/14), `puppeteer-resize-blob-bidi.mjs` (14/14)"
+  },
+  {
+    "feature": "`Response.clone()` (M152)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap5-logs-v/reg-bidi-puppeteer-cors-fetch-bidi.mjs.log",
+    "since": "M152",
+    "status": "VERIFIED",
+    "test": "puppeteer-cors-fetch-bidi.mjs"
+  },
+  {
+    "feature": "`Response.redirected` (M152)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap5-logs-v/reg-bidi-puppeteer-cors-fetch-bidi.mjs.log",
+    "since": "M152",
+    "status": "VERIFIED",
+    "test": "puppeteer-cors-fetch-bidi.mjs"
+  },
+  {
+    "feature": "`ShadowRealm`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "NOT_IMPLEMENTED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "`TextEncoder` / `TextDecoder` (M177)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m177-logs/gate-bidi.log",
+    "since": "M177",
+    "status": "VERIFIED",
+    "test": "puppeteer-text-encoding-bidi.mjs (17/17 discriminating, 18/18 total), playwright-text-encoding.mjs (17/17 discriminating, 18/18 total)"
+  },
+  {
+    "feature": "`URL.href` includes the fragment (M124)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-url-href-bidi.mjs.log",
+    "since": "M124",
+    "status": "VERIFIED",
+    "test": "puppeteer-url-href-bidi.mjs (9/9), playwright-url-href.mjs (9/9)"
+  },
+  {
+    "feature": "`URLSearchParams`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-cdp-fetch-companions.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-fetch-companions.mjs` + `puppeteer-fetch-companions-bidi.mjs`"
+  },
+  {
+    "feature": "`URL`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-cdp-fetch-companions.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-fetch-companions.mjs` + `puppeteer-fetch-companions-bidi.mjs`"
+  },
+  {
+    "feature": "`WebSocket`",
+    "last_result": "",
+    "last_run": "",
+    "since": "M82; binary M178",
+    "status": "VERIFIED",
+    "test": "puppeteer-websocket-binary-bidi.mjs (12/12 discriminating) + playwright-websocket-binary.mjs (12/12 discriminating); M82 gates"
+  },
+  {
+    "feature": "`Worker` (`new Worker()`, worker realms) (M120)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap2-logs-v/reg-bidi-puppeteer-worker-realms-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-worker-realms-bidi.mjs` (6/6) + `raw-worker-realms-bidi.mjs` (6/6) + `playwright-worker-cdp.mjs` (4/4); `puppeteer-followup-m139-bidi.mjs` (12/12), `playwright-followup-m139.mjs` (12/12)"
+  },
+  {
+    "feature": "`XMLHttpRequest` (async)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap4-logs-v/reg-bidi-puppeteer-xhr-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-xhr-bidi.mjs` (92 assertions, all OK), `cdp-xhr.mjs` (92 assertions, all OK)"
+  },
+  {
+    "feature": "`addEventListener` / dispatch from JS",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-bidi-puppeteer-event-handlers-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gate `puppeteer-event-handlers-bidi`"
+  },
+  {
+    "feature": "`awaitPromise` ticks all runtimes",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/testcap-sandbox-realms.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-sandbox-realms-bidi.mjs` \u00a7(6)"
+  },
+  {
+    "feature": "`blob:` URLs / `URL.createObjectURL`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m198-logs-v/gate-bidi.log",
+    "since": "M198",
+    "status": "VERIFIED",
+    "test": "`playwright-resize-blob.mjs` (14/14), `puppeteer-resize-blob-bidi.mjs` (14/14)"
+  },
+  {
+    "feature": "`calc()`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate `puppeteer-calc-bidi`"
+  },
+  {
+    "feature": "`classList` (M132)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-class-list-bidi.mjs.log",
+    "since": "M132",
+    "status": "VERIFIED",
+    "test": "puppeteer-class-list-bidi.mjs (16/16), playwright-class-list.mjs (16/16)"
+  },
+  {
+    "feature": "`createElementNS` + namespace validation",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-dom`"
+  },
+  {
+    "feature": "`crypto.getRandomValues` / `randomUUID`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps7-build-logs-v/reg-playwright-crypto-gating.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gate `puppeteer-crypto-bidi`"
+  },
+  {
+    "feature": "`crypto.subtle.digest`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate `puppeteer-crypto-bidi`"
+  },
+  {
+    "feature": "`document.evaluate` + `XPathResult`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-playwright-xpath-evaluate.mjs.log",
+    "since": "",
+    "status": "PARTIAL",
+    "test": "Gate M103 scripts"
+  },
+  {
+    "feature": "`document.forms`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m162-logs/gate-cdp.log",
+    "since": "M162",
+    "status": "VERIFIED",
+    "test": "playwright-document-forms.mjs (14/14), puppeteer-document-forms-bidi.mjs (14/14)"
+  },
+  {
+    "feature": "`document.write`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-playwright-document-write.mjs.log",
+    "since": "M161",
+    "status": "PARTIAL",
+    "test": "playwright-document-write.mjs (10/10), puppeteer-document-write-bidi.mjs (10/10), cdp-set-document-content.mjs (4/4) \u2014 Tier 1 only; Tier 2 (write during parse) not implemented"
+  },
+  {
+    "feature": "`exceptionDetails` line/column (M131)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-raw-exception-line-col-bidi.mjs.log",
+    "since": "M131",
+    "status": "VERIFIED",
+    "test": "raw-exception-line-col-bidi.mjs (6/6), raw-exception-line-col-cdp.mjs (6/6)"
+  },
+  {
+    "feature": "`fetch()` (+ POST)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-playwright-cors-fetch.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates M65, M138, M140, M151, M152 (`puppeteer-cors-fetch-bidi.mjs` 32/32, `playwright-cors-fetch.mjs` 31/31)"
+  },
+  {
+    "feature": "`fetch()` mode `no-cors` \u2192 opaque (M151)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap4-logs-v/reg-bidi-puppeteer-cors-fetch-bidi.mjs.log",
+    "since": "M151",
+    "status": "VERIFIED",
+    "test": "puppeteer-cors-fetch-bidi.mjs"
+  },
+  {
+    "feature": "`firstElementChild` (M133)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-first-element-child-bidi.mjs.log",
+    "since": "M133",
+    "status": "VERIFIED",
+    "test": "puppeteer-first-element-child-bidi.mjs (10/10), playwright-first-element-child.mjs (10/10)"
+  },
+  {
+    "feature": "`form.elements` (+ `form.length`, index/named getters, `RadioNodeList`, past names map)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m162-logs/gate-cdp.log",
+    "since": "M162",
+    "status": "VERIFIED",
+    "test": "playwright-document-forms.mjs (14/14), puppeteer-document-forms-bidi.mjs (14/14)"
+  },
+  {
+    "feature": "`getBoundingClientRect`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps8-build-logs-v/reg-playwright-timing-paint-batch.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-raf-rect.mjs`, `playwright-timing-paint-batch.mjs` + twin (re-run 7 T-20)"
+  },
+  {
+    "feature": "`getSelection` / `createRange` / `createTreeWalker`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gates `cdp-selection.mjs`, `puppeteer-selection-bidi.mjs`"
+  },
+  {
+    "feature": "`import.meta.resolve` (M135)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-import-meta-resolve-bidi.mjs.log",
+    "since": "M135",
+    "status": "VERIFIED",
+    "test": "puppeteer-import-meta-resolve-bidi.mjs (8/8), playwright-import-meta-resolve.mjs (8/8)"
+  },
+  {
+    "feature": "`import.meta.url`",
+    "last_result": "",
+    "last_run": "",
+    "since": "M10",
+    "status": "IMPLEMENTED",
+    "test": "cargo test -p veyra-js (module_import_meta_url_and_resolve)"
+  },
+  {
+    "feature": "`innerText` (style-aware)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps8-build-logs-v/jscompat-cdp.err",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`cargo test -p veyra-js`; `cdp-innertext.mjs` + `playwright-innertext.mjs`"
+  },
+  {
+    "feature": "`input.labels` / `label.control` / `label.htmlFor` (M153 follow-up)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap6-logs-v/reg-playwright-table-label-idl.mjs.log",
+    "since": "M154",
+    "status": "VERIFIED",
+    "test": "playwright-table-label-idl.mjs"
+  },
+  {
+    "feature": "`input.name` / `placeholder`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m162-logs/gate-cdp.log",
+    "since": "M162",
+    "status": "VERIFIED",
+    "test": "playwright-document-forms.mjs (14/14), puppeteer-document-forms-bidi.mjs (14/14)"
+  },
+  {
+    "feature": "`input[type=image]`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "Gate `cdp-image-input.mjs`"
+  },
+  {
+    "feature": "`localStorage`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps7-build-logs-v/reg-playwright-storage-quota.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-storage.mjs`, `playwright-storage-quota.mjs` + twin (re-run 7 T-16)"
+  },
+  {
+    "feature": "`location.href` setter navigates (M125)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-location-href-bidi.mjs.log",
+    "since": "M125",
+    "status": "VERIFIED",
+    "test": "puppeteer-location-href-bidi.mjs (8/8), playwright-location-href.mjs (8/8)"
+  },
+  {
+    "feature": "`location.pathname` / `history.length` / `history.state` sync after `pushState` (M160)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap6-logs-v/reg-playwright-location-pushstate-sync.mjs.log",
+    "since": "M160",
+    "status": "VERIFIED",
+    "test": "playwright-location-pushstate-sync.mjs"
+  },
+  {
+    "feature": "`navigator.clipboard` (M147)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap4-logs-v/reg-bidi-puppeteer-five-gaps-bidi.mjs.log",
+    "since": "M147",
+    "status": "VERIFIED",
+    "test": "puppeteer-five-gaps-bidi.mjs"
+  },
+  {
+    "feature": "`navigator.userAgentData`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps7-build-logs-v/reg-playwright-useragentdata-hints.mjs.log",
+    "since": "M139",
+    "status": "VERIFIED",
+    "test": "puppeteer-followup-m139-bidi.mjs / playwright-followup-m139.mjs (12/12)"
+  },
+  {
+    "feature": "`navigator.userAgent` / `platform` (M134)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-navigator-user-agent-bidi.mjs.log",
+    "since": "M134",
+    "status": "VERIFIED",
+    "test": "puppeteer-navigator-user-agent-bidi.mjs (8/8), playwright-navigator-user-agent.mjs (8/8)"
+  },
+  {
+    "feature": "`network.setCacheDisabled` (BiDi)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "NOT_IMPLEMENTED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "`overflow-wrap` / `break-word`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "NOT_IMPLEMENTED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "`page.select` + inline `onchange`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/testcap-select-onchange.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "NEW `testcap-select-onchange-bidi.mjs` (\u00a73.5.9)"
+  },
+  {
+    "feature": "`position: sticky`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-position-sticky.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-position-sticky.mjs"
+  },
+  {
+    "feature": "`requestAnimationFrame` + `performance.now`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-cdp-raf-rect.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-raf-rect.mjs`, `playwright-timing-paint-batch.mjs` + twin (re-run 7 T-20)"
+  },
+  {
+    "feature": "`sessionStorage`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps7-build-logs-v/reg-bidi-puppeteer-storage-quota-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-storage.mjs`, `playwright-storage-quota.mjs` + twin (re-run 7 T-16)"
+  },
+  {
+    "feature": "`srcset`",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "NOT_IMPLEMENTED",
+    "test": "\u2014"
+  },
+  {
+    "feature": "`var()` resolution",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps-build-logs-v/playwright-css-var.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "playwright-css-var.mjs"
+  },
+  {
+    "feature": "`waitForSelector` (mutation + interval polling)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap-logs-v/testcap-select-onchange.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-sandbox-realms-bidi.mjs` \u00a7(7); NEW `testcap-select-onchange-bidi.mjs`"
+  },
+  {
+    "feature": "`window.location`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps8-build-logs-v/jscompat-cdp.err",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "Gates `cdp-location.mjs`, `puppeteer-location-bidi.mjs`"
+  },
+  {
+    "feature": "`window.onerror` (M128)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-window-onerror-bidi.mjs.log",
+    "since": "M128",
+    "status": "VERIFIED",
+    "test": "puppeteer-window-onerror-bidi.mjs (7/7), playwright-window-onerror.mjs (7/7)"
+  },
+  {
+    "feature": "`window.onload` + body `onload` unification (M119)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap2-logs-v/reg-bidi-puppeteer-onload-unification-bidi.mjs.log",
+    "since": "",
+    "status": "VERIFIED",
+    "test": "`puppeteer-onload-unification-bidi.mjs` (9/9)"
+  },
+  {
+    "feature": "async / await (+ top-level await)",
+    "last_result": "",
+    "last_run": "",
+    "since": "",
+    "status": "IMPLEMENTED",
+    "test": "`cargo test -p veyra-js`"
+  },
+  {
+    "feature": "awaitPromise evaluate after `goto` (G2 race, M127)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap3-logs-v/reg-bidi-puppeteer-g2-race-bidi.mjs.log",
+    "since": "M127",
+    "status": "VERIFIED",
+    "test": "puppeteer-g2-race-bidi.mjs (5/5), playwright-g2-race.mjs (5/5)"
+  },
+  {
+    "feature": "windows-1252 decoding (M147)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap4-logs-v/reg-playwright-windows1252-cdp.mjs.log",
+    "since": "M147",
+    "status": "VERIFIED",
+    "test": "playwright-windows1252-cdp.mjs"
+  },
+  {
+    "feature": "`Headers` \u2014 `set`/`append`/`delete` + constructor (M166)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m166-logs-v/reg-bidi-puppeteer-headers-bidi.mjs.log",
+    "since": "M166",
+    "status": "VERIFIED",
+    "test": "puppeteer-headers-bidi.mjs (14/14)"
+  },
+  {
+    "feature": "`Response.bodyUsed` (M167)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m167-logs/reg-bidi-puppeteer-bodyused-bidi.mjs.log",
+    "since": "M167",
+    "status": "VERIFIED",
+    "test": "puppeteer-bodyused-bidi.mjs (14/14)"
+  },
+  {
+    "feature": "Conditional `X-HTTP-Method*` forbidden rule + cache-hit `redirected === false` (M168)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m168-logs/reg-bidi-puppeteer-xhttp-method-bidi.mjs.log",
+    "since": "M168",
+    "status": "VERIFIED",
+    "test": "puppeteer-xhttp-method-bidi.mjs (17/17)"
+  },
+  {
+    "feature": "`XMLHttpRequestUpload` + `ProgressEvent` (M169)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m169-logs/reg-bidi-puppeteer-xhr-upload-bidi.mjs.log",
+    "since": "M169",
+    "status": "VERIFIED",
+    "test": "puppeteer-xhr-upload-bidi.mjs (17/17)"
+  },
+  {
+    "feature": "`Request` / `Response` constructors + statics, `fetch(Request)` (M170)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m170-logs/reg-bidi-puppeteer-request-response-bidi.mjs.log",
+    "since": "M170",
+    "status": "VERIFIED",
+    "test": "puppeteer-request-response-bidi.mjs (28/28)"
+  },
+  {
+    "feature": "`lastElementChild` / `childElementCount` / `previousElementSibling` / `nextElementSibling` (M171)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m171-logs/reg-bidi-puppeteer-sibling-family-bidi.mjs.log",
+    "since": "M171",
+    "status": "VERIFIED",
+    "test": "puppeteer-sibling-family-bidi.mjs (18/18)"
+  },
+  {
+    "feature": "`navigator` in dedicated workers (`WorkerNavigator`) + `Headers` in workers (M172)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m172-logs/reg-bidi-puppeteer-worker-navigator-bidi.mjs.log",
+    "since": "M172",
+    "status": "VERIFIED",
+    "test": "puppeteer-worker-navigator-bidi.mjs (18/18)"
+  },
+  {
+    "feature": "Import-map `\"scopes\"` + worker import maps (M173)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m173-logs/reg-bidi-puppeteer-import-map-scopes-bidi.mjs.log",
+    "since": "M173",
+    "status": "VERIFIED",
+    "test": "puppeteer-import-map-scopes-bidi.mjs (15/15 discriminating, 18/18 total)"
+  },
+  {
+    "feature": "`location.hash` setter + `assign` / `replace` / `reload` (M174)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m174-logs/reg-bidi-puppeteer-location-hash-reload-bidi.mjs.log",
+    "since": "M174",
+    "status": "VERIFIED",
+    "test": "puppeteer-location-hash-reload-bidi.mjs (15/15 discriminating, 16/16 total), playwright-location-hash-reload.mjs (15/15 discriminating, 16/16 total)"
+  },
+  {
+    "feature": "`ErrorEvent` + `DOMException` constructors, `window.onerror` real ErrorEvent, `window.reportError`, worker `onerror` (M175)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m175-logs/reg-bidi-puppeteer-error-event-dom-exception-bidi.mjs.log",
+    "since": "M175",
+    "status": "VERIFIED",
+    "test": "puppeteer-error-event-dom-exception-bidi.mjs (20/20 discriminating, 21/21 total), playwright-error-event-dom-exception.mjs (20/20 discriminating, 21/21 total)"
+  },
+  {
+    "feature": "Timer / inline-handler / listener throws via `window.onerror` (M176)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/m176-logs/gate-bidi.log",
+    "since": "M176",
+    "status": "VERIFIED",
+    "test": "puppeteer-timer-handler-error-bidi.mjs (12/12 discriminating, 16/16 total), playwright-timer-handler-error.mjs (12/12 discriminating, 16/16 total)"
+  },
+  {
+    "feature": "CDP Accessibility events `loadComplete` / `nodesUpdated` (M163)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap7-logs-v/reg-playwright-ax-events.mjs.log",
+    "since": "M163",
+    "status": "VERIFIED",
+    "test": "playwright-ax-events.mjs"
+  },
+  {
+    "feature": "bfcache (back/forward cache) Tier 1 (M181)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps9-build-logs-v/reg-playwright-bfcache.mjs.log",
+    "since": "M181",
+    "status": "PARTIAL",
+    "test": "playwright-bfcache.mjs (13/13), puppeteer-bfcache-bidi.mjs (13/13)"
+  },
+  {
+    "feature": "`document.createDocumentFragment`",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testgaps7-build-logs-v/reg-playwright-document-fragment.mjs.log",
+    "since": "M180",
+    "status": "VERIFIED",
+    "test": "playwright-document-fragment.mjs"
+  },
+  {
+    "feature": "Fragment percent-encode set (M183)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap8-logs-v/reg-playwright-encode-fragment.mjs.log",
+    "since": "M183",
+    "status": "VERIFIED",
+    "test": "playwright-encode-fragment.mjs"
+  },
+  {
+    "feature": "`frameLocator` resolve + click/fill (M184)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap9-logs-v/reg-playwright-framelocator-depth.mjs.log",
+    "since": "M184",
+    "status": "VERIFIED",
+    "test": "playwright-framelocator.mjs"
+  },
+  {
+    "feature": "Worker throw isolation (M185)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap8-logs-v/reg-playwright-error-surface.mjs.log",
+    "since": "M185",
+    "status": "VERIFIED",
+    "test": "playwright-error-surface.mjs"
+  },
+  {
+    "feature": "`cloneNode` / `append` / `prepend` (M186)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap8-logs-v/reg-playwright-clonenode.mjs.log",
+    "since": "M186",
+    "status": "VERIFIED",
+    "test": "playwright-clonenode.mjs"
+  },
+  {
+    "feature": "Event deviations bundle (M187)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap8-logs-v/reg-playwright-event-deviations.mjs.log",
+    "since": "M187",
+    "status": "VERIFIED",
+    "test": "playwright-event-deviations.mjs"
+  },
+  {
+    "feature": "`isSecureContext` + `document.timeline` (M188)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap8-logs-v/reg-playwright-small-batch.mjs.log",
+    "since": "M188",
+    "status": "VERIFIED",
+    "test": "playwright-small-batch.mjs"
+  },
+  {
+    "feature": "Range mutation + `Selection.setBaseAndExtent` (M189)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap8-logs-v/reg-playwright-range-mutation.mjs.log",
+    "since": "M189",
+    "status": "VERIFIED",
+    "test": "playwright-range-mutation.mjs"
+  },
+  {
+    "feature": "`window.postMessage` antar frame (M191)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap9-logs-v/reg-playwright-postmessage.mjs.log",
+    "since": "M191",
+    "status": "VERIFIED",
+    "test": "playwright-postmessage.mjs"
+  },
+  {
+    "feature": "Playwright 1.66 background page (M192)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap9-logs-v/reg-playwright-background-page.mjs.log",
+    "since": "M192",
+    "status": "VERIFIED",
+    "test": "playwright-background-page.mjs"
+  },
+  {
+    "feature": "`structuredClone` + `MessageChannel`/`MessagePort` (M193)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap9-logs-v/reg-playwright-structured-clone-message-channel.mjs.log",
+    "since": "M193",
+    "status": "VERIFIED",
+    "test": "playwright-structured-clone-message-channel.mjs"
+  },
+  {
+    "feature": "`CSS.escape` + `unhandledrejection`/`rejectionhandled` + `Symbol.toStringTag` sweep + `reportError` filename (M194)",
+    "last_result": "PASS",
+    "last_run": "/home/hatch/workspace/testcap9-logs-v/reg-playwright-small-batch-rerun8.mjs.log",
+    "since": "M194",
+    "status": "VERIFIED",
+    "test": "playwright-small-batch-rerun8.mjs"
+  },
+  {
+    "feature": "`File` / `FileList` / `input.files` (M195)",
+    "last_result": "PASS",
+    "last_run": "m195-logs-v/gate-playwright3.log",
+    "since": "M195",
+    "status": "VERIFIED",
+    "test": "playwright-file-upload.mjs (12/12), puppeteer-file-upload-cdp.mjs (4/4), puppeteer-file-upload-bidi.mjs (3/3)"
+  },
+  {
+    "feature": "`DataTransfer` + `atob`/`btoa` (M195)",
+    "last_result": "PASS",
+    "last_run": "m195-logs-v/gate-playwright3.log",
+    "since": "M195",
+    "status": "VERIFIED",
+    "test": "playwright-file-upload.mjs (12/12)"
+  },
+  {
+    "feature": "CDP `DOM.setFileInputFiles` (M195)",
+    "last_result": "PASS",
+    "last_run": "m195-logs-v/gate-puppeteer-cdp1.log",
+    "since": "M195",
+    "status": "VERIFIED",
+    "test": "puppeteer-file-upload-cdp.mjs (4/4)"
+  },
+  {
+    "feature": "Structured clone spek penuh (M196)",
+    "last_result": "PASS",
+    "last_run": "m196-logs-v/gate-playwright.log",
+    "since": "M196",
+    "status": "VERIFIED",
+    "test": "playwright-clone-full.mjs (15/15) + puppeteer-clone-full-bidi.mjs (15/15)"
+  },
+  {
+    "feature": "Error/DOMException clone + worker postMessage clone (M197)",
+    "last_result": "PASS",
+    "last_run": "m197-logs-v/gate-playwright.log",
+    "since": "M197",
+    "status": "VERIFIED",
+    "test": "playwright-clone-batch.mjs (11/11) + puppeteer-clone-batch-bidi.mjs (11/11)"
+  }
+]
