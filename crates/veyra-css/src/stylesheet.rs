@@ -97,6 +97,9 @@ pub enum CssRule {
     LayerStatement { names: Vec<String> },
     FontFace { declarations: CssStyleDeclaration },
     Supports { condition: String, rules: Vec<CssRule> },
+    /// M223: `@container [name] <condition> { ... }` — size
+    /// queries against the nearest ancestor container.
+    Container { name: Option<String>, condition: String, rules: Vec<CssRule> },
     Unknown { name: String, prelude: String, block: Option<String> },
 }
 
@@ -152,6 +155,13 @@ impl CssRule {
                 let inner: Vec<String> = rules.iter().map(|r| r.to_css_depth(depth + 1)).collect();
                 format!("@supports {condition} {{ {} }}", inner.join(" "))
             }
+            CssRule::Container { name, condition, rules } => {
+                let inner: Vec<String> = rules.iter().map(|r| r.to_css_depth(depth + 1)).collect();
+                match name {
+                    Some(name) => format!("@container {name} {condition} {{ {} }}", inner.join(" ")),
+                    None => format!("@container {condition} {{ {} }}", inner.join(" ")),
+                }
+            }
             CssRule::Unknown { name, prelude, block } => match block {
                 Some(b) => format!("@{name} {prelude} {{ {b} }}"),
                 None => format!("@{name} {prelude};"),
@@ -192,7 +202,8 @@ fn collect_style_rules<'a>(rules: &'a [CssRule], out: &mut Vec<&'a StyleRule>) {
             CssRule::Style(s) => out.push(s),
             CssRule::Media { rules, .. }
             | CssRule::Supports { rules, .. }
-            | CssRule::Layer { rules, .. } => {
+            | CssRule::Layer { rules, .. }
+            | CssRule::Container { rules, .. } => {
                 stack.extend(rules.iter().rev());
             }
             _ => {}

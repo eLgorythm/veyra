@@ -222,6 +222,8 @@ pub fn css_name(prop: &PropertyId) -> String {
         PropertyId::TextShadow => "text-shadow".to_string(),
         PropertyId::Transform => "transform".to_string(),
         PropertyId::TransformOrigin => "transform-origin".to_string(),
+        PropertyId::ContainerType => "container-type".to_string(),
+        PropertyId::ContainerName => "container-name".to_string(),
         PropertyId::Custom(name) => name.clone(),
         PropertyId::Unknown(name) => name.clone(),
     }

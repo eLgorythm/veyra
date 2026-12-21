@@ -11,7 +11,7 @@ use veyra_css::{
 };
 use veyra_dom::{descendants_inclusive, Document, NodeRef};
 
-use crate::cascade::{collect_matched_declarations, winning_declarations, Origin};
+use crate::cascade::{collect_matched_filtered, winning_declarations, Origin};
 use crate::compiled::{compile_sheets, CompiledRule, RuleIndex};
 use crate::fxhash::{fx_map_with_capacity, FxHashMap, FxHasher};
 use crate::matching::MatchContext;
@@ -437,12 +437,59 @@ fn resolve_var_with_custom(
 /// (`build_style`). The computed style is a pure function of
 /// these lists + the parent style (M74 plan §2), so Phase A's
 /// output is exactly what the winner identity hashes.
+/// M223: one ancestor that is a query container for its
+/// descendants. `size` is the laid-out content-box size fed
+/// back by the engine after layout; before the first layout
+/// pass it falls back to a definite px width/height from the
+/// computed style, else `None` (size queries do not match).
+#[derive(Debug, Clone)]
+pub struct AncestorContainer {
+    pub name: Option<String>,
+    /// `inline-size` containers answer inline-axis queries
+    /// only; `size` containers answer both axes.
+    pub inline_only: bool,
+    pub size: Option<(f32, f32)>,
+}
+
+/// M223: does every enclosing `@container` query on `rule`
+/// match for an element with these ancestor containers
+/// (nearest first)? A named query selects the nearest
+/// ancestor container with that name; an unnamed query the
+/// nearest container of any name. No eligible container =
+/// no match (spec: the query is false).
+fn container_queries_match(
+    rule: &CompiledRule,
+    ancestors: &[AncestorContainer],
+) -> bool {
+    rule.containers.iter().all(|q| {
+        let Some(c) = ancestors.iter().find(|c| match &q.name {
+            Some(name) => c.name.as_deref() == Some(name.as_str()),
+            None => true,
+        }) else {
+            return false;
+        };
+        let Some((w, h)) = c.size else {
+            return false;
+        };
+        // An inline-size container cannot answer block-axis
+        // queries: any height/block-size feature fails.
+        if c.inline_only {
+            let cond = q.condition.to_ascii_lowercase();
+            if cond.contains("height") || cond.contains("block-size") {
+                return false;
+            }
+        }
+        media_query_applies(&q.condition, &Viewport::new(w, h))
+    })
+}
+
 fn compute_winners(
     node: &NodeRef,
     compiled: &[CompiledRule],
     index: &RuleIndex,
     ctx: &mut MatchContext,
     inline_attr_allowed: bool,
+    ancestors: &[AncestorContainer],
     #[cfg(feature = "style-profiling")] local: &mut crate::profile::LocalProfile,
     // M93 (B): chained timestamp — `t` is the previous bucket
     // boundary; each stamp below closes one bucket and opens the
@@ -473,7 +520,15 @@ fn compute_winners(
             local.inline_present += 1;
         }
     }
-    let decls = collect_matched_declarations(node, compiled, index, inline.as_ref(), 0, ctx);
+    let decls = collect_matched_filtered(
+        node,
+        compiled,
+        index,
+        inline.as_ref(),
+        0,
+        ctx,
+        &|rule| container_queries_match(rule, ancestors),
+    );
     #[cfg(feature = "style-profiling")]
     {
         let n = std::time::Instant::now();
@@ -522,7 +577,7 @@ fn compute_winners(
 /// cross-tab sharing questions — the values are immutable and
 /// the table dies with the pass.
 struct InitialCache {
-    slots: [Option<Rc<CssValue>>; 79],
+    slots: [Option<Rc<CssValue>>; PropertyId::KNOWN_SLOT_COUNT],
 }
 
 impl InitialCache {
@@ -770,6 +825,17 @@ fn build_style(
         // the insert below.
         let resolved = resolve_prop(prop.clone(), winner, parent_style, &customs, initials);
         out.values.insert(prop, resolved);
+    }
+    // M223: container-type/name are stored only when a
+    // declaration wins — filling their initials for every
+    // element would move the M11 style hash, and readers
+    // fall back to the initial value when absent.
+    for prop in [PropertyId::ContainerType, PropertyId::ContainerName] {
+        if let Some(winner) = regular.iter().find(|(p, _)| *p == prop).map(|(_, v)| v) {
+            let resolved =
+                resolve_prop(prop.clone(), Some(winner), parent_style, &customs, initials);
+            out.values.insert(prop, resolved);
+        }
     }
     #[cfg(feature = "style-profiling")]
     {
@@ -1368,7 +1434,11 @@ fn compute_map(
     mut cache: Option<&mut SharingCache>,
     sens: u8,
     inline_attr_allowed: bool,
+    container_sizes: &HashMap<usize, (f32, f32)>,
 ) -> StyleMap {
+    // M223: only pay the ancestor walk when some rule is
+    // actually gated by @container.
+    let has_container_rules = compiled.iter().any(|r| !r.containers.is_empty());
     let mut map = StyleMap::default();
     // M92 (c): one initial-value cache for the whole pass —
     // `build_style` resolves ~57 initial values per miss, and
@@ -1512,12 +1582,73 @@ fn compute_map(
             Some((rules, idx)) => (rules.as_slice(), idx),
             None => (compiled, index),
         };
+        // M223: ancestor containers, nearest first, from the
+        // styles computed so far in this pass (pre-order walk
+        // guarantees ancestors are done).
+        let ancestors: Vec<AncestorContainer> = if has_container_rules {
+            let mut list = Vec::new();
+            let mut cur = veyra_dom::composed_parent(&node);
+            while let Some(anc) = cur {
+                let aptr = Rc::as_ptr(&anc) as usize;
+                if let Some(astyle) = by_ptr.get(&aptr) {
+                    let ctype = astyle
+                        .get(PropertyId::ContainerType)
+                        .map(|v| v.to_css())
+                        .unwrap_or_else(|| "normal".to_string());
+                    if ctype == "inline-size" || ctype == "size" {
+                        let cname = astyle
+                            .get(PropertyId::ContainerName)
+                            .map(|v| v.to_css())
+                            .filter(|n| n != "none");
+                        let size = container_sizes.get(&aptr).copied().or_else(|| {
+                            // Pre-layout fallback: definite px
+                            // width/height from computed style.
+                            let px = |prop: PropertyId| match astyle.get(prop) {
+                                Some(CssValue::Length(v, LengthUnit::Px)) => Some(*v as f32),
+                                _ => None,
+                            };
+                            match (px(PropertyId::Width), px(PropertyId::Height)) {
+                                (Some(w), Some(h)) => Some((w, h)),
+                                (Some(w), None) if ctype == "inline-size" => {
+                                    Some((w, 0.0))
+                                }
+                                _ => None,
+                            }
+                        });
+                        // container-name may list several names;
+                        // register one entry per name (plus the
+                        // unnamed entry) at this depth.
+                        let names: Vec<Option<String>> = match &cname {
+                            Some(n) => {
+                                let mut v: Vec<Option<String>> =
+                                    n.split_whitespace().map(|x| Some(x.to_string())).collect();
+                                v.push(None);
+                                v
+                            }
+                            None => vec![None],
+                        };
+                        for name in names {
+                            list.push(AncestorContainer {
+                                name,
+                                inline_only: ctype == "inline-size",
+                                size,
+                            });
+                        }
+                    }
+                }
+                cur = veyra_dom::composed_parent(&anc);
+            }
+            list
+        } else {
+            Vec::new()
+        };
         let (regular, raw_custom) = compute_winners(
             &node,
             eff_compiled,
             eff_index,
             &mut ctx,
             inline_attr_allowed,
+            &ancestors,
             #[cfg(feature = "style-profiling")]
             &mut local,
             #[cfg(feature = "style-profiling")]
@@ -1715,6 +1846,12 @@ pub struct StyleEngine {
     /// M202: CSP style-src-attr gate for this document
     /// (default allowed; the engine sets it per document).
     inline_style_attr_allowed: bool,
+    /// M223: laid-out container sizes by node pointer, fed
+    /// back by the engine after layout. Empty until the
+    /// first layout pass (definite-px fallback applies).
+    container_sizes: HashMap<usize, (f32, f32)>,
+    /// M223: any `@container` rule in the current sheets.
+    has_container_rules: bool,
 }
 
 impl StyleEngine {
@@ -1731,12 +1868,15 @@ impl StyleEngine {
             sharing_cache: SharingCache::new(),
             sensitivity: 0,
             inline_style_attr_allowed: true,
+            container_sizes: HashMap::new(),
+            has_container_rules: false,
         }
     }
 
     pub fn add_author_stylesheet(&mut self, sheet: Stylesheet) {
         self.stylesheets.push((sheet, Origin::Author));
         self.has_media_dependent_rules = sheets_are_media_dependent(&self.stylesheets);
+        self.has_container_rules = sheets_have_container_rules(&self.stylesheets);
         self.mark_dirty();
     }
 
@@ -1745,7 +1885,30 @@ impl StyleEngine {
     pub fn set_stylesheets(&mut self, sheets: Vec<(Stylesheet, Origin)>) {
         self.stylesheets = sheets;
         self.has_media_dependent_rules = sheets_are_media_dependent(&self.stylesheets);
+        self.has_container_rules = sheets_have_container_rules(&self.stylesheets);
         self.mark_dirty();
+    }
+
+    /// M223: does any sheet carry an `@container` rule?
+    pub fn has_container_rules(&self) -> bool {
+        self.has_container_rules
+    }
+
+    /// M223: feed laid-out container sizes back (node
+    /// pointer -> content-box size). Returns true when the
+    /// sizes changed and styles were dirtied for a
+    /// container-aware recompute.
+    pub fn set_container_sizes(&mut self, sizes: HashMap<usize, (f32, f32)>) -> bool {
+        if sizes == self.container_sizes {
+            return false;
+        }
+        self.container_sizes = sizes;
+        if self.has_container_rules {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Does any `@media` condition in the current sheets depend
@@ -1765,7 +1928,7 @@ impl StyleEngine {
             return false;
         }
         self.viewport = viewport;
-        if self.has_media_dependent_rules {
+        if self.has_media_dependent_rules || self.has_container_rules {
             self.mark_dirty();
             true
         } else {
@@ -1839,13 +2002,17 @@ impl StyleEngine {
             compiled,
             index,
             &self.viewport,
-            if self.inline_style_attr_allowed {
+            if self.inline_style_attr_allowed && !self.has_container_rules {
+                // M223: the sharing key cannot see ancestor
+                // containers — bypass while @container rules
+                // exist (winner identity still dedupes).
                 Some(&mut self.sharing_cache)
             } else {
                 None
             },
             self.sensitivity,
             self.inline_style_attr_allowed,
+            &self.container_sizes,
         );
         self.cached = Some(map.clone());
         self.cached_doc_ptr = ptr;
@@ -1873,6 +2040,7 @@ impl StyleEngine {
             None,
             0,
             self.inline_style_attr_allowed,
+            &self.container_sizes,
         );
         map.get(node).cloned().unwrap_or_default()
     }
@@ -1894,6 +2062,21 @@ impl StyleEngine {
 /// compiles its inner rules; this probe may still report a
 /// sheet dependent when it is not, which only costs
 /// cross-viewport sharing, never correctness).
+/// M223: any `@container` rule anywhere in the sheets
+/// (nested included)?
+fn sheets_have_container_rules(sheets: &[(Stylesheet, Origin)]) -> bool {
+    fn walk(rules: &[CssRule]) -> bool {
+        rules.iter().any(|r| match r {
+            CssRule::Container { .. } => true,
+            CssRule::Media { rules, .. }
+            | CssRule::Supports { rules, .. }
+            | CssRule::Layer { rules, .. } => walk(rules),
+            _ => false,
+        })
+    }
+    sheets.iter().any(|(sheet, _)| walk(&sheet.rules))
+}
+
 fn sheets_are_media_dependent(sheets: &[(Stylesheet, Origin)]) -> bool {
     // M207 A200-M27: probes must vary color-scheme and
     // reduced-motion too, or a prefers-* sheet looks static and
@@ -2381,7 +2564,46 @@ mod tests {
     fn media_malformed_fails_closed() {
         let html = "<html><head></head><body><div>x</div></body></html>";
         let css = "div { color: blue; } @media (max-width: 600em) { div { color: red; } }                    @media (width: 500px) { div { color: green; } }                    @media (max-width: ) { div { color: purple; } }";
-        assert_eq!(div_color(html, css, Viewport::new(500.0, 800.0)), "#0000ff");
+        // M223 pin update: `(width: 500px)` is a valid exact
+        // size feature (MQ4), now evaluated — green wins;
+        // the em and empty-value queries still fail closed.
+        assert_eq!(div_color(html, css, Viewport::new(500.0, 800.0)), "#008000");
+        assert_eq!(div_color(html, css, Viewport::new(501.0, 800.0)), "#0000ff");
+    }
+
+    #[test]
+    fn container_queries_match_nearest_ancestor() {
+        // M223: definite-px fallback (pre-layout) + named
+        // selection + inline-size height rejection.
+        fn p_color(html: &str, css: &str) -> String {
+            let mut engine = StyleEngine::new();
+            engine.add_author_stylesheet(Stylesheet::parse(css));
+            let doc = doc_from(html);
+            let map = engine.compute(&doc);
+            let el = doc.get_elements_by_tag_name("p")[0].clone();
+            map.get(&el)
+                .and_then(|st| st.get(PropertyId::Color))
+                .map(|v| v.to_css())
+                .unwrap_or_default()
+        }
+        let html = "<html><head></head><body>\
+            <div style='container-type: inline-size; width: 600px'>\
+              <div style='container: card / inline-size; width: 300px'>\
+                <p>x</p></div></div></body></html>";
+        let css = "p { color: blue; } \
+            @container (min-width: 500px) { p { color: red; } } \
+            @container card (max-width: 400px) { p { color: green; } } \
+            @container (min-height: 10px) { p { color: purple; } }";
+        // Nearest unnamed = inner (300px): min-width 500 fails.
+        // Named card = inner: max-width 400 holds -> green.
+        // Height query on inline-size container: rejected.
+        assert_eq!(p_color(html, css), "#008000");
+        let css2 = "p { color: blue; } \
+            @container (max-width: 400px) { p { color: red; } }";
+        assert_eq!(p_color(html, css2), "#ff0000");
+        // No container ancestor: query false.
+        let html3 = "<html><head></head><body><p>x</p></body></html>";
+        assert_eq!(p_color(html3, css2), "#0000ff");
     }
 
     #[test]
@@ -2454,6 +2676,7 @@ mod tests {
                 index,
                 &mut ctx,
                 true,
+                &[],
                 #[cfg(feature = "style-profiling")]
                 &mut discarded,
                 #[cfg(feature = "style-profiling")]

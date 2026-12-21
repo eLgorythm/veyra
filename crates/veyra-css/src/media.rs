@@ -224,7 +224,9 @@ fn eval_feature(p: &mut Cursor, vp: &Viewport) -> Result<bool, ()> {
     }
     p.skip_ws();
     match name.as_str() {
-        "max-width" | "min-width" | "max-height" | "min-height" => {
+        "max-width" | "min-width" | "max-height" | "min-height" | "width" | "height"
+        | "inline-size" | "block-size" | "min-inline-size" | "max-inline-size"
+        | "min-block-size" | "max-block-size" => {
             let v = parse_px(p)?;
             p.skip_ws();
             if !p.eat(b')') {
@@ -234,10 +236,12 @@ fn eval_feature(p: &mut Cursor, vp: &Viewport) -> Result<bool, ()> {
                 return Err(()); // M200: non-px = not-all, `not` must not flip.
             };
             Ok(match name.as_str() {
-                "max-width" => vp.width <= v,
-                "min-width" => vp.width >= v,
-                "max-height" => vp.height <= v,
-                _ => vp.height >= v,
+                "max-width" | "max-inline-size" => vp.width <= v,
+                "min-width" | "min-inline-size" => vp.width >= v,
+                "max-height" | "max-block-size" => vp.height <= v,
+                "min-height" | "min-block-size" => vp.height >= v,
+                "width" | "inline-size" => (vp.width - v).abs() < 0.01,
+                _ => (vp.height - v).abs() < 0.01,
             })
         }
         "orientation" => {

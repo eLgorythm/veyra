@@ -96,10 +96,28 @@ pub fn collect_matched_declarations(
     order_base: usize,
     ctx: &mut MatchContext,
 ) -> Vec<MatchedDeclaration> {
+    collect_matched_filtered(node, compiled, index, inline, order_base, ctx, &|_| true)
+}
+
+/// M223: like `collect_matched_declarations`, with a per-rule
+/// gate (the `@container` filter for this element).
+#[allow(clippy::too_many_arguments)]
+pub fn collect_matched_filtered(
+    node: &NodeRef,
+    compiled: &[CompiledRule],
+    index: &RuleIndex,
+    inline: Option<&CssStyleDeclaration>,
+    order_base: usize,
+    ctx: &mut MatchContext,
+    rule_gate: &dyn Fn(&crate::compiled::CompiledRule) -> bool,
+) -> Vec<MatchedDeclaration> {
     let mut out = Vec::new();
     let mut order = order_base;
     for &i in &index.candidates(node) {
         let rule = &compiled[i];
+        if !rule.containers.is_empty() && !rule_gate(rule) {
+            continue;
+        }
         // M200: specificity from matching selectors only;
         // pseudo-element rules don't cascade onto the element.
         // M222: ::backdrop background cascades into an internal
@@ -559,6 +577,8 @@ mod tests {
             PropertyId::TextShadow,
             PropertyId::Transform,
             PropertyId::TransformOrigin,
+            PropertyId::ContainerType,
+            PropertyId::ContainerName,
         ];
         assert_eq!(all.len(), PropertyId::KNOWN_SLOT_COUNT);
         let mut seen = [false; PropertyId::KNOWN_SLOT_COUNT];

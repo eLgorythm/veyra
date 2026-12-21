@@ -6512,6 +6512,80 @@ fn set_document_title(
     let _ = append_child(&head, title);
 }
 
+/// M223 CSSOM tier 1: one rule as a plain object. Standard
+/// `type` numbers only where CSSOM defines them (style 1,
+/// import 3, media 4, font-face 5); grouping rules expose
+/// `conditionText` (+ `containerName` for @container) and
+/// nested `cssRules`. No insertRule/deleteRule — mutation of
+/// sheets is not modeled, and nothing here pretends otherwise.
+fn cssom_rule_object(rule: &veyra_css::CssRule, ctx: &mut Context) -> BoaValue {
+    use veyra_css::CssRule;
+    let obj = ObjectInitializer::new(ctx).build();
+    let set = |obj: &JsObject, key: &str, val: BoaValue, ctx: &mut Context| {
+        let _ = obj.set(js_string!(key), val, false, ctx);
+    };
+    set(&obj, "cssText", js_str(&rule.to_css()), ctx);
+    match rule {
+        CssRule::Style(r) => {
+            set(&obj, "type", BoaValue::from(1), ctx);
+            set(&obj, "selectorText", js_str(&r.selectors.to_css()), ctx);
+            let style = ObjectInitializer::new(ctx).build();
+            set(&style, "cssText", js_str(&r.declarations.to_css()), ctx);
+            set(&obj, "style", BoaValue::from(style), ctx);
+        }
+        CssRule::Media { condition, rules } => {
+            set(&obj, "type", BoaValue::from(4), ctx);
+            set(&obj, "conditionText", js_str(condition), ctx);
+            let inner: Vec<BoaValue> =
+                rules.iter().map(|r| cssom_rule_object(r, ctx)).collect();
+            set(&obj, "cssRules", BoaValue::from(JsArray::from_iter(inner, ctx)), ctx);
+        }
+        CssRule::Supports { condition, rules } => {
+            set(&obj, "conditionText", js_str(condition), ctx);
+            let inner: Vec<BoaValue> =
+                rules.iter().map(|r| cssom_rule_object(r, ctx)).collect();
+            set(&obj, "cssRules", BoaValue::from(JsArray::from_iter(inner, ctx)), ctx);
+        }
+        CssRule::Container { name, condition, rules } => {
+            set(&obj, "conditionText", js_str(condition), ctx);
+            set(
+                &obj,
+                "containerName",
+                js_str(name.as_deref().unwrap_or("")),
+                ctx,
+            );
+            let inner: Vec<BoaValue> =
+                rules.iter().map(|r| cssom_rule_object(r, ctx)).collect();
+            set(&obj, "cssRules", BoaValue::from(JsArray::from_iter(inner, ctx)), ctx);
+        }
+        CssRule::Layer { name, rules } => {
+            set(&obj, "name", js_str(name.as_deref().unwrap_or("")), ctx);
+            let inner: Vec<BoaValue> =
+                rules.iter().map(|r| cssom_rule_object(r, ctx)).collect();
+            set(&obj, "cssRules", BoaValue::from(JsArray::from_iter(inner, ctx)), ctx);
+        }
+        CssRule::LayerStatement { names } => {
+            let inner: Vec<BoaValue> = names.iter().map(|n| js_str(n)).collect();
+            set(&obj, "nameList", BoaValue::from(JsArray::from_iter(inner, ctx)), ctx);
+        }
+        CssRule::Import { url, media, .. } => {
+            set(&obj, "type", BoaValue::from(3), ctx);
+            set(&obj, "href", js_str(url), ctx);
+            set(&obj, "mediaText", js_str(media), ctx);
+        }
+        CssRule::FontFace { declarations } => {
+            set(&obj, "type", BoaValue::from(5), ctx);
+            let style = ObjectInitializer::new(ctx).build();
+            set(&style, "cssText", js_str(&declarations.to_css()), ctx);
+            set(&obj, "style", BoaValue::from(style), ctx);
+        }
+        CssRule::Unknown { name, .. } => {
+            set(&obj, "name", js_str(name), ctx);
+        }
+    }
+    BoaValue::from(obj)
+}
+
 fn build_document_proto(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
@@ -6604,6 +6678,65 @@ fn build_document_proto(
         )
     });
     define_accessor(&proto, "forms", Some(get), None, ctx)?;
+    // M223: `document.styleSheets` — CSSOM tier 1 snapshot
+    // (fresh per access): one sheet per <style> (parsed
+    // cssRules) and per stylesheet <link> (href only; the JS
+    // realm does not hold fetched external sheets, so their
+    // cssRules are empty — recorded remainder).
+    let get = native_fn(ctx, "get styleSheets", 0, state, |this, _args, _state, ctx| {
+        let root = this_node(this)?;
+        let mut sheets: Vec<BoaValue> = Vec::new();
+        for node in descendants_inclusive(&root) {
+            let (tag, href, disabled) = {
+                let b = node.borrow();
+                (
+                    b.tag_name_lower().unwrap_or_default(),
+                    b.get_attribute("href").map(|s| s.to_string()),
+                    b.get_attribute("disabled").is_some(),
+                )
+            };
+            if tag == "style" {
+                let sheet = veyra_css::Stylesheet::parse(&text_content(&node));
+                let obj = ObjectInitializer::new(ctx).build();
+                let rules: Vec<BoaValue> =
+                    sheet.rules.iter().map(|r| cssom_rule_object(r, ctx)).collect();
+                let _ = obj.set(
+                    js_string!("cssRules"),
+                    BoaValue::from(JsArray::from_iter(rules, ctx)),
+                    false,
+                    ctx,
+                );
+                let _ = obj.set(js_string!("href"), BoaValue::null(), false, ctx);
+                let _ = obj.set(js_string!("disabled"), BoaValue::from(disabled), false, ctx);
+                sheets.push(BoaValue::from(obj));
+            } else if tag == "link" {
+                let rel = node
+                    .borrow()
+                    .get_attribute("rel")
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if rel.split_whitespace().any(|t| t == "stylesheet") {
+                    let obj = ObjectInitializer::new(ctx).build();
+                    let _ = obj.set(
+                        js_string!("cssRules"),
+                        BoaValue::from(JsArray::from_iter(Vec::<BoaValue>::new(), ctx)),
+                        false,
+                        ctx,
+                    );
+                    let _ = obj.set(
+                        js_string!("href"),
+                        href.as_deref().map(js_str).unwrap_or_else(BoaValue::null),
+                        false,
+                        ctx,
+                    );
+                    let _ = obj.set(js_string!("disabled"), BoaValue::from(disabled), false, ctx);
+                    sheets.push(BoaValue::from(obj));
+                }
+            }
+        }
+        Ok(BoaValue::from(JsArray::from_iter(sheets, ctx)))
+    });
+    define_accessor(&proto, "styleSheets", Some(get), None, ctx)?;
     // M200 A200-H39: document.images/links/embeds/scripts/anchors
     // — [SameObject] live HTMLCollections (WHATWG §3.1.7).
     for (name, filter) in [
@@ -7115,7 +7248,7 @@ fn point_args(args: &[BoaValue], ctx: &mut Context) -> Option<(f64, f64)> {
 
 /// The driver-read camelCase properties (plan §3.1): the
 /// camelCase name and the kebab-case property it reads.
-const COMPUTED_CAMEL_PROPS: [(&str, &str); 13] = [
+const COMPUTED_CAMEL_PROPS: [(&str, &str); 15] = [
     ("display", "display"),
     ("visibility", "visibility"),
     ("cursor", "cursor"),
@@ -7131,6 +7264,8 @@ const COMPUTED_CAMEL_PROPS: [(&str, &str); 13] = [
     ("paddingTop", "padding-top"),
     ("paddingRight", "padding-right"),
     ("paddingBottom", "padding-bottom"),
+    ("containerType", "container-type"),
+    ("containerName", "container-name"),
 ];
 
 /// Build the snapshot `CSSStyleDeclaration`-like object for

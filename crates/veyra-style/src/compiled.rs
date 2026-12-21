@@ -65,6 +65,18 @@ pub struct CompiledRule {
     /// M219: cascade-layer order index (first-appearance
     /// order across all sheets); `None` = unlayered.
     pub layer: Option<usize>,
+    /// M223: enclosing `@container` queries (outermost
+    /// first). Empty for ordinary rules; a non-empty list is
+    /// evaluated per element against its ancestor containers
+    /// (compile time cannot know container sizes).
+    pub containers: Vec<ContainerQuery>,
+}
+
+/// M223: one `@container [name] <condition>` gate on a rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerQuery {
+    pub name: Option<String>,
+    pub condition: String,
 }
 
 /// M219: layer-name registry for one `compile_sheets` pass.
@@ -104,7 +116,7 @@ pub fn compile_sheets(sheets: &[(Stylesheet, Origin)], viewport: &Viewport) -> V
     let mut out = Vec::new();
     let mut layers = LayerOrder::default();
     for (sheet, origin) in sheets {
-        compile_rules(&sheet.rules, *origin, &mut out, viewport, &mut layers, None, None);
+        compile_rules(&sheet.rules, *origin, &mut out, viewport, &mut layers, None, None, &[]);
     }
     out
 }
@@ -118,6 +130,7 @@ fn compile_rules(
     layers: &mut LayerOrder,
     layer: Option<usize>,
     layer_path: Option<&str>,
+    containers: &[ContainerQuery],
 ) {
     for rule in rules {
         match rule {
@@ -146,11 +159,12 @@ fn compile_rules(
                     origin,
                     seq: out.len(),
                     layer,
+                    containers: containers.to_vec(),
                 });
             }
             CssRule::Media { condition, rules } => {
                 if media_applies(condition, viewport) {
-                    compile_rules(rules, origin, out, viewport, layers, layer, layer_path);
+                    compile_rules(rules, origin, out, viewport, layers, layer, layer_path, containers);
                 }
             }
             CssRule::Supports { condition, rules } => {
@@ -158,7 +172,7 @@ fn compile_rules(
                 // Conditional 3 §3); a false condition compiles
                 // nothing.
                 if supports_condition(condition) {
-                    compile_rules(rules, origin, out, viewport, layers, layer, layer_path);
+                    compile_rules(rules, origin, out, viewport, layers, layer, layer_path, containers);
                 }
             }
             CssRule::Layer { name, rules } => {
@@ -174,7 +188,17 @@ fn compile_rules(
                     }
                     None => layers.anonymous(layer_path),
                 };
-                compile_rules(rules, origin, out, viewport, layers, Some(idx), Some(&path));
+                compile_rules(rules, origin, out, viewport, layers, Some(idx), Some(&path), containers);
+            }
+            CssRule::Container { name, condition, rules } => {
+                // M223: always compile; per-element filtering
+                // happens in collect (sizes are layout output).
+                let mut nested = containers.to_vec();
+                nested.push(ContainerQuery {
+                    name: name.clone(),
+                    condition: condition.clone(),
+                });
+                compile_rules(rules, origin, out, viewport, layers, layer, layer_path, &nested);
             }
             CssRule::LayerStatement { names } => {
                 // M219: order declaration only — registers

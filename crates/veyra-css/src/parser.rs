@@ -156,7 +156,7 @@ impl Parser {
         }
         let prelude_str = tokens_to_css(&prelude).trim().to_string();
         match name.as_str() {
-            "media" | "supports" => {
+            "media" | "supports" | "container" => {
                 if terminator != 1 {
                     if terminator == 2 {
                         self.bump();
@@ -177,8 +177,14 @@ impl Parser {
                 self.depth -= 1;
                 if name == "media" {
                     Some(CssRule::Media { condition: prelude_str, rules: inner })
-                } else {
+                } else if name == "supports" {
                     Some(CssRule::Supports { condition: prelude_str, rules: inner })
+                } else {
+                    // M223: `@container [name] <condition>` — an
+                    // optional leading ident (not `not`/`and`/`or`/
+                    // `style`) is the container name.
+                    let (cname, condition) = split_container_prelude(&prelude_str);
+                    Some(CssRule::Container { name: cname, condition, rules: inner })
                 }
             }
             "import" => {
@@ -696,5 +702,26 @@ mod tests {
         let decls = &sheet.style_rules()[0].declarations;
         assert_eq!(decls.get("--main").unwrap().property, "--main");
         assert!(matches!(decls.get("color").unwrap().value, CssValue::Var(_)));
+    }
+}
+
+/// M223: split an `@container` prelude into the optional
+/// container name and the query condition.
+fn split_container_prelude(prelude: &str) -> (Option<String>, String) {
+    let t = prelude.trim();
+    if t.starts_with('(') {
+        return (None, t.to_string());
+    }
+    let mut parts = t.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+    let lower = first.to_ascii_lowercase();
+    if !first.is_empty()
+        && !matches!(lower.as_str(), "not" | "and" | "or" | "style")
+        && !rest.is_empty()
+    {
+        (Some(first.to_string()), rest.to_string())
+    } else {
+        (None, t.to_string())
     }
 }

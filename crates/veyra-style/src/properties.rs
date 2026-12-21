@@ -26,6 +26,8 @@ pub enum PropertyId {
     BorderRadius, BorderTopLeftRadius, BorderTopRightRadius,
     BorderBottomRightRadius, BorderBottomLeftRadius,
     BoxShadow, TextShadow, Transform, TransformOrigin,
+    // --- M223: container queries ---
+    ContainerType, ContainerName,
     Custom(String),
     Unknown(String),
 }
@@ -122,6 +124,9 @@ impl PropertyId {
             "text-shadow" => PropertyId::TextShadow,
             "transform" => PropertyId::Transform,
             "transform-origin" => PropertyId::TransformOrigin,
+            "container-type" => PropertyId::ContainerType,
+            "container-name" => PropertyId::ContainerName,
+            "container" => PropertyId::ContainerType, // shorthand marker; expanded before use
             other => PropertyId::Unknown(other.to_string()),
         }
     }
@@ -207,6 +212,8 @@ impl PropertyId {
             PropertyId::TextShadow => "text-shadow",
             PropertyId::Transform => "transform",
             PropertyId::TransformOrigin => "transform-origin",
+            PropertyId::ContainerType => "container-type",
+            PropertyId::ContainerName => "container-name",
             PropertyId::Custom(s) | PropertyId::Unknown(s) => s.as_str(),
         }
     }
@@ -301,13 +308,15 @@ impl PropertyId {
             PropertyId::TextShadow => 76,
             PropertyId::Transform => 77,
             PropertyId::TransformOrigin => 78,
+            PropertyId::ContainerType => 79,
+            PropertyId::ContainerName => 80,
             PropertyId::Custom(_) | PropertyId::Unknown(_) => return None,
         })
     }
 
     /// M75: number of slots `PropertyId::slot` can return
     /// (`0..KNOWN_SLOT_COUNT`).
-    pub const KNOWN_SLOT_COUNT: usize = 79;
+    pub const KNOWN_SLOT_COUNT: usize = 81;
 
     /// M95: all 79 known properties in slot order — the single
     /// enumeration of the property universe. `name()` stays the
@@ -348,6 +357,7 @@ impl PropertyId {
             PropertyId::BorderBottomRightRadius, PropertyId::BorderBottomLeftRadius,
             PropertyId::BoxShadow, PropertyId::TextShadow, PropertyId::Transform,
             PropertyId::TransformOrigin,
+            PropertyId::ContainerType, PropertyId::ContainerName,
         ]
     }
 
@@ -452,6 +462,8 @@ impl PropertyId {
                 CssValue::Percentage(50.0),
                 CssValue::Percentage(50.0),
             ]),
+            PropertyId::ContainerType => CssValue::Keyword("normal".to_string()),
+            PropertyId::ContainerName => CssValue::Keyword("none".to_string()),
             PropertyId::Custom(_) => CssValue::Keyword(String::new()),
             PropertyId::Unknown(_) => CssValue::Keyword(String::new()),
         }
@@ -459,7 +471,7 @@ impl PropertyId {
 }
 
 fn is_shorthand(name: &str) -> bool {
-    matches!(name, "margin" | "padding" | "border" | "background" | "font" | "flex" | "flex-flow" | "gap" | "overflow" | "border-radius" | "grid-column" | "grid-row")
+    matches!(name, "margin" | "padding" | "border" | "background" | "font" | "flex" | "flex-flow" | "gap" | "overflow" | "border-radius" | "grid-column" | "grid-row" | "container")
 }
 
 fn components(value: &CssValue) -> Vec<CssValue> {
@@ -500,6 +512,7 @@ fn shorthand_longhands(name: &str) -> &'static [PropertyId] {
         ],
         "grid-column" => &[GridColumnStart, GridColumnEnd],
         "grid-row" => &[GridRowStart, GridRowEnd],
+        "container" => &[ContainerName, ContainerType],
         _ => &[],
     }
 }
@@ -942,6 +955,41 @@ pub fn expand_shorthand(decl: &Declaration) -> Vec<Declaration> {
                 make_decl(PropertyId::BorderBottomLeftRadius, bl, decl),
             ]
         }
+        "container" => {
+            // M223: `container: <name> / <type>`, `container:
+            // <type>`, or `container: <name>` (type resets to
+            // normal). The slash arrives inside the raw value;
+            // components() splits on whitespace only, so parse
+            // the raw text.
+            let raw = decl.raw_value.trim().to_ascii_lowercase();
+            let (name_part, type_part) = match raw.split_once('/') {
+                Some((n, t)) => (n.trim().to_string(), t.trim().to_string()),
+                None => {
+                    if matches!(raw.as_str(), "normal" | "inline-size" | "size") {
+                        ("none".to_string(), raw.clone())
+                    } else {
+                        (raw.clone(), "normal".to_string())
+                    }
+                }
+            };
+            if !matches!(type_part.as_str(), "normal" | "inline-size" | "size")
+                || name_part.is_empty()
+            {
+                return Vec::new();
+            }
+            vec![
+                make_decl(
+                    PropertyId::ContainerName,
+                    CssValue::Keyword(name_part),
+                    decl,
+                ),
+                make_decl(
+                    PropertyId::ContainerType,
+                    CssValue::Keyword(type_part),
+                    decl,
+                ),
+            ]
+        }
         _ => vec![decl.clone()],
     }
 }
@@ -1350,6 +1398,23 @@ pub fn validate_value(prop: &PropertyId, value: &CssValue) -> bool {
             }
             _ => is_length_or_pct(value)
                 || is_keyword_in(value, &["left", "center", "right", "top", "bottom"]),
+        },
+        PropertyId::ContainerType => {
+            is_keyword_in(value, &["normal", "inline-size", "size"])
+        }
+        PropertyId::ContainerName => match value {
+            CssValue::Keyword(k) => {
+                !k.is_empty()
+                    && k.split_whitespace().all(|n| {
+                        !matches!(n, "none" | "and" | "or" | "not" | "style")
+                            || n == "none"
+                    })
+            }
+            CssValue::List(items) => {
+                !items.is_empty()
+                    && items.iter().all(|c| matches!(c, CssValue::Keyword(k) if !k.is_empty()))
+            }
+            _ => false,
         },
         PropertyId::Custom(_) => true,
         PropertyId::Unknown(_) => false,

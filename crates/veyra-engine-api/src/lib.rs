@@ -797,6 +797,9 @@ pub struct Engine {
     compositor: Option<Compositor>,
     /// Set when style/layout/paint invalidation must rebuild layers.
     compositor_dirty: bool,
+    /// M223: re-entrancy guard for the container-size feedback
+    /// relayout (one extra style+layout pass, never a loop).
+    container_feedback: bool,
     /// Owned HTTP client (real `HyperClient` with the `network`
     /// feature, `NullClient` without it or when client construction
     /// fails). Built once; every fetch blocks on its runtime.
@@ -1415,6 +1418,7 @@ impl Engine {
             canvas_tab: None,
             compositor: None,
             compositor_dirty: false,
+            container_feedback: false,
             http_client,
             resource_loaders: RefCell::new(HashMap::new()),
             loader_max_resources: 512,
@@ -10650,6 +10654,47 @@ impl Engine {
         // top tree, so gating on the top rebuild would leave
         // stale/absent child rects.
         self.layout_frames(measurer);
+        // M223: @container size feedback. Container queries
+        // are evaluated during style computation, but container
+        // sizes are layout output — so after a layout pass,
+        // feed the laid-out content-box sizes of container
+        // elements back into the style engine; when they moved,
+        // recompute styles and relayout exactly once (guarded,
+        // no oscillation loop). The definite-px fallback covers
+        // the pre-layout pass for explicitly sized containers.
+        if !self.container_feedback && self.style_engine.has_container_rules() {
+            let mut sizes: HashMap<usize, (f32, f32)> = HashMap::new();
+            if let Some(root) = self.layout_engine.tree().and_then(|t| t.root.as_ref()) {
+                fn collect(
+                    node: &veyra_layout::LayoutNode,
+                    out: &mut HashMap<usize, (f32, f32)>,
+                ) {
+                    if let Some(dom) = &node.node {
+                        let ctype = node
+                            .style
+                            .get(PropertyId::ContainerType)
+                            .map(|v| v.to_css())
+                            .unwrap_or_default();
+                        if ctype == "inline-size" || ctype == "size" {
+                            out.insert(
+                                Rc::as_ptr(dom) as usize,
+                                (node.box_model.content.width, node.box_model.content.height),
+                            );
+                        }
+                    }
+                    for child in &node.children {
+                        collect(child, out);
+                    }
+                }
+                collect(root, &mut sizes);
+            }
+            if self.style_engine.set_container_sizes(sizes) {
+                self.container_feedback = true;
+                self.mark_style_dirty();
+                let _ = self.layout_with_measurer(viewport_width, viewport_height, measurer);
+                self.container_feedback = false;
+            }
+        }
         self.layout_engine.tree().unwrap_or(&self.fallback_tree)
     }
 
