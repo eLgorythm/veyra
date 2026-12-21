@@ -1,0 +1,11 @@
+{
+  "dependencies": {
+    "playwright-core": "^1.66.1",
+    "ws": "8.23.1"
+  },
+  "description": "Real playwright-core integration test for the Veyra DevTools CDP server. Test-only; not shipped. (puppeteer-core was removed as a test target by El's decision 2026-11-08 03:33 WIB — Playwright is the sole Fase 3 client gate; the Fase 0 puppeteer handshake log is retained as evidence in docs/DEVTOOLS_EVALUATION.md.)",
+  "license": "MIT",
+  "name": "veyra-devtools-client-tests",
+  "private": true,
+  "version": "0.1.0"
+}

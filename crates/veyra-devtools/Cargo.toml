@@ -1,0 +1,24 @@
+[package]
+name = "veyra-devtools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Veyra DevTools: CDP-compatible automation server (Chrome DevTools Protocol over WebSocket, loopback-only, opt-in)"
+
+[dependencies]
+# Full engine: screenshots need `skia`, navigation needs `network`,
+# evaluate needs `js`, subresources need `resources`. The DevTools
+# server always runs the whole engine; there is no reduced build.
+veyra-engine-api = { path = "../veyra-engine-api" }
+veyra-core = { path = "../veyra-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+# The §7-decided transport. Only new shipped dependency in M21.
+tokio-tungstenite = "0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+
+[dev-dependencies]
+# Screenshot content test: decode the captured PNG and assert real
+# rendered colors (not just byte length).
+image = "0.25"
