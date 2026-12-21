@@ -1,0 +1,35 @@
+[package]
+name = "veyra-resource"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Resource loader for Veyra Core: external stylesheets, scripts and images, plus the fetch() hook types (Milestone 8)"
+
+[features]
+default = ["resources"]
+# Image decoding (`image` crate: PNG/JPEG/GIF/WebP). Without it,
+# `decode_image` always fails honestly with `DecodeUnsupported` —
+# the loader still fetches stylesheets and scripts, but no image
+# ever decodes.
+resources = ["dep:image"]
+
+[dependencies]
+veyra-dom = { path = "../veyra-dom" }
+veyra-core = { path = "../veyra-core" }
+veyra-css = { path = "../veyra-css" }
+veyra-style = { path = "../veyra-style" }
+veyra-net = { path = "../veyra-net", default-features = false }
+# M46: the preload scanner decodes attribute values with the
+# TOKENIZER's own `decode_entities_in_attribute` (scan.rs) — the
+# scanner's contract is to mirror the tokenizer, so the decode
+# must be the same function, not a copy. `veyra-html` depends only
+# on `veyra-dom`, so this adds no cycle.
+veyra-html = { path = "../veyra-html" }
+# M68: Digest auth — RustCrypto hashes + randomness (audited,
+# minimal transitive deps: digest, block-buffer, crypto-common,
+# cfg-if). `md-5`/`sha2` are the hash primitives; `getrandom`
+# feeds `new_cnonce`. No hand-rolled hashes.
+md-5 = "0.10"
+sha2 = "0.10"
+getrandom = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }

@@ -1,0 +1,20 @@
+[package]
+name = "veyra-style"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Veyra Core style engine: selector matching, cascade, inheritance and computed styles"
+
+[dependencies]
+veyra-css = { path = "../veyra-css" }
+veyra-dom = { path = "../veyra-dom" }
+
+[features]
+# M73: style-compute profiling counters (`profile.rs`). OFF by
+# default — with it off the module is empty and every call site
+# is cfg'd out, so the shipped hot path is byte-identical to the
+# uninstrumented build. The bench enables it explicitly.
+style-profiling = []
+
+[dev-dependencies]
+veyra-html = { path = "../veyra-html" }

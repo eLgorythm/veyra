@@ -1,0 +1,37 @@
+[package]
+name = "veyra-paint"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Paint engine for Veyra Core: display lists and software rasterization"
+
+[features]
+default = ["skia"]
+# Software rasterization via tiny-skia + fontdue (verified by the M4
+# raster spike: tiny-skia 0.11.4, fontdue 0.9.5, png 0.17.16).
+# Without this feature only NullRasterizer exists; `veyra paint`
+# can still build and dump a display list, but cannot write PNG.
+skia = ["dep:tiny-skia", "dep:fontdue", "dep:png"]
+# Real text shaping via fontdb + rustybuzz (shared with veyra-layout).
+# Default OFF: the default build stays dependency-light.
+real-text = ["veyra-layout/real-text", "dep:fontdb", "dep:rustybuzz"]
+
+[dependencies]
+veyra-dom = { path = "../veyra-dom" }
+veyra-core = { path = "../veyra-core" }
+veyra-css = { path = "../veyra-css" }
+veyra-style = { path = "../veyra-style" }
+veyra-layout = { path = "../veyra-layout" }
+# Decoded-image type only (M8): the `image` decoder crate stays
+# behind veyra-resource's `resources` feature; a no-default-features
+# veyra-paint build carries no image dependency at all.
+veyra-resource = { path = "../veyra-resource", default-features = false }
+tiny-skia = { version = "0.11", optional = true }
+fontdue = { version = "0.9", optional = true }
+png = { version = "0.17", optional = true }
+fontdb = { version = "0.21", optional = true }
+rustybuzz = { version = "0.14", optional = true }
+
+[dev-dependencies]
+veyra-html = { path = "../veyra-html" }
+veyra-engine-api = { path = "../veyra-engine-api" }
