@@ -1,0 +1,5 @@
+# M220 Plan — Cleanup antrean Medium audit M200
+Baseline M219 5c24aa4 (+README 1d83894,1047eb6) regresi 390 jscompat 149+149+6 matrix 221/136 battery 2095/2117/2095 gate READY Critical/High 0.
+Scope (dashboard queueItems queued): #26 cache key URL saja (Vary/Authorization), #29 cap keras patahkan halaman nyata (64 resource/5MB/32MB/script 1MB/redirect 5), #30 WebSocket timeout/bounded channel/cookie, #31 dokumen frame MIME/status gate, #33 kompresi HTTP Accept-Encoding/gzip, #34 Referer + Origin POST same-origin, #41 error navigasi CDP errorText, #42 address host:port + data URL, #62 bundle Low (yang murah & aman).
+DI LUAR scope: #61 follow-up fitur (IDBDatabase EventTarget, worker.onerror, BroadcastChannel, showModal, @container, screencast dll) — itu fitur, tetap queued. Parked tetap parked.
+Aturan: audit tiap item lawan kode aktual dulu — item yang ternyata sudah tertutup milestone sesudah M200 ditutup dengan bukti tes, bukan dikerjakan ulang. Hash M11 TIDAK boleh bergerak. TND 104/47 identik kanonis. Gate diskriminan baru (playwright+BiDi) vs negctl binary M219. Battery, regresi 390+gate baru, raw 17, Gate3 23, jscompat 149+149+6.
