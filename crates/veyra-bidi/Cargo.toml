@@ -1,0 +1,38 @@
+[package]
+name = "veyra-bidi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Veyra BiDi: WebDriver BiDi (W3C) automation server over WebSocket, loopback-only, opt-in"
+
+[dependencies]
+# EngineActor ONLY (protocol-agnostic facade) — never the CDP
+# server/dispatch. The BiDi server is a thin front-end on the
+# same actor M21 built; no new engine thread is written here.
+veyra-devtools = { path = "../veyra-devtools" }
+# veyra-engine-api: needed DESPITE the actor-only rule, because
+# the actor's own public types are parameterized by engine-api
+# types (`EvaluateOutcome.result: Result<JsValue, JsError>`,
+# `console_new: Vec<ConsoleEntry>`). Mapping a completion value
+# to a BiDi RemoteValue means matching `JsValue` variants
+# (including the real object handle `JsValue::Object(JsObjectId)`)
+# and building `CallArgument`s — there is no actor-level helper
+# to route through, and adding one would mean modifying the
+# frozen CDP crate. The CDP server (M21) imports the same types
+# the same way. No engine logic is duplicated here.
+veyra-engine-api = { path = "../veyra-engine-api" }
+# URL parsing for `storage.setCookie`'s `goog:url` (M42): the
+# cookie's domain/path/secure derive from the URL exactly as
+# the CDP parser derives them from `url`.
+veyra-core = { path = "../veyra-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+# The §7-decided transport, reused from M21.
+tokio-tungstenite = "0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+
+[dev-dependencies]
+# Screenshot content test: decode the captured PNG and assert real
+# rendered colors (not just byte length) — same as M21.
+image = "0.25"

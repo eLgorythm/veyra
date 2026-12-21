@@ -1,0 +1,29 @@
+[workspace]
+members = [
+    "crates/veyra-dom",
+    "crates/veyra-css",
+    "crates/veyra-style",
+    "crates/veyra-html",
+    "crates/veyra-layout",
+    "crates/veyra-paint",
+    "crates/veyra-compositor",
+    "crates/veyra-core",
+    "crates/veyra-engine-api",
+    "crates/veyra-cli",
+    "crates/veyra-net",
+    "crates/veyra-js",
+    "crates/veyra-resource",
+    "crates/veyra-devtools",
+    "crates/veyra-bidi",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["0xFND Labs"]
+
+[profile.release]
+opt-level = 2
+debug = false
