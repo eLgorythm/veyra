@@ -1294,6 +1294,21 @@ struct Session {
     /// Isolated worlds created per child frame (M179),
     /// replayed on frame navigation like `worlds`.
     frame_worlds: HashMap<u64, Vec<WorldCtx>>,
+    /// M224: active `Page.startScreencast` on this session.
+    screencast: Option<Screencast>,
+}
+
+/// M224: per-session screencast state. One frame in flight:
+/// `awaiting_ack` holds its sessionId until `screencastFrameAck`.
+#[derive(Debug)]
+struct Screencast {
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    every_nth: u64,
+    next_session_id: i64,
+    awaiting_ack: Option<i64>,
+    candidates: u64,
+    last_hash: Option<u64>,
 }
 
 /// M204 H13: one isolated world on a session: the client
@@ -1364,6 +1379,7 @@ impl Session {
             performance_enabled: false,
             frame_contexts: HashMap::new(),
             frame_worlds: HashMap::new(),
+            screencast: None,
         }
     }
 
@@ -2256,6 +2272,91 @@ impl Connection {
             SessionKey::Default => self.default_session.as_mut(),
             SessionKey::Named(id) => self.sessions.get_mut(id),
         }
+    }
+
+    /// M224: any session wants a screencast capture tick.
+    fn screencast_due(&self) -> bool {
+        let due = |s: &Session| {
+            s.screencast.as_ref().is_some_and(|sc| sc.awaiting_ack.is_none())
+        };
+        self.default_session.as_ref().is_some_and(due)
+            || self.sessions.values().any(due)
+    }
+
+    /// M224: capture + emit due screencast frames (initial and
+    /// on-change; unchanged raster emits nothing). Returns event
+    /// texts to send. One frame in flight per session until ack.
+    async fn screencast_tick(&mut self) -> Vec<String> {
+        let mut jobs: Vec<(Option<String>, u64, Option<u32>, Option<u32>)> = vec![];
+        if let Some(s) = &self.default_session {
+            if let (Some(t), Some(sc)) = (s.target_id, &s.screencast) {
+                if sc.awaiting_ack.is_none() {
+                    jobs.push((None, t, sc.max_width, sc.max_height));
+                }
+            }
+        }
+        for (id, s) in &self.sessions {
+            if let (Some(t), Some(sc)) = (s.target_id, &s.screencast) {
+                if sc.awaiting_ack.is_none() {
+                    jobs.push((Some(id.clone()), t, sc.max_width, sc.max_height));
+                }
+            }
+        }
+        let mut out = vec![];
+        for (sid, target_id, mw, mh) in jobs {
+            let frame = self.state.actor.screencast_frame(target_id, mw, mh).await;
+            let Some(Ok(Some((png, _fw, _fh, sx, sy, vw, vh)))) = frame else {
+                continue;
+            };
+            // FNV-1a over the encoded frame: change detection.
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for b in &png {
+                hash ^= *b as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            let session = match &sid {
+                None => self.default_session.as_mut(),
+                Some(id) => self.sessions.get_mut(id),
+            };
+            let Some(sc) = session.and_then(|s| s.screencast.as_mut()) else {
+                continue;
+            };
+            if sc.last_hash == Some(hash) {
+                continue;
+            }
+            sc.candidates += 1;
+            if (sc.candidates - 1) % sc.every_nth != 0 {
+                sc.last_hash = Some(hash);
+                continue;
+            }
+            sc.last_hash = Some(hash);
+            let frame_session = sc.next_session_id;
+            sc.next_session_id += 1;
+            sc.awaiting_ack = Some(frame_session);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let params = json!({
+                "data": encode_base64(&png),
+                "metadata": {
+                    "offsetTop": 0,
+                    "pageScaleFactor": 1,
+                    "deviceWidth": vw,
+                    "deviceHeight": vh,
+                    "scrollOffsetX": sx,
+                    "scrollOffsetY": sy,
+                    "timestamp": ts,
+                },
+                "sessionId": frame_session,
+            });
+            let event = match &sid {
+                None => CdpEvent::new("Page.screencastFrame", params),
+                Some(id) => CdpEvent::for_session("Page.screencastFrame", id, params),
+            };
+            out.push(event.to_text());
+        }
+        out
     }
 
     /// M163 D3: record the AX nodes a query response carried
@@ -4582,6 +4683,72 @@ impl Connection {
                         INVALID_REQUEST,
                         "DevTools server is shutting down".to_string(),
                     )),
+                }
+            }
+            // Screencast (M224): real raster frames on change,
+            // one in flight until ack. PNG only (no JPEG encoder
+            // in tree — jpeg errors, never a fake JPEG, same as
+            // captureScreenshot); quality validated, ignored for png.
+            "Page.startScreencast" => {
+                let target_id = self.require_target(&session_key)?;
+                let _ = target_id;
+                let format = params.get("format").and_then(Value::as_str).unwrap_or("png");
+                if format != "png" {
+                    return Err((INVALID_PARAMS,
+                        format!("screencast format not supported: {format} (only png)")));
+                }
+                if let Some(q) = params.get("quality").and_then(Value::as_i64) {
+                    if !(0..=100).contains(&q) {
+                        return Err((INVALID_PARAMS, "quality must be 0-100".to_string()));
+                    }
+                }
+                let dim = |k: &str| -> Result<Option<u32>, (i64, String)> {
+                    match params.get(k) {
+                        None => Ok(None),
+                        Some(v) => v.as_u64().filter(|&n| n > 0 && n <= 8192)
+                            .map(|n| Some(n as u32))
+                            .ok_or((INVALID_PARAMS, format!("{k} must be 1-8192"))),
+                    }
+                };
+                let max_width = dim("maxWidth")?;
+                let max_height = dim("maxHeight")?;
+                let every_nth = match params.get("everyNthFrame") {
+                    None => 1,
+                    Some(v) => v.as_u64().filter(|&n| n >= 1)
+                        .ok_or((INVALID_PARAMS, "everyNthFrame must be >= 1".to_string()))?,
+                };
+                match self.session_mut(&session_key) {
+                    Some(session) => {
+                        session.screencast = Some(Screencast {
+                            max_width, max_height, every_nth,
+                            next_session_id: 1, awaiting_ack: None,
+                            candidates: 0, last_hash: None,
+                        });
+                        Ok((json!({}), vec![]))
+                    }
+                    None => Err((INVALID_PARAMS,
+                        "this method requires an attached target session".to_string())),
+                }
+            }
+            "Page.stopScreencast" => {
+                self.require_target(&session_key)?;
+                if let Some(session) = self.session_mut(&session_key) {
+                    session.screencast = None;
+                }
+                Ok((json!({}), vec![]))
+            }
+            "Page.screencastFrameAck" => {
+                self.require_target(&session_key)?;
+                let ack = params.get("sessionId").and_then(Value::as_i64)
+                    .ok_or((INVALID_PARAMS, "missing sessionId".to_string()))?;
+                match self.session_mut(&session_key).and_then(|s| s.screencast.as_mut()) {
+                    Some(sc) if sc.awaiting_ack == Some(ack) => {
+                        sc.awaiting_ack = None;
+                        Ok((json!({}), vec![]))
+                    }
+                    Some(_) => Err((INVALID_PARAMS,
+                        format!("no screencast frame awaiting ack {ack}"))),
+                    None => Err((INVALID_PARAMS, "screencast is not running".to_string())),
                 }
             }
             // Layout metrics (M25). No parameters (extra fields
@@ -8970,6 +9137,22 @@ async fn run_connection(
                         break;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            // M224: screencast capture tick (100ms) while any
+            // session streams and no frame awaits ack.
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)),
+                if conn.screencast_due() => {
+                let texts = conn.screencast_tick().await;
+                let mut failed = false;
+                for out in texts {
+                    if sink.send(Message::Text(out.into())).await.is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed {
+                    break;
                 }
             }
             // M163 fix round 2b: flush the `pending_prompt`

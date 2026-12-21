@@ -10954,6 +10954,54 @@ impl Engine {
         Ok(None)
     }
 
+    /// M224 screencast frame: composite the viewport, downscale
+    /// (nearest-neighbour, aspect preserved) to fit `max_width` x
+    /// `max_height` when either is set, encode PNG. Returns
+    /// (png, frame_width, frame_height). `None` when `skia` off.
+    #[cfg(feature = "skia")]
+    pub fn screencast_png(
+        &mut self,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+    ) -> Option<(Vec<u8>, u32, u32)> {
+        let vp = self.viewport();
+        let _ = self.layout(vp.width, vp.height);
+        let out = self.composite_now();
+        let src = &out.pixmap;
+        let mut scale = 1.0f64;
+        if let Some(mw) = max_width.filter(|&w| w > 0) {
+            scale = scale.min(mw as f64 / src.width.max(1) as f64);
+        }
+        if let Some(mh) = max_height.filter(|&h| h > 0) {
+            scale = scale.min(mh as f64 / src.height.max(1) as f64);
+        }
+        if scale >= 1.0 {
+            return Some((encode_png(src), src.width, src.height));
+        }
+        let dw = ((src.width as f64 * scale).floor() as u32).max(1);
+        let dh = ((src.height as f64 * scale).floor() as u32).max(1);
+        let mut dst = Pixmap::new(dw, dh);
+        for y in 0..dh {
+            let sy = (y as u64 * src.height as u64 / dh as u64) as usize;
+            for x in 0..dw {
+                let sx = (x as u64 * src.width as u64 / dw as u64) as usize;
+                let si = (sy * src.width as usize + sx) * 4;
+                let di = (y as usize * dw as usize + x as usize) * 4;
+                dst.rgba[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
+            }
+        }
+        Some((encode_png(&dst), dw, dh))
+    }
+
+    #[cfg(not(feature = "skia"))]
+    pub fn screencast_png(
+        &mut self,
+        _max_width: Option<u32>,
+        _max_height: Option<u32>,
+    ) -> Option<(Vec<u8>, u32, u32)> {
+        None
+    }
+
     /// Scroll a scrollable container by DOM node (M88: now
     /// the shared funnel for the CLI `scroll` command, CDP
     /// `DOM.scrollIntoViewIfNeeded`, and CDP/BiDi wheel —

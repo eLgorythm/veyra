@@ -876,6 +876,15 @@ pub enum EngineCommand {
         /// `None` from `composite_png`, not a missing target.
         reply: oneshot::Sender<Result<Option<Vec<u8>>, String>>,
     },
+    /// M224 CDP screencast frame for `target_id`, downscaled to
+    /// fit max bounds. Reply: (png, frame_w, frame_h, scroll_x,
+    /// scroll_y, viewport_w, viewport_h); Ok(None) = no rasterizer.
+    ScreencastFrame {
+        target_id: u64,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+        reply: oneshot::Sender<Result<Option<(Vec<u8>, u32, u32, f32, f32, f32, f32)>, String>>,
+    },
     /// CDP `Page.getLayoutMetrics` (M25): viewport + scrollable
     /// content size of `target_id`. Read-only. `Err` = no such
     /// target.
@@ -2426,6 +2435,21 @@ impl EngineActor {
         self.call(|reply| EngineCommand::Screenshot {
             target_id,
             clip,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn screencast_frame(
+        &self,
+        target_id: u64,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+    ) -> Option<Result<Option<(Vec<u8>, u32, u32, f32, f32, f32, f32)>, String>> {
+        self.call(|reply| EngineCommand::ScreencastFrame {
+            target_id,
+            max_width,
+            max_height,
             reply,
         })
         .await
@@ -4142,6 +4166,24 @@ fn engine_thread_main(
                         Some(clip) => engine.composite_png_clipped(vp.width, vp.height, clip),
                         None => Ok(engine.composite_png(vp.width, vp.height)),
                     }
+                } else {
+                    Err(format!("no such target: {target_id}"))
+                };
+                let _ = reply.send(out);
+            }
+            EngineCommand::ScreencastFrame {
+                target_id,
+                max_width,
+                max_height,
+                reply,
+            } => {
+                let out = if engine.browser_mut().switch_to_tab(target_id) {
+                    let m = engine.layout_metrics();
+                    Ok(engine.screencast_png(max_width, max_height).map(
+                        |(png, w, h)| {
+                            (png, w, h, m.scroll.x, m.scroll.y, m.viewport.width, m.viewport.height)
+                        },
+                    ))
                 } else {
                     Err(format!("no such target: {target_id}"))
                 };
