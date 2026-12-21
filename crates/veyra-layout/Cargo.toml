@@ -1,0 +1,24 @@
+[package]
+name = "veyra-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Veyra Core layout: hand-written box model, block/inline/flex layout over the Veyra DOM and computed styles"
+
+[dependencies]
+veyra-dom = { path = "../veyra-dom" }
+veyra-css = { path = "../veyra-css" }
+veyra-style = { path = "../veyra-style" }
+fontdb = { version = "0.21", optional = true }
+rustybuzz = { version = "0.14", optional = true }
+ttf-parser = { version = "0.21", optional = true }
+
+[features]
+default = []
+# Real font measurement (fontdb discovery + rustybuzz shaping +
+# ttf-parser advances/metrics). Default OFF so the default build stays
+# zero-dependency and reproducible; enable with --features real-text.
+real-text = ["dep:fontdb", "dep:rustybuzz", "dep:ttf-parser"]
+
+[dev-dependencies]
+veyra-html = { path = "../veyra-html" }

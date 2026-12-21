@@ -1,0 +1,73 @@
+[package]
+name = "veyra-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Veyra Core HTTP(S) page loader: hyper + rustls, redirect/cookie/cache policy owned by Veyra"
+
+[features]
+default = ["network"]
+# The whole client. Without it the crate only exposes the error
+# types, the redirect/cookie/cache policy modules, and NullClient.
+network = [
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:hyper-rustls",
+    "dep:rustls",
+    "dep:webpki-roots",
+    "dep:tokio",
+    "dep:http-body-util",
+    "dep:http",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:tokio-tungstenite",
+    "dep:tokio-rustls",
+    "dep:rustls-pki-types",
+    "dep:tower-service",
+    "dep:flate2",
+]
+
+[dependencies]
+veyra-core = { path = "../veyra-core" }
+
+# Exact feature sets proven by the M6 spike (~/net-spike):
+# hyper 1.12.0, hyper-util 0.1.21, hyper-rustls 0.27.10,
+# rustls 0.23.46, webpki-roots 1.0.11, tokio 1.54.1.
+hyper = { version = "1", features = ["client", "http1", "http2"], optional = true }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"], optional = true }
+hyper-rustls = { version = "0.27", features = ["webpki-roots", "http1", "http2", "native-tokio"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["tls12", "logging", "std"], optional = true }
+webpki-roots = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt", "time", "net", "sync"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+http = { version = "1", optional = true }
+bytes = { version = "1", optional = true }
+# M44: `join_all` for the concurrent `fetch_many` (already in
+# Cargo.lock via tokio-tungstenite — now a direct dependency).
+futures-util = { version = "0.3", optional = true }
+# M82: the WebSocket *client* (tokio-tungstenite 0.28, already in
+# Cargo.lock as the servers' dependency, default features only).
+# The `rustls-tls-webpki-roots` feature was NOT used: it would
+# pull webpki-roots 0.26.11, whose source is not in the local
+# registry cache, so `--offline` fails on it — no network fetch
+# was made. `wss` instead wraps the TCP stream in tokio-rustls
+# (0.26, already in Cargo.lock via hyper-rustls) with the same
+# webpki-roots 1.x trust roots as navigation; see ws_client.rs.
+tokio-tungstenite = { version = "0.28", optional = true }
+tokio-rustls = { version = "0.26", optional = true }
+# SNI names for `wss` (rustls-pki-types 1.x, already in Cargo.lock
+# via hyper-rustls).
+rustls-pki-types = { version = "1", optional = true }
+# M202: the PNA-filtering DNS resolver implements
+# tower-service::Service<Name> for hyper-util's HttpConnector
+# (already in Cargo.lock as hyper-util's own dependency).
+tower-service = { version = "0.3", optional = true }
+
+# M220 A200-M11: gzip/deflate content decoding (already in
+# Cargo.lock transitively; rust backend = miniz_oxide, no C).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
+# Test server (plain HTTP): hyper server-side.
+hyper = { version = "1", features = ["server", "http1"] }
