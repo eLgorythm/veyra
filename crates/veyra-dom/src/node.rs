@@ -286,6 +286,13 @@ pub struct Node {
     /// tracked explicitly. Approximation: one CSSOM write
     /// unblocks the whole attribute (recorded deviation).
     pub style_from_cssom: bool,
+    /// M222: `<dialog>` modal flag (spec internal slot; the
+    /// `open` attribute alone does not make a dialog modal).
+    pub dialog_modal: bool,
+    /// M222: `<dialog>` returnValue slot (not an attribute).
+    pub dialog_return_value: String,
+    /// M222: top-layer sequence for modal dialogs (paint order).
+    pub dialog_top_seq: u64,
 }
 
 impl fmt::Debug for Node {
@@ -307,6 +314,9 @@ impl Node {
             listeners: Vec::new(),
             shadow_root: None,
             style_from_cssom: false,
+            dialog_modal: false,
+            dialog_return_value: String::new(),
+            dialog_top_seq: 0,
         }))
     }
 

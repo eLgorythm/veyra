@@ -819,7 +819,7 @@ pub(crate) fn form_enctype(form: &NodeRef) -> String {
 /// `"get"` (spec).
 pub(crate) fn form_method(form: &NodeRef) -> String {
     match attr(form, "method").map(|m| m.to_ascii_lowercase()) {
-        Some(m) if m == "post" || m == "get" => m,
+        Some(m) if m == "post" || m == "get" || m == "dialog" => m,
         _ => "get".to_string(),
     }
 }
@@ -1000,10 +1000,42 @@ fn queue_submit(state: &Rc<RefCell<HostState>>, mut action: SubmitAction) {
 
 /// `form.submit()` (M66 §3.3): NO `submit` event (spec) — the
 /// submission queues directly.
+/// M222: form method=dialog closes the ancestor dialog with the
+/// submitter's value as returnValue; no navigation. Returns
+/// true when the dialog path handled the submission.
+fn dialog_submit(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    form: &NodeRef,
+    submitter: Option<&NodeRef>,
+) -> bool {
+    let method = submitter
+        .and_then(|s| attr(s, "formmethod"))
+        .or_else(|| attr(form, "method"))
+        .unwrap_or_default();
+    if !method.eq_ignore_ascii_case("dialog") {
+        return false;
+    }
+    let mut cur = parent_node(form);
+    while let Some(n) = cur {
+        if tag_of(&n).as_deref() == Some("dialog") {
+            let value = submitter.map(|s| attr(s, "value").unwrap_or_default());
+            crate::dialog_bindings::close_dialog(ctx, state, &n, value);
+            return true;
+        }
+        cur = parent_node(&n);
+    }
+    true
+}
+
 pub(crate) fn submit_form(
+    ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
     form: &NodeRef,
 ) -> Result<(), BoaError> {
+    if dialog_submit(ctx, state, form, None) {
+        return Ok(());
+    }
     let Some(action) = build_submission(form, None, state) else {
         return Err(type_error("form has no document URL to submit to"));
     };
@@ -1056,7 +1088,7 @@ pub(crate) fn request_submit(
         ctx,
     );
     let not_prevented = dispatch_event_at_node(ctx, state, form, &event_state, &event_obj);
-    if not_prevented {
+    if not_prevented && !dialog_submit(ctx, state, form, submitter.as_ref()) {
         queue_submit(state, action);
     }
     Ok(())

@@ -925,8 +925,29 @@ pub fn build_display_list_with_shaper_and_images(
         viewport_width: tree.viewport.width,
         viewport_height: tree.viewport.height,
         device_pixel_ratio,
+        top_layer_current: None,
     };
     ctx.paint_box(root);
+    // M222 top layer: modal dialogs paint above everything,
+    // each preceded by its ::backdrop over the viewport.
+    let mut modals: Vec<&LayoutNode> = Vec::new();
+    collect_modal_dialogs(root, &mut modals);
+    modals.sort_by_key(|n| n.node.as_ref().map(|d| d.borrow().dialog_top_seq).unwrap_or(0));
+    for modal in modals {
+        let backdrop = modal.style.custom_properties.get("--veyra-backdrop")
+            .and_then(|v| match v { CssValue::Color(c) => Some(PaintColor::from_css(c)), _ => None })
+            .unwrap_or(PaintColor::new(0, 0, 0, 26));
+        if !backdrop.is_transparent() {
+            ctx.list.items.push(DisplayItem::Background {
+                rect: LayoutRect::new(0.0, 0.0, tree.viewport.width, tree.viewport.height),
+                color: backdrop,
+                radii: CornerRadii::ZERO,
+            });
+        }
+        ctx.top_layer_current = modal.node.as_ref().map(|d| Rc::as_ptr(d) as *const () as usize);
+        ctx.paint_box(modal);
+        ctx.top_layer_current = None;
+    }
     ctx.list.clone()
 }
 
@@ -940,6 +961,15 @@ pub fn build_display_list_with_images(
 ) -> DisplayList {
     let shaper = FallbackShaper;
     build_display_list_with_shaper_and_images(tree, &shaper, images, base_url, canvas_bitmaps, 1.0)
+}
+
+fn collect_modal_dialogs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
+    if node.node.as_ref().is_some_and(|d| d.borrow().dialog_modal) {
+        out.push(node);
+    }
+    for child in &node.children {
+        collect_modal_dialogs(child, out);
+    }
 }
 
 struct BuilderCtx<'a> {
@@ -964,6 +994,10 @@ struct BuilderCtx<'a> {
     viewport_width: f32,
     viewport_height: f32,
     device_pixel_ratio: f32,
+    /// M222: modal dialog currently painting in the top layer
+    /// (its DOM pointer); other modal dialogs are skipped in
+    /// normal flow and painted after the root, in top-seq order.
+    top_layer_current: Option<usize>,
 }
 
 impl<'a> BuilderCtx<'a> {
@@ -980,6 +1014,15 @@ impl<'a> BuilderCtx<'a> {
 
 impl<'a> BuilderCtx<'a> {
     fn paint_box(&mut self, node: &LayoutNode) {
+        // M222: a modal dialog paints only in the top layer pass.
+        if let Some(dom) = &node.node {
+            if dom.borrow().dialog_modal {
+                let ptr = Rc::as_ptr(dom) as *const () as usize;
+                if self.top_layer_current != Some(ptr) {
+                    return;
+                }
+            }
+        }
         // M209 A200-M29: visibility:hidden suppresses this box's
         // own painting and its text, but a descendant that
         // re-specifies visibility:visible still paints (the

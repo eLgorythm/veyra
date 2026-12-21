@@ -1073,7 +1073,21 @@ fn layout_abs_list(
             if let Some(max) = max_w {
                 w = w.min(max);
             }
-            (w.max(0.0), ml)
+            // M222: CSS2.1 abs auto margins — left+right+width
+            // definite: auto margins absorb the slack (both auto
+            // split equally: the dialog centering case).
+            let w = w.max(0.0);
+            let ml = if let (Some(l), Some(r)) = (left, right) {
+                let slack = positioned.width - l - r - (w + pad_border_h);
+                match (edges.margin_left_auto, edges.margin_right_auto) {
+                    (true, true) => slack / 2.0,
+                    (true, false) => slack - mr,
+                    _ => ml,
+                }
+            } else {
+                ml
+            };
+            (w, ml)
         };
         // Height: definite, stretched (top+bottom), or auto.
         let content_h: Option<f32> = {
@@ -1149,6 +1163,15 @@ fn layout_abs_list(
             Some(LayoutPoint::new(content_x, content_y)),
             None,
         );
+        // M222: a modal dialog centers vertically in the
+        // viewport (Chrome UA behaviour for :modal).
+        if target.node.as_ref().is_some_and(|n| n.borrow().dialog_modal) {
+            let bb = target.border_box();
+            let dy = (ctx.viewport.height - bb.height) / 2.0 - bb.y;
+            if dy.abs() > 0.01 {
+                target.shift_subtree_except_fixed(0.0, dy);
+            }
+        }
         if bottom_auto_h {
             // Shift so the margin box's bottom edge lands on
             // CB-bottom - bottom offset. Fixed descendants keep

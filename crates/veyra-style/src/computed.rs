@@ -127,7 +127,9 @@ pub fn user_agent_stylesheet() -> Stylesheet {
          h6 { font-size: 10.72px; font-weight: 700; } \
          a { color: #0000ee; } \
          ul,ol { padding-left: 40px; } \
-         p { margin-top: 16px; margin-bottom: 16px; }",
+         p { margin-top: 16px; margin-bottom: 16px; } \
+         dialog { display: none; } \
+         dialog[open] { display: block; position: absolute; left: 0px; right: 0px; margin-left: auto; margin-right: auto; background-color: #ffffff; color: #000000; border-width: 2px; border-style: solid; border-color: #000000; padding: 16px; }",
     )
 }
 

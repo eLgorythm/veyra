@@ -1204,6 +1204,8 @@ fn is_focusable(node: &NodeRef) -> bool {
     let tag = borrowed.tag_name_lower().unwrap_or_default();
     match tag.as_str() {
         "input" | "textarea" | "select" | "button" => true,
+        // M222: an open dialog is focusable (spec).
+        "dialog" => borrowed.get_attribute("open").is_some(),
         "a" => borrowed.get_attribute("href").is_some(),
         _ => {
             borrowed.get_attribute("tabindex").is_some()
@@ -3103,6 +3105,7 @@ const HTML_ELEMENT_TABLE: &[(&str, &[&str])] = &[
     ("HTMLBodyElement", &["body"]),
     ("HTMLButtonElement", &["button"]),
     ("HTMLCanvasElement", &["canvas"]),
+    ("HTMLDialogElement", &["dialog"]),
     ("HTMLDivElement", &["div"]),
     ("HTMLFormElement", &["form"]),
     ("HTMLHeadingElement", &["h1", "h2", "h3", "h4", "h5", "h6"]),
@@ -3210,6 +3213,9 @@ fn build_html_tag_proto(
         "HTMLVideoElement" => {
             crate::media_bindings::install_media_members(&proto, ctx, state)?;
             crate::media_bindings::install_video_members(&proto, ctx, state)?
+        }
+        "HTMLDialogElement" => {
+            crate::dialog_bindings::install_dialog_members(&proto, ctx, state)?
         }
         "HTMLAnchorElement" => install_anchor_members(&proto, ctx, state)?,
         "HTMLScriptElement" => install_script_members(&proto, ctx, state)?,
@@ -4014,12 +4020,12 @@ fn install_form_members(
     // submission queues directly. A form with no document
     // URL to resolve against throws a `TypeError` (honest
     // error, never a guessed URL).
-    set_method(&proto, ctx, state, "submit", 0, |this, _args, state, _ctx| {
+    set_method(&proto, ctx, state, "submit", 0, |this, _args, state, ctx| {
         let node = this_node(this)?;
         if node.borrow().tag_name_lower().as_deref() != Some("form") {
             return Err(type_error("submit() is only supported on form elements"));
         }
-        crate::form::submit_form(state, &node)?;
+        crate::form::submit_form(ctx, state, &node)?;
         Ok(BoaValue::undefined())
     });
     // `form.requestSubmit(submitter?)`: fires the cancelable

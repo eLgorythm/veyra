@@ -102,6 +102,24 @@ pub fn collect_matched_declarations(
         let rule = &compiled[i];
         // M200: specificity from matching selectors only;
         // pseudo-element rules don't cascade onto the element.
+        // M222: ::backdrop background cascades into an internal
+        // custom property the paint layer reads (tier 1).
+        if let Some(bspec) = crate::matching::backdrop_specificity(node, &rule.selectors, ctx) {
+            for decl in &rule.decls {
+                if matches!(decl.property, PropertyId::BackgroundColor | PropertyId::Background) {
+                    out.push(MatchedDeclaration {
+                        property: PropertyId::Custom("--veyra-backdrop".to_string()),
+                        value: decl.value.clone(),
+                        important: decl.important,
+                        origin: rule.origin,
+                        specificity: bspec,
+                        order,
+                        layer: rule.layer,
+                    });
+                    order += 1;
+                }
+            }
+        }
         let Some(specificity) = crate::matching::matching_specificity(node, &rule.selectors, ctx)
         else {
             continue;

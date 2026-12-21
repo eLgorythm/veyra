@@ -40,6 +40,7 @@ pub enum PseudoClass {
 pub enum PseudoElement {
     Before,
     After,
+    Backdrop,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -213,6 +214,7 @@ impl CompoundSelector {
             out.push_str(match pe {
                 PseudoElement::Before => "::before",
                 PseudoElement::After => "::after",
+                PseudoElement::Backdrop => "::backdrop",
             });
         }
         out
@@ -517,6 +519,7 @@ impl SelParser {
                         let pe = match name.as_str() {
                             "before" => PseudoElement::Before,
                             "after" => PseudoElement::After,
+                            "backdrop" => PseudoElement::Backdrop,
                             _ => return Err(self.err(&format!("unknown pseudo-element `::{name}`"))),
                         };
                         if comp.pseudo_element.is_some() {

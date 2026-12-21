@@ -164,6 +164,9 @@ mod message_channel_bindings;
 /// `BroadcastChannel` (M221): Boa-only, gated like `bindings`.
 #[cfg(feature = "js")]
 mod broadcast_bindings;
+/// `HTMLDialogElement` (M222): Boa-only, gated like `bindings`.
+#[cfg(feature = "js")]
+mod dialog_bindings;
 /// `unhandledrejection` / `rejectionhandled` (M194): Boa-only.
 #[cfg(feature = "js")]
 mod rejection_bindings;

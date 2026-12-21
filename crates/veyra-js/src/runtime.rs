@@ -5935,6 +5935,21 @@ impl BoaRuntime {
         if matches!(key, "Shift" | "Control" | "Alt" | "Meta") {
             return;
         }
+        // M222: Escape closes the topmost modal dialog through
+        // the cancelable `cancel` event (spec close watcher).
+        if key == "Escape" {
+            if let Some(dialog) = crate::dialog_bindings::topmost_modal(&self.state) {
+                let not_prevented = crate::events::dispatch_js_event(
+                    &mut self.context, &self.state, &dialog, "cancel", false, true,
+                );
+                if not_prevented {
+                    crate::dialog_bindings::close_dialog(
+                        &mut self.context, &self.state, &dialog, None,
+                    );
+                }
+            }
+            return;
+        }
         let editable = self.editable_target();
         let is_textarea = editable
             .as_ref()
@@ -6574,6 +6589,26 @@ mod tests {
             JsValue::Bool(b) => b,
             other => panic!("expected a bool from {src:?}, got {other:?}"),
         }
+    }
+
+    // M222: dialog showModal/close/returnValue + InvalidStateError.
+    #[test]
+    fn m222_dialog_show_modal_close() {
+        let mut rt = runtime_for(
+            "<html><body><dialog id=d><button id=b>ok</button></dialog></body></html>",
+        );
+        assert_eq!(
+            eval_str(&mut rt, "var d=document.getElementById('d'); d.showModal(); d.open+':'+document.activeElement.id"),
+            "true:b"
+        );
+        assert_eq!(
+            eval_str(&mut rt, "try{document.getElementById('d').showModal();'no'}catch(e){e.name}"),
+            "InvalidStateError"
+        );
+        assert_eq!(
+            eval_str(&mut rt, "d.close('yes'); d.open+':'+d.returnValue"),
+            "false:yes"
+        );
     }
 
     // M202: CSP without 'unsafe-eval' blocks page eval /

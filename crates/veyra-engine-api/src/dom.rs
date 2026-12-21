@@ -533,14 +533,22 @@ pub(crate) fn hit_test(
     fn walk(
         node: &NodeRef,
         depth: usize,
+        modal_seq: u64,
         map: &HashMap<usize, LayoutRect>,
         adjust: &HashMap<usize, (f32, f32)>,
         doc: (f32, f32),
         x: f64,
         y: f64,
         order: &mut usize,
-        hits: &mut Vec<(usize, usize, NodeRef)>,
+        hits: &mut Vec<(u64, usize, usize, NodeRef)>,
     ) {
+        // M222: descendants of a modal dialog hit above all
+        // non-modal content (top layer), ordered by top seq.
+        let modal_seq = if node.borrow().dialog_modal {
+            node.borrow().dialog_top_seq.max(1)
+        } else {
+            modal_seq
+        };
         if matches!(node.borrow().kind, NodeKind::Element(_)) {
             if let Some(r) = map.get(&(Rc::as_ptr(node) as usize)) {
                 let (ax, ay) = adjust
@@ -556,20 +564,20 @@ pub(crate) fn hit_test(
                     && y >= ry as f64
                     && y < (ry + r.height) as f64
                 {
-                    hits.push((depth, *order, node.clone()));
+                    hits.push((modal_seq, depth, *order, node.clone()));
                 }
             }
         }
         *order += 1;
         for child in node.borrow().children.clone() {
-            walk(&child, depth + 1, map, adjust, doc, x, y, order, hits);
+            walk(&child, depth + 1, modal_seq, map, adjust, doc, x, y, order, hits);
         }
     }
-    let mut hits: Vec<(usize, usize, NodeRef)> = Vec::new();
+    let mut hits: Vec<(u64, usize, usize, NodeRef)> = Vec::new();
     let mut order = 0usize;
-    walk(root, 0, map, adjust, doc, x, y, &mut order, &mut hits);
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    hits.into_iter().map(|(_, _, node)| node).collect()
+    walk(root, 0, 0, map, adjust, doc, x, y, &mut order, &mut hits);
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+    hits.into_iter().map(|(_, _, _, node)| node).collect()
 }
 
 impl Engine {

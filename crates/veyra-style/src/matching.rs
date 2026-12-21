@@ -474,6 +474,26 @@ pub fn matching_specificity(
         .max()
 }
 
+/// M222: specificity of matching `::backdrop` selectors.
+pub fn backdrop_specificity(
+    node: &NodeRef,
+    list: &SelectorList,
+    ctx: &mut MatchContext,
+) -> Option<(u32, u32, u32)> {
+    list.0.iter()
+        .filter(|sel| matches_pseudo_element_ctx(node, sel, PseudoElement::Backdrop, ctx))
+        .map(|sel| sel.specificity())
+        .max()
+}
+
+fn matches_pseudo_element_ctx(node: &NodeRef, selector: &ComplexSelector, pseudo: PseudoElement, ctx: &mut MatchContext) -> bool {
+    let Some(last) = selector.parts.last() else { return false; };
+    if last.1.pseudo_element != Some(pseudo) { return false; }
+    let mut stripped = selector.clone();
+    if let Some(last_part) = stripped.parts.last_mut() { last_part.1.pseudo_element = None; }
+    matches_selector_ctx(node, &stripped, ctx)
+}
+
 pub fn matches_selector_str(node: &NodeRef, selector: &str) -> Result<bool, CssError> {
     let list = SelectorList::parse(selector)?;
     Ok(matches_selector_list(node, &list))

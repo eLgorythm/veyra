@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M220 (2026-12-21).**
+> **Development status: work in progress, milestone M222 (2026-12-22).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -97,7 +97,7 @@ events, `fetch` and `XMLHttpRequest` (async, CORS), ES modules, Web Workers
 (partial), IndexedDB, structured clone, blob URLs, `MutationObserver`,
 `ResizeObserver`, `IntersectionObserver`, `postMessage` across tabs,
 `window.open` with a cross-tab `WindowProxy` whitelist, offline emulation
-state (`navigator.onLine`), and dynamic resource loading. Absent capability
+state (`navigator.onLine`), BroadcastChannel, and `dialog.showModal()`. Absent capability
 stays absent or throws honestly; APIs are never faked to pass a probe.
 
 ## Browser Automation
@@ -122,14 +122,14 @@ Compatibility numbers below are test results with provenance, not browser
 compatibility percentages. Test coverage, pass rates, spec compliance, and
 real-world site compatibility are different measurements.
 
-- Capability matrix: **221 tracked / 136 verified** (M220).
+- Capability matrix: **221 tracked / 136 verified** (M222).
 - JS compatibility suite: **149 + 149 + 6** checks green on CDP and BiDi
-  paths (M220).
-- Regression suite: **390/392** scripts (M220; two modern-site probes time
+  paths (M222).
+- Regression suite: **394/396** scripts (M222; two modern-site probes time
   out on Wikipedia — recorded, not hidden).
 - WPT html5lib tree-construction: **1344/1692 (79.4%)** at last measurement.
-- Unit/integration battery: **2096 / 2118 / 2096** (default / real-text /
-  no-default-features configurations, M220).
+- Unit/integration battery: **2098 / 2120 / 2098** (default / real-text /
+  no-default-features configurations, M222).
 
 Known major gaps: WebGL, WebAssembly, service workers, `document.write`,
 GPU rendering, disk persistence, HTTP/3, brotli. See
@@ -173,6 +173,8 @@ raw protocol checks, and the JS compatibility suite.
 | M218 | 2026-12-20 | Offline emulation tier 1, Playwright-core 1.66.1 |
 | M219 | 2026-12-21 | `@import` supports/layer, `@layer` cascade, dynamic `<style>` |
 | M220 | 2026-12-21 | Medium cleanup: cache Vary, caps, WebSocket, gzip, Origin, CDP errorText |
+| M221 | 2026-12-21 | BroadcastChannel, worker.onerror, IDBDatabase EventTarget |
+| M222 | 2026-12-22 | dialog showModal: top layer, ::backdrop, Esc/cancel |
 
 ## Project Structure
 
