@@ -3525,6 +3525,28 @@ impl BoaRuntime {
     /// line / column is tracked). A throwing handler records
     /// a script error and never stops the others; no handler
     /// installed is a silent no-op.
+    /// Dispatch a worker runtime error at the parent realm's
+    /// `Worker` object as an `ErrorEvent` (M221).
+    pub fn dispatch_worker_error(
+        &mut self,
+        host_ref: u64,
+        message: &str,
+        filename: &str,
+        lineno: u32,
+        colno: u32,
+    ) {
+        crate::worker_bindings::dispatch_worker_error(
+            &mut self.context,
+            &self.state,
+            host_ref,
+            message,
+            filename,
+            lineno,
+            colno,
+        );
+        self.drain_staging();
+    }
+
     pub fn call_worker_onerror(&mut self, message: &str) {
         crate::worker_bindings::call_worker_onerror(&mut self.context, &self.state, message);
         self.drain_staging();
@@ -5166,6 +5188,13 @@ impl BoaRuntime {
         // M193: `MessagePort` delivery — same task pump
         // point, every realm (document / sandbox / worker)
         // drains only ports it owns (`host_id` match inside).
+        // M221: `BroadcastChannel` delivery — same pump point.
+        if crate::broadcast_bindings::dispatch_broadcast_messages(
+            &mut self.context,
+            &self.state,
+        ) {
+            let _ = self.drain_jobs();
+        }
         if crate::message_channel_bindings::dispatch_port_messages(
             &mut self.context,
             &self.state,

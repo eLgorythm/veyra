@@ -1062,6 +1062,7 @@ pub(crate) fn install_worker_globals(
     // M193: `structuredClone` + `MessageChannel` in the
     // worker scope (`[Exposed=*]`).
     crate::message_channel_bindings::install_message_channel(ctx, state)?;
+    crate::broadcast_bindings::install_broadcast_channel(ctx, state)?;
     crate::rejection_bindings::install_promise_rejection_event(ctx, state)?;
 
     // M175: `ErrorEvent` + `DOMException` in the worker scope
@@ -1462,6 +1463,50 @@ pub(crate) fn fail_worker(
         "error",
         &[("message", js_str(message))],
     );
+}
+
+/// Dispatch a runtime worker error at the page-side `Worker`
+/// object as a cancelable `ErrorEvent` (M221): `onerror` +
+/// `addEventListener('error')` in the parent realm, with
+/// message/filename/lineno/colno. The worker stays alive
+/// (unlike `fail_worker`); `error` is null — the thrown value
+/// lives in the worker realm and cannot cross honestly.
+pub(crate) fn dispatch_worker_error(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    host_ref: u64,
+    message: &str,
+    filename: &str,
+    lineno: u32,
+    colno: u32,
+) {
+    let Some(obj) = get_from_refs(state, &format!("__worker_{host_ref}"), ctx)
+        .and_then(|v| v.as_object())
+    else {
+        return;
+    };
+    let worker_state = match obj.downcast_ref::<WorkerData>() {
+        Some(data) => data.state.clone(),
+        None => return,
+    };
+    let event_state = Rc::new(RefCell::new(EventState::new(
+        "error".to_string(),
+        false,
+        true,
+        false,
+    )));
+    event_state.borrow_mut().is_trusted = true;
+    let event_obj = wrap_error_event_with_values(
+        event_state.clone(),
+        message.to_string(),
+        filename.to_string(),
+        lineno,
+        colno,
+        BoaValue::null(),
+        ctx,
+        state,
+    );
+    dispatch_worker_event_state(ctx, state, &obj, &worker_state, &event_state, &event_obj);
 }
 
 /// Dispatch one worker→page `postMessage` payload at the

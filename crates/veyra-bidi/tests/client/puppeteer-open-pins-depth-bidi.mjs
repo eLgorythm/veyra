@@ -59,7 +59,7 @@ try {
   page.setDefaultTimeout(30_000);
 
   await page.goto(origin + '/');
-  await runCheck('1 PIN IDBDatabase tanpa EventTarget, tx/request punya', async () => {
+  await runCheck('1 IDBDatabase EventTarget hadir (M221), tx/request punya', async () => {
     const v = await page.evaluate(async () => {
       const db = await new Promise((res) => {
         const rq = indexedDB.open('t905', 1);
@@ -76,7 +76,7 @@ try {
       db.close();
       return out;
     });
-    return { ok: v === 'undefined|undefined|undefined|function|function', v };
+    return { ok: v === 'function|function|function|function|function', v };
   });
   await runCheck('2 IDB handler IDL onsuccess/onerror/oncomplete ada', async () => {
     const v = await page.evaluate(async () => {
@@ -97,7 +97,7 @@ try {
     });
     return { ok: v === 'true|true|true|true|success', v };
   });
-  await runCheck('3 PIN worker.onerror tidak fire di parent (assignment ada)', async () => {
+  await runCheck('3 worker.onerror fire di parent (M221)', async () => {
     const v = await page.evaluate(async () => {
       const w = new Worker('/worker-throw.js');
       let fired = 'no';
@@ -109,7 +109,7 @@ try {
       w.terminate();
       return out;
     });
-    return { ok: v === 'function|no|no|Gate', v };
+    return { ok: v === 'function|yes|yes|Gate', v };
   });
   await runCheck('4 <style> dinamis append diterapkan (M219)', async () => {
     const v = await page.evaluate(() => {

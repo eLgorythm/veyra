@@ -161,6 +161,9 @@ mod worker_bindings;
 /// Tier 1 (M193): Boa-only, gated like `bindings`.
 #[cfg(feature = "js")]
 mod message_channel_bindings;
+/// `BroadcastChannel` (M221): Boa-only, gated like `bindings`.
+#[cfg(feature = "js")]
+mod broadcast_bindings;
 /// `unhandledrejection` / `rejectionhandled` (M194): Boa-only.
 #[cfg(feature = "js")]
 mod rejection_bindings;

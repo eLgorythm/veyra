@@ -72,7 +72,7 @@ try {
     record('1 throw berulang di worker sama: 2 ErrorEvent internal', { ok: out.errs.filter((s) => s.startsWith('w-boom')).length === 2, detail: JSON.stringify(out) });
     record('2 reportError dari worker terkumpul internal', { ok: out.errs.some((s) => s.startsWith('w-reported')), detail: JSON.stringify(out.errs) });
     record('3 ErrorEvent worker cancelable=true (pin pasca-fix 111)', { ok: out.errs.length === 3 && out.errs.every((s) => s.endsWith(':true')), detail: JSON.stringify(out.errs) });
-    record('4 PIN worker.onerror parent tidak fire (spek: fire)', { ok: out.parentErrs.length === 0, detail: JSON.stringify(out.parentErrs) });
+    record('4 worker.onerror parent fire 2x (M221)', { ok: out.parentErrs.length === 2 && out.parentErrs.every((s) => s.includes('w-boom')), detail: JSON.stringify(out.parentErrs) });
     const afterTerm = await page.evaluate(async () => {
       window.__w.terminate();
       await new Promise((r) => setTimeout(r, 300));

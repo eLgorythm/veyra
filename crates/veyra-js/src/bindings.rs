@@ -10843,7 +10843,7 @@ pub(crate) fn install_to_string_tags(
         "Blob", "FileReader", "FormData", "Headers", "Request",
         "Response", "AbortController", "AbortSignal",
         "XMLHttpRequest", "WebSocket", "Worker", "MessageChannel",
-        "MessagePort", "TextEncoder", "TextDecoder", "XPathResult",
+        "MessagePort", "BroadcastChannel", "TextEncoder", "TextDecoder", "XPathResult",
         "IDBKeyRange",
     ];
     let global = ctx.global_object();
@@ -10946,6 +10946,7 @@ pub(crate) fn install_to_string_tags(
         ("__worker_proto", "Worker"),
         ("__message_channel_proto", "MessageChannel"),
         ("__message_port_proto", "MessagePort"),
+        ("__broadcast_channel_proto", "BroadcastChannel"),
         ("__message_event_proto", "MessageEvent"),
         ("__text_encoder_proto", "TextEncoder"),
         ("__text_decoder_proto", "TextDecoder"),
@@ -14516,6 +14517,7 @@ pub(crate) fn install_globals(
     // (M193) — after MessageEvent (port delivery builds
     // MessageEvents from its prototype).
     crate::message_channel_bindings::install_message_channel(ctx, state)?;
+    crate::broadcast_bindings::install_broadcast_channel(ctx, state)?;
     crate::rejection_bindings::install_promise_rejection_event(ctx, state)?;
 
     // M67: minimal `IntersectionObserver` (initial entries

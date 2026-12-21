@@ -108,10 +108,10 @@ try {
     });
     return { ok: v === 'DataCloneError', v };
   });
-  await runCheck('7 PIN BroadcastChannel absen, onmessageerror null-prop', async () => {
+  await runCheck('7 BroadcastChannel hadir (M221), onmessageerror null-prop', async () => {
     const v = await ev(() => [typeof BroadcastChannel, typeof window.onmessageerror,
       'onmessageerror' in window].join('|'));
-    return { ok: v === 'undefined|object|true', v };
+    return { ok: v === 'function|object|true', v };
   });
   await runCheck('8 worker postMessage clone (M197: Date/undefined utuh)', async () => {
     const v = await ev(async () => {

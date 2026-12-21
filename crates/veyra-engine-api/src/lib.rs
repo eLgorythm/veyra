@@ -5338,7 +5338,7 @@ impl Engine {
     /// evaluate / call paths below.
     #[cfg(feature = "js")]
     fn report_worker_errors(&mut self, tab_id: u64, worker_id: u64) {
-        let messages: Vec<String> = match self
+        let messages: Vec<(String, String, u32, u32)> = match self
             .js_runtimes
             .get_mut(&tab_id)
             .and_then(|tab| tab.worker_runtimes.get_mut(&worker_id))
@@ -5358,18 +5358,35 @@ impl Engine {
                     // else (a thrown string, a number, an
                     // unrecognized shape) passes through as its
                     // first line.
-                    .map(|e| bare_worker_error_message(&e.message))
+                    .map(|e| {
+                        (
+                            bare_worker_error_message(&e.message),
+                            e.filename.clone().unwrap_or_default(),
+                            e.line.unwrap_or(0),
+                            e.column.unwrap_or(0),
+                        )
+                    })
                     .collect();
                 w.onerror_reported = errors.len();
                 new
             }
             None => Vec::new(),
         };
-        for message in messages {
+        for (message, filename, lineno, colno) in messages {
             if let Some(tab) = self.js_runtimes.get_mut(&tab_id) {
                 if let Some(w) = tab.worker_runtimes.get_mut(&worker_id) {
                     w.runtime.borrow_mut().call_worker_onerror(&message);
                 }
+            }
+            // M221: the same error as an ErrorEvent on the
+            // parent realm's Worker object (onerror +
+            // addEventListener('error')).
+            if let Some((_, host_ref)) = self.worker_hosts.get(&worker_id).copied() {
+                self.with_worker_object(tab_id, host_ref, |runtime| {
+                    runtime.dispatch_worker_error(
+                        host_ref, &message, &filename, lineno, colno,
+                    );
+                });
             }
         }
     }

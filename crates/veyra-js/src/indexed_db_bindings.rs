@@ -60,8 +60,9 @@ use boa_gc::{custom_trace, Finalize, Trace};
 
 use crate::bindings::{
     arg_string, call_stored_callback_thrown, construct_dom_exception, define_accessor, define_data,
-    get_from_refs, js_str, native_fn, next_ref_id, promise_resolve, refs_object, set_method,
-    store_in_refs, throw_dom_exception, type_error, wrap_event, EventState,
+    get_from_refs, js_bool, js_str, native_fn, next_ref_id, promise_resolve, refs_object,
+    set_method, store_in_refs, this_event_state, throw_dom_exception, type_error, wrap_event,
+    EventState,
 };
 use crate::indexed_db::{
     value_to_key, IdbIndex, IdbKey, IdbKeyRange, IdbOpError, IdbOrigin, IdbValue, KeyPath,
@@ -863,6 +864,13 @@ impl JsData for IdbTxData {}
 pub(crate) struct IdbDbData {
     pub name: String,
     pub closed: Rc<Cell<bool>>,
+    /// M221: `IDBDatabase` is an `EventTarget` — listeners +
+    /// `on*` handler ref ids, the request/tx shape.
+    pub listeners: Rc<RefCell<Vec<(String, u64, bool)>>>,
+    pub on_close: Rc<Cell<Option<u64>>>,
+    pub on_versionchange: Rc<Cell<Option<u64>>>,
+    pub on_abort: Rc<Cell<Option<u64>>>,
+    pub on_error: Rc<Cell<Option<u64>>>,
 }
 
 unsafe impl Trace for IdbDbData {
@@ -1335,6 +1343,11 @@ fn new_idb_db_object(
         IdbDbData {
             name: name.to_string(),
             closed: Rc::new(Cell::new(false)),
+            listeners: Rc::new(RefCell::new(Vec::new())),
+            on_close: Rc::new(Cell::new(None)),
+            on_versionchange: Rc::new(Cell::new(None)),
+            on_abort: Rc::new(Cell::new(None)),
+            on_error: Rc::new(Cell::new(None)),
         },
         proto,
         ctx,
@@ -2431,6 +2444,80 @@ fn build_idb_db_proto(
             Ok(BoaValue::undefined())
         },
     );
+
+    // M221: EventTarget surface. Handler props store real
+    // callbacks; no lifecycle event is faked — this engine
+    // does not track open connections, so close/versionchange
+    // are not fired (recorded remainder), while
+    // dispatchEvent + listeners work for real.
+    set_method(&proto, ctx, state, "addEventListener", 2, move |this, args, state, ctx| {
+        let db = this_db(this)?;
+        idb_add_event_listener(&mut db.listeners.borrow_mut(), state, args, ctx);
+        Ok(BoaValue::undefined())
+    });
+    set_method(&proto, ctx, state, "removeEventListener", 2, move |this, args, state, ctx| {
+        let db = this_db(this)?;
+        idb_remove_event_listener(&mut db.listeners.borrow_mut(), state, args, ctx);
+        Ok(BoaValue::undefined())
+    });
+    set_method(&proto, ctx, state, "dispatchEvent", 1, move |this, args, state, ctx| {
+        let db = this_db(this)?;
+        let Some(arg) = args.first() else {
+            return Err(type_error("dispatchEvent requires an Event argument"));
+        };
+        let event_state = this_event_state(arg)?;
+        if event_state.borrow().dispatching {
+            return Err(throw_dom_exception(
+                ctx,
+                "InvalidStateError",
+                "Event is already being dispatched",
+            ));
+        }
+        let Some(event_obj) = arg.as_object() else {
+            return Err(type_error("dispatchEvent requires an Event argument"));
+        };
+        let event_type = event_state.borrow().event_type.clone();
+        let on_handler = match event_type.as_str() {
+            "close" => db.on_close.get(),
+            "versionchange" => db.on_versionchange.get(),
+            "abort" => db.on_abort.get(),
+            "error" => db.on_error.get(),
+            _ => None,
+        };
+        let listeners = db.listeners.borrow().clone();
+        let once_fired = dispatch_idb_event(
+            ctx, state, this, &event_obj, on_handler, &listeners, &event_type, &event_state,
+        );
+        drop_once_listeners(state, &mut db.listeners.borrow_mut(), &once_fired, ctx);
+        Ok(js_bool(
+            !(event_state.borrow().cancelable && event_state.borrow().default_prevented),
+        ))
+    });
+    for prop in ["onclose", "onversionchange", "onabort", "onerror"] {
+        let get = native_fn(ctx, "get onhandler", 0, state, move |this, _args, state, ctx| {
+            let db = this_db(this)?;
+            let id = match prop {
+                "onclose" => db.on_close.get(),
+                "onversionchange" => db.on_versionchange.get(),
+                "onabort" => db.on_abort.get(),
+                _ => db.on_error.get(),
+            };
+            Ok(get_idb_callback(state, id, ctx))
+        });
+        let set = native_fn(ctx, "set onhandler", 1, state, move |this, args, state, ctx| {
+            let db = this_db(this)?;
+            let cell = match prop {
+                "onclose" => &db.on_close,
+                "onversionchange" => &db.on_versionchange,
+                "onabort" => &db.on_abort,
+                _ => &db.on_error,
+            };
+            let value = args.first().cloned().unwrap_or(BoaValue::undefined());
+            cell.set(set_idb_callback(state, cell.get(), &value, ctx));
+            Ok(BoaValue::undefined())
+        });
+        define_accessor(&proto, prop, Some(get), Some(set), ctx)?;
+    }
     Ok(proto)
 }
 

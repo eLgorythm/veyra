@@ -74,6 +74,21 @@ pub enum WindowRequest {
     Navigate(u64, String),
 }
 
+/// One live `BroadcastChannel` object (M221): registered by
+/// its owning realm, addressed by (browser context, origin,
+/// name). Pure data like the rest of this registry — the JS
+/// wrapper + listeners live in the owner realm, keyed by id.
+pub struct BroadcastEntry {
+    pub context_id: Option<String>,
+    pub origin: String,
+    pub name: String,
+    /// `HostState::host_id` of the realm that constructed it;
+    /// only that realm's tick drains its queue.
+    pub owner_host: u64,
+    pub closed: bool,
+    pub queue: VecDeque<(String, IdbValue)>,
+}
+
 #[derive(Default)]
 pub struct WindowRegistry {
     pub windows: HashMap<u64, WindowEntry>,
@@ -82,6 +97,8 @@ pub struct WindowRegistry {
     pub next_id: u64,
     pub pending_messages: VecDeque<TabWindowMessage>,
     pub requests: VecDeque<WindowRequest>,
+    pub broadcast_channels: HashMap<u64, BroadcastEntry>,
+    pub next_bc_id: u64,
 }
 
 /// Cap on retained entries: closed popups stay addressable
@@ -212,7 +229,84 @@ impl WindowRegistry {
     pub fn take_requests(&mut self) -> Vec<WindowRequest> {
         self.requests.drain(..).collect()
     }
+
+    /// Register one `BroadcastChannel` (M221); returns its id
+    /// (0 = refused past the cap — the binding then keeps a
+    /// dead channel that receives nothing, never a fake one).
+    pub fn mint_broadcast(&mut self, entry: BroadcastEntry) -> u64 {
+        if self.broadcast_channels.len() >= MAX_BROADCAST_CHANNELS {
+            // Prune closed entries first; refuse only if the
+            // registry is genuinely full of live channels.
+            self.broadcast_channels.retain(|_, e| !e.closed);
+            if self.broadcast_channels.len() >= MAX_BROADCAST_CHANNELS {
+                return 0;
+            }
+        }
+        self.next_bc_id += 1;
+        let id = self.next_bc_id;
+        self.broadcast_channels.insert(id, entry);
+        id
+    }
+
+    pub fn close_broadcast(&mut self, id: u64) {
+        if let Some(entry) = self.broadcast_channels.get_mut(&id) {
+            entry.closed = true;
+            entry.queue.clear();
+        }
+    }
+
+    /// Queue `data` on every OTHER live channel with the same
+    /// (context, origin, name) — no echo to the sender,
+    /// cross-origin and cross-context isolation by key.
+    pub fn post_broadcast(&mut self, from: u64, data: &IdbValue) {
+        let Some(sender) = self.broadcast_channels.get(&from) else {
+            return;
+        };
+        if sender.closed {
+            return;
+        }
+        let (context, origin, name) = (
+            sender.context_id.clone(),
+            sender.origin.clone(),
+            sender.name.clone(),
+        );
+        for (id, entry) in self.broadcast_channels.iter_mut() {
+            if *id == from
+                || entry.closed
+                || entry.context_id != context
+                || entry.origin != origin
+                || entry.name != name
+            {
+                continue;
+            }
+            if entry.queue.len() < MAX_PENDING_WINDOW_MESSAGES {
+                entry.queue.push_back((origin.clone(), data.clone()));
+            }
+        }
+    }
+
+    /// Drain queued messages for channels owned by `host_id`
+    /// (the owner realm's tick pump).
+    pub fn take_broadcast_for(&mut self, host_id: u64) -> Vec<(u64, String, IdbValue)> {
+        let mut out = Vec::new();
+        for (id, entry) in self.broadcast_channels.iter_mut() {
+            if entry.owner_host != host_id {
+                continue;
+            }
+            if entry.closed {
+                entry.queue.clear();
+                continue;
+            }
+            while let Some((origin, data)) = entry.queue.pop_front() {
+                out.push((*id, origin, data));
+            }
+        }
+        out
+    }
 }
+
+/// Cap on registered `BroadcastChannel` objects engine-wide.
+pub const MAX_BROADCAST_CHANNELS: usize = 1024;
 
 #[cfg(test)]
 mod tests {
@@ -254,6 +348,32 @@ mod tests {
         assert_eq!(reg.find_named(Some("ctx-2"), "x"), None);
         assert_eq!(reg.find_named(Some("default"), "_blank"), None);
         assert_eq!(reg.find_named(Some("default"), ""), None);
+    }
+
+    #[test]
+    fn broadcast_same_origin_no_echo_isolation() {
+        let mut reg = WindowRegistry::new();
+        let mk = |ctx: &str, origin: &str, host: u64| BroadcastEntry {
+            context_id: Some(ctx.to_string()),
+            origin: origin.to_string(),
+            name: "ch".to_string(),
+            owner_host: host,
+            closed: false,
+            queue: VecDeque::new(),
+        };
+        let a = reg.mint_broadcast(mk("default", "http://a", 1));
+        let b = reg.mint_broadcast(mk("default", "http://a", 2));
+        let cross = reg.mint_broadcast(mk("default", "http://b", 3));
+        let other_ctx = reg.mint_broadcast(mk("ctx-1", "http://a", 4));
+        reg.post_broadcast(a, &IdbValue::Null);
+        assert_eq!(reg.take_broadcast_for(1).len(), 0, "no echo");
+        assert_eq!(reg.take_broadcast_for(2).len(), 1);
+        assert_eq!(reg.take_broadcast_for(3).len(), 0, "cross-origin");
+        assert_eq!(reg.take_broadcast_for(4).len(), 0, "cross-context");
+        reg.close_broadcast(b);
+        reg.post_broadcast(a, &IdbValue::Null);
+        assert_eq!(reg.take_broadcast_for(2).len(), 0, "closed");
+        let _ = (cross, other_ctx);
     }
 
     #[test]
