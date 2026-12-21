@@ -1,0 +1,10 @@
+[package]
+name = "veyra-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Veyra Core browser core: lifecycle, tabs, navigation, history, bookmarks, config"
+
+[dependencies]
+veyra-dom = { path = "../veyra-dom" }
+veyra-html = { path = "../veyra-html" }

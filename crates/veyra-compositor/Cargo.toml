@@ -1,0 +1,28 @@
+[package]
+name = "veyra-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Veyra Core compositor: layerization, damage tracking, frame scheduling, software presentation"
+
+[features]
+default = ["skia"]
+# Software presentation via tiny-skia layer blits. Without it,
+# layers still build and compositing still runs (layer tree, damage,
+# scheduler are all testable), but SoftwareBackend does not exist
+# and NullBackend returns blank pixmaps.
+skia = ["dep:tiny-skia", "veyra-paint/skia"]
+
+[dependencies]
+veyra-dom = { path = "../veyra-dom" }
+veyra-layout = { path = "../veyra-layout" }
+# default-features = false: veyra-paint's own default is `skia`,
+# and a plain path dependency would enable it even when this
+# crate is built without `skia`. The `skia` feature below
+# re-enables it explicitly.
+veyra-paint = { path = "../veyra-paint", default-features = false }
+tiny-skia = { version = "0.11", optional = true }
+
+[dev-dependencies]
+veyra-html = { path = "../veyra-html" }
+veyra-style = { path = "../veyra-style" }

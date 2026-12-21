@@ -1,0 +1,66 @@
+[package]
+name = "veyra-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Veyra developer CLI: parse an HTML file and inspect the Veyra Core DOM (Milestone 1 diagnostic tool)"
+
+[[bin]]
+name = "veyra"
+path = "src/main.rs"
+
+[features]
+default = ["skia", "network", "js", "resources"]
+# Software rasterization (tiny-skia + fontdue) via the engine API.
+# Without it, `veyra paint` still builds and dumps the display
+# list, but cannot write PNG.
+skia = ["veyra-engine-api/skia", "veyra-paint/skia"]
+# HTTP(S) page loading. Without it, `veyra fetch` / `veyra
+# navigate` / `veyra net-fuzz` (part b) print a "networking
+# disabled" error instead of fetching.
+network = ["veyra-engine-api/network", "veyra-net/network"]
+# JavaScript runtime (Boa). Without it, `veyra js` / `veyra
+# js-eval` / `veyra js-fuzz` print a "JavaScript disabled" error
+# and scripts are inert.
+js = ["veyra-engine-api/js", "veyra-js/js"]
+# Resource loading (M8): external stylesheets / scripts / images,
+# `fetch()` + `URL` in JS. Without it, `veyra resources` /
+# `veyra resource-fuzz` / `veyra image-fuzz` print a "resources
+# disabled" error and pages load inline content only.
+resources = ["veyra-engine-api/resources", "veyra-resource/resources"]
+# Real-text bench mode (M14): wires fontdb+rustybuzz into
+# veyra-layout so `veyra bench --real-text` shapes with real
+# fonts. Without this feature the flag errors loudly instead
+# of silently measuring the fallback.
+real-text = ["veyra-layout/real-text"]
+# Style-compute profiling bench (M73): enables the cfg-gated
+# timers in veyra-style (`profile.rs`) and the
+# `run_style_profile_bench` section of `veyra bench`. OFF by
+# default — the shipped engine never carries the timers.
+style-profiling = ["veyra-style/style-profiling"]
+
+[dependencies]
+veyra-dom = { path = "../veyra-dom" }
+veyra-html = { path = "../veyra-html" }
+veyra-css = { path = "../veyra-css" }
+veyra-style = { path = "../veyra-style" }
+veyra-layout = { path = "../veyra-layout" }
+# default-features = false on both feature-bearing path deps (see
+# the engine-api note above): a plain path dependency would enable
+# the dependency's own defaults (`skia`, `network`) even when this
+# crate is built with `--no-default-features`, which once made
+# `veyra navigate` fetch while `veyra fetch` refused (2026-11-07).
+veyra-paint = { path = "../veyra-paint", default-features = false }
+veyra-core = { path = "../veyra-core" }
+veyra-net = { path = "../veyra-net", default-features = false }
+veyra-engine-api = { path = "../veyra-engine-api", default-features = false }
+# Same pattern for veyra-js: its own default is `js` (Boa); the
+# `js` feature above re-enables it explicitly.
+veyra-js = { path = "../veyra-js", default-features = false }
+# Same pattern for veyra-resource: its own default is `resources`
+# (the `image` crate); the `resources` feature above re-enables it
+# explicitly. The CLI uses it directly for the image fuzzer.
+veyra-resource = { path = "../veyra-resource", default-features = false }
+# DevTools server (M21): CDP over WebSocket, loopback-only, opt-in.
+veyra-devtools = { path = "../veyra-devtools" }
+veyra-bidi = { path = "../veyra-bidi" }
