@@ -1,0 +1,36 @@
+<!doctype html>
+<html><head><title>Modern Surface</title>
+<script type="importmap">
+{
+  "imports": { "lib": "./lib.mjs" },
+  "scopes": { "./scope/": { "lib": "./mod-a.mjs" } }
+}
+</script>
+</head><body>
+<style>
+#sup-b { color: rgb(9,9,9) }
+@supports (display: grid) { #sup-a { color: rgb(1,2,3) } }
+@supports (nope-prop: x) { #sup-b { color: rgb(5,5,5) } }
+</style>
+<div id="sup-a">A</div><div id="sup-b">B</div>
+<div id="inner-display"><p>vis1</p><p style="display:none">hid1</p><p>vis2</p></div>
+<div id="inner-vis"><p>vis1</p><p style="visibility:hidden">hid2</p><p>vis2</p></div>
+<div id="scope-out">unset</div>
+<div id="worker-out">unset</div>
+<script type="module">
+  try {
+    const m = await import('lib');
+    document.getElementById('scope-out').textContent = 'lib:' + (m.v ?? 'loaded');
+  } catch (e) {
+    document.getElementById('scope-out').textContent = 'lib-error:' + e.name;
+  }
+  try {
+    const w = new Worker('./modern-worker.js');
+    w.onmessage = (msg) => { document.getElementById('worker-out').textContent = msg.data; };
+    w.onerror = () => { document.getElementById('worker-out').textContent = 'worker-error'; };
+    w.postMessage('go');
+  } catch (e) {
+    document.getElementById('worker-out').textContent = 'worker-threw:' + e.name;
+  }
+</script>
+</body></html>

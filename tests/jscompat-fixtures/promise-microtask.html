@@ -1,0 +1,52 @@
+<!doctype html>
+<html>
+<head><title>Promise Microtask</title></head>
+<body>
+<div id="chain">unset</div>
+<div id="all">unset</div>
+<div id="race">unset</div>
+<div id="reject">unset</div>
+<div id="awaitorder">unset</div>
+<div id="finally">unset</div>
+<script>
+const chain = [];
+Promise.resolve(1)
+  .then((v) => { chain.push('a' + v); return 2; })
+  .then((v) => { chain.push('b' + v); return 3; })
+  .then((v) => {
+    chain.push('c' + v);
+    document.getElementById('chain').textContent = chain.join(',');
+  });
+Promise.all([Promise.resolve('x'), 'y', Promise.resolve('z')]).then((vals) => {
+  document.getElementById('all').textContent = vals.join(',');
+});
+Promise.race([
+  new Promise((res) => setTimeout(() => res('slow'), 100)),
+  Promise.resolve('fast'),
+]).then((v) => {
+  document.getElementById('race').textContent = v;
+});
+Promise.reject(new Error('boom-rej'))
+  .catch((e) => {
+    document.getElementById('reject').textContent = 'caught:' + e.message;
+    throw new Error('boom-2');
+  })
+  .catch((e) => {
+    document.getElementById('reject').textContent += '|caught2:' + e.message;
+  });
+Promise.resolve('ok').finally(() => {
+  document.getElementById('finally').textContent = 'finally-ran';
+});
+(async () => {
+  const seq = [];
+  seq.push('start');
+  const one = await Promise.resolve('one');
+  seq.push(one);
+  const two = await new Promise((res) => setTimeout(() => res('two'), 30));
+  seq.push(two);
+  seq.push('end');
+  document.getElementById('awaitorder').textContent = seq.join(',');
+})();
+</script>
+</body>
+</html>

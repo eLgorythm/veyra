@@ -1,0 +1,78 @@
+<!doctype html>
+<html>
+<head><title>Event Handling</title></head>
+<body>
+<div id="lifecycle">unset</div>
+<button id="btn">click me</button>
+<div id="click">0</div>
+<div id="removed">0</div>
+<div id="bubble">unset</div>
+<div id="stopped">unset</div>
+<div id="inputlog">unset</div>
+<div id="keylog">unset</div>
+<div id="custom">unset</div>
+<div id="mouseev">unset</div>
+<input id="inp" type="text" value="">
+<div id="parent"><button id="child">child</button></div>
+<div id="parent2"><button id="child2">child2</button></div>
+<script>
+window.__events = [];
+document.addEventListener('DOMContentLoaded', () => { window.__events.push('dcl'); });
+window.addEventListener('load', () => {
+  window.__events.push('load');
+  document.getElementById('lifecycle').textContent = window.__events.join(',');
+});
+// Click via addEventListener.
+let clicks = 0;
+document.getElementById('btn').addEventListener('click', () => {
+  clicks += 1;
+  document.getElementById('click').textContent = String(clicks);
+});
+// removeEventListener: handler removed before any dispatch must not fire.
+let removed = 0;
+const removedHandler = () => { removed += 1; };
+const btn = document.getElementById('btn');
+btn.addEventListener('click', removedHandler);
+btn.removeEventListener('click', removedHandler);
+setTimeout(() => {
+  document.getElementById('removed').textContent = String(removed);
+}, 50);
+// Bubbling: child -> parent order.
+const order = [];
+document.getElementById('parent').addEventListener('click', () => {
+  order.push('parent');
+  document.getElementById('bubble').textContent = order.join(',');
+});
+document.getElementById('child').addEventListener('click', () => { order.push('child'); });
+// stopPropagation: parent must NOT fire.
+const order2 = [];
+document.getElementById('parent2').addEventListener('click', () => {
+  order2.push('parent2');
+  document.getElementById('stopped').textContent = order2.join(',');
+});
+document.getElementById('child2').addEventListener('click', (e) => {
+  e.stopPropagation();
+  order2.push('child2');
+  document.getElementById('stopped').textContent = order2.join(',');
+});
+// Input event (dispatched by the test via dispatchEvent after setting value).
+document.getElementById('inp').addEventListener('input', (e) => {
+  document.getElementById('inputlog').textContent = 'input:' + e.target.value;
+});
+// Keyboard event (fired by automation typing into #inp).
+document.getElementById('inp').addEventListener('keydown', (e) => {
+  document.getElementById('keylog').textContent = 'key:' + e.key;
+});
+// CustomEvent with detail.
+document.getElementById('btn').addEventListener('cust', (e) => {
+  document.getElementById('custom').textContent = 'detail:' + e.detail;
+});
+// MouseEvent constructor + dispatchEvent.
+const me = new MouseEvent('click', { bubbles: true });
+document.getElementById('btn').addEventListener('mousedown', (e) => {
+  document.getElementById('mouseev').textContent = 'bubbles:' + e.bubbles + ',type:' + e.type;
+});
+document.getElementById('btn').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+</script>
+</body>
+</html>

@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+<head><title>Basic Script</title></head>
+<body>
+<div id="out">unset</div>
+<div id="order">unset</div>
+<div id="g1">unset</div>
+<div id="hoist">unset</div>
+<div id="after-error">unset</div>
+<div id="errs">unset</div>
+<script>
+window.__errs = [];
+window.onerror = function (m) { window.__errs.push(String(m)); return true; };
+window.__order = ['s1'];
+var g1 = 6 * 7;
+document.getElementById('out').textContent = 'arith:' + (6 * 7) + ',str:' + ('foo' + 'bar');
+document.title = 'Basic Script';
+document.getElementById('hoist').textContent = 'hoist:' + hoistedFn();
+function hoistedFn() { return 'hoisted-ok'; }
+</script>
+<script src="basic-external.js"></script>
+<script>
+window.__order.push('s3');
+document.getElementById('order').textContent = window.__order.join(',');
+document.getElementById('g1').textContent = 'g1:' + typeof g1 + ':' + g1 + ',ext:' + window.__ext;
+</script>
+<script>
+throw new Error('boom-1');
+</script>
+<script>
+document.getElementById('after-error').textContent = 'ran';
+document.getElementById('errs').textContent = window.__errs.join('|');
+</script>
+</body>
+</html>

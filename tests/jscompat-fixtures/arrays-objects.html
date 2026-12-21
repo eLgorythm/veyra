@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+<head><title>Arrays Objects</title></head>
+<body>
+<div id="arrays">unset</div>
+<div id="objects">unset</div>
+<div id="modern">unset</div>
+<script>
+const arr = [1, 2, 3, 4, 5];
+arr.push(6);
+const doubled = arr.map((x) => x * 2);
+const evens = arr.filter((x) => x % 2 === 0);
+const sum = arr.reduce((a, b) => a + b, 0);
+document.getElementById('arrays').textContent =
+  'len:' + arr.length + ',map:' + doubled.join(',') + ',filter:' + evens.join(',') +
+  ',reduce:' + sum + ',idx:' + arr.indexOf(3) + ',includes:' + arr.includes(4);
+
+const obj = { a: 1, b: 'two', nested: { c: 3 } };
+obj.d = 4;
+obj.method = function () { return this.a + this.d; };
+const { a, b } = obj;
+const { nested: { c } } = obj;
+const [first, second, ...rest] = arr;
+const spreadArr = [...arr.slice(0, 2), 99];
+const spreadObj = { ...obj, e: 5 };
+const name = 'world';
+document.getElementById('objects').textContent =
+  'prop:' + obj.a + ',' + obj['b'] + ',method:' + obj.method() +
+  ',destr:' + a + ',' + b + ',' + c + ',' + first + ',' + second + ',' + rest.join(',') +
+  ',spread:' + spreadArr.join(',') + ',' + spreadObj.e +
+  ',tpl:' + `hello ${name} ${1 + 1}`;
+
+class Animal {
+  constructor(name) { this.name = name; }
+  speak() { return this.name + ' speaks'; }
+}
+class Dog extends Animal {
+  speak() { return super.speak() + ' woof'; }
+}
+const dog = new Dog('rex');
+const m = new Map([['k1', 10], ['k2', 20]]);
+m.set('k3', 30);
+const s = new Set([1, 1, 2, 3]);
+const sym = Symbol('desc');
+const maybeNull = null;
+const maybeObj = { x: 1 };
+document.getElementById('modern').textContent =
+  'class:' + dog.speak() + ',instanceof:' + (dog instanceof Animal) +
+  ',map:' + m.get('k1') + ',' + m.size +
+  ',set:' + s.size + ',' + s.has(2) +
+  ',symbol:' + typeof sym + ',' + sym.description +
+  ',optchain:' + (maybeNull?.x ?? 'fallback') + ',' + (maybeObj?.x ?? 'fallback') +
+  ',nullish:' + (null ?? 'n') + ',' + (0 ?? 'z') + ',' + ('' ?? 'e') + ',' + (false ?? 'f');
+</script>
+</body>
+</html>

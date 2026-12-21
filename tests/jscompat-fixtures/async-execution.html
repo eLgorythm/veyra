@@ -1,0 +1,50 @@
+<!doctype html>
+<html>
+<head><title>Async Execution</title></head>
+<body>
+<div id="timeout">unset</div>
+<div id="interval">0</div>
+<div id="promise">unset</div>
+<div id="awaited">unset</div>
+<div id="order">unset</div>
+<div id="raf">unset</div>
+<script>
+const t0 = performance.now();
+setTimeout(() => {
+  const dt = performance.now() - t0;
+  document.getElementById('timeout').textContent = 'fired:' + Math.round(dt);
+}, 50);
+let ticks = 0;
+const iv = setInterval(() => {
+  ticks += 1;
+  document.getElementById('interval').textContent = String(ticks);
+  if (ticks >= 3) clearInterval(iv);
+}, 50);
+Promise.resolve(21).then((v) => {
+  document.getElementById('promise').textContent = 'resolved:' + (v * 2);
+});
+Promise.reject(new Error('rej-x')).catch((e) => {
+  document.getElementById('promise').textContent += '|rejected:' + e.message;
+});
+async function getAnswer() {
+  const v = await Promise.resolve(40);
+  return v + 2;
+}
+getAnswer().then((v) => {
+  document.getElementById('awaited').textContent = 'awaited:' + v;
+});
+// Microtask vs macrotask order.
+const order = [];
+order.push('sync');
+Promise.resolve().then(() => { order.push('promise'); });
+queueMicrotask(() => { order.push('queue'); });
+setTimeout(() => {
+  order.push('timeout');
+  document.getElementById('order').textContent = order.join(',');
+}, 0);
+requestAnimationFrame(() => {
+  document.getElementById('raf').textContent = 'raf-fired';
+});
+</script>
+</body>
+</html>

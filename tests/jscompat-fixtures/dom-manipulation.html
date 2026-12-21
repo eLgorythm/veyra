@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<head><title>DOM Manipulation</title></head>
+<body>
+<div id="a" class="one" data-x="1">alpha</div>
+<div id="b" class="two">beta</div>
+<ul id="list"><li>one</li><li>two</li></ul>
+<div id="out">unset</div>
+<div id="probes">unset</div>
+<script>
+const results = [];
+results.push('document:' + (typeof document));
+results.push('body:' + (document.body && document.body.tagName));
+results.push('title:' + document.title);
+results.push('byId:' + document.getElementById('a').textContent);
+results.push('qs:' + document.querySelector('.two').textContent);
+results.push('qsa:' + document.querySelectorAll('li').length);
+results.push('qsAllText:' + Array.from(document.querySelectorAll('li')).map((li) => li.textContent).join(','));
+// createElement + appendChild + textContent + innerHTML + attributes.
+const el = document.createElement('div');
+el.setAttribute('id', 'created');
+el.setAttribute('data-n', '7');
+el.textContent = 'made';
+document.body.appendChild(el);
+results.push('created:' + document.getElementById('created').textContent);
+results.push('getAttr:' + document.getElementById('created').getAttribute('data-n'));
+document.getElementById('a').setAttribute('data-x', '42');
+results.push('setAttr:' + document.getElementById('a').getAttribute('data-x'));
+document.getElementById('b').innerHTML = '<span>inner</span>';
+results.push('innerHTML:' + document.getElementById('b').innerHTML);
+results.push('innerText:' + document.getElementById('a').textContent);
+// removeChild (via querySelector: firstElementChild is NOT bound in Veyra).
+const list = document.getElementById('list');
+const before = list.children.length;
+list.removeChild(list.querySelector('li'));
+results.push('removeChild:' + before + '->' + list.children.length);
+document.getElementById('out').textContent = results.join('|');
+// Probes for known-missing surface (DEFERRED evidence, not failures).
+document.getElementById('probes').textContent =
+  'classList:' + (typeof document.body.classList) +
+  ',outerHTML:' + (typeof document.documentElement.outerHTML) +
+  ',XMLSerializer:' + (typeof XMLSerializer) +
+  ',firstElementChild:' + (typeof list.firstElementChild);
+</script>
+</body>
+</html>

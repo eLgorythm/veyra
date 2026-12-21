@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<!-- Fixture: sandbox / MutationObserver / deferred-handler capability gates.
+     Local only, no network. Used by:
+       - testcap-sandbox-observer-bidi.mjs  (MutationObserver cross-realm)
+       - testcap-sandbox-deferred-handlers-bidi.mjs (inline on* deferred)
+     Expected (see those scripts for the assertions):
+       #x starts with one <span>; #y empty; #b onclick sets document.title
+       to 'handled'; #c has no inline handler. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sandbox Fixture</title>
+</head>
+<body style="margin:0">
+<div id="x"><span>one</span></div>
+<div id="y"></div>
+<button id="b" onclick="document.title='handled'">B</button>
+<button id="c">C</button>
+</body>
+</html>

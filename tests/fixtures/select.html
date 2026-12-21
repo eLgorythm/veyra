@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<!-- Fixture: page.select + inline onchange + waitForSelector flows (M111).
+     Local only, no network. Used by testcap-select-onchange-bidi.mjs.
+     Expected:
+       - page.select('#s', 'b') -> value 'b', window.__changed === 'b'
+       - after ~300 ms: #late-p exists with text 'late'; #hid becomes visible
+       - a second navigation to this same fixture resets __changed to
+         undefined and the flows still work. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Select Fixture</title>
+</head>
+<body style="margin:0">
+<select id="s" onchange="window.__changed = this.value">
+<option value="a">A</option><option value="b">B</option><option value="c">C</option>
+</select>
+<div id="late"></div>
+<p id="hid" style="display:none">hidden</p>
+<script>
+setTimeout(() => {
+  const p = document.createElement("p"); p.id = "late-p"; p.textContent = "late";
+  document.querySelector("#late").appendChild(p);
+  document.querySelector("#hid").style.display = "block";
+}, 300);
+</script>
+</body>
+</html>

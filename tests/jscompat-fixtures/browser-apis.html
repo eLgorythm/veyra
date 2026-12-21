@@ -1,0 +1,132 @@
+<!doctype html>
+<html>
+<head><title>Browser APIs</title></head>
+<body>
+<div id="console">unset</div>
+<div id="url">unset</div>
+<div id="fetch">unset</div>
+<div id="fetchx">unset</div>
+<div id="fetchx-allow">unset</div>
+<div id="fetchx-deny">unset</div>
+<div id="fetchx-nocors-x">unset</div>
+<div id="fetchx-nocors-same">unset</div>
+<div id="xhr">unset</div>
+<div id="xhrsync">unset</div>
+<div id="storage">unset</div>
+<div id="history">unset</div>
+<div id="navigator">unset</div>
+<div id="navigator-ua">unset</div>
+<div id="outerhtml-set">unset</div>
+<div id="ws">unset</div>
+<div id="mo">unset</div>
+<div id="mo-target"><span>seed</span></div>
+<script>
+console.log('log-call');
+console.info('info-call');
+console.warn('warn-call');
+console.error('error-call');
+document.getElementById('console').textContent = 'console-ok';
+const u = new URL('https://example.com:8080/p/a/th?q=1&r=2#frag');
+const sp = new URLSearchParams('a=1&b=2');
+sp.append('c', '3');
+document.getElementById('url').textContent =
+  'href:' + u.href + ',host:' + u.hostname + ',port:' + u.port +
+  ',path:' + u.pathname + ',search:' + u.search + ',hash:' + u.hash +
+  ',proto:' + u.protocol + ',sp:' + sp.get('a') + ',' + sp.has('c') + ',' + sp.toString();
+// fetch: same-origin GET /data.json (served by the test fixture server).
+fetch('/data.json')
+  .then((r) => r.text().then((t) => 'status:' + r.status + ',body:' + t))
+  .then((s) => { document.getElementById('fetch').textContent = s; })
+  .catch((e) => { document.getElementById('fetch').textContent = 'fetch-threw:' + e.name; });
+// fetch: cross-origin (different port) — expected to reject (same-origin-only loader policy).
+fetch('http://127.0.0.1:1/data.json')
+  .then(() => { document.getElementById('fetchx').textContent = 'cross-ok-unexpected'; })
+  .catch((e) => { document.getElementById('fetchx').textContent = 'cross-rejected:' + e.name; });
+// XHR async.
+const xhr = new XMLHttpRequest();
+xhr.open('GET', '/data.json', true);
+xhr.onload = function () {
+  document.getElementById('xhr').textContent = 'status:' + xhr.status + ',body:' + xhr.responseText;
+};
+xhr.onerror = function () {
+  document.getElementById('xhr').textContent = 'xhr-error';
+};
+xhr.send();
+// XHR sync: expected to throw (async-only, M81).
+try {
+  const xs = new XMLHttpRequest();
+  xs.open('GET', '/data.json', false);
+  xs.send();
+  document.getElementById('xhrsync').textContent = 'sync-ok-unexpected';
+} catch (e) {
+  document.getElementById('xhrsync').textContent = 'sync-throws:' + e.name;
+}
+// Web Storage.
+localStorage.setItem('ls-k', 'ls-v');
+sessionStorage.setItem('ss-k', 'ss-v');
+document.getElementById('storage').textContent =
+  'ls:' + localStorage.getItem('ls-k') + ',ss:' + sessionStorage.getItem('ss-k') +
+  ',lsLen:' + localStorage.length;
+localStorage.removeItem('ls-k');
+document.getElementById('storage').textContent += ',lsAfterRemove:' + localStorage.getItem('ls-k');
+// history: popstate listener only — pushState/back/forward are driven
+// by the test script (the fixture must NOT pushState at load: back()
+// reloads the document, which would re-push and hide the traversal).
+window.__pop = '<none>';
+window.addEventListener('popstate', () => {
+  window.__pop = 'popstate:' + location.pathname;
+  document.getElementById('history').textContent = window.__pop;
+});
+// navigator: userAgent/platform present since M134 (was DEFERRED).
+document.getElementById('navigator').textContent =
+  'maxTouch:' + navigator.maxTouchPoints +
+  ',ua:' + navigator.userAgent + ',platform:' + navigator.platform;
+// navigator.userAgentData present since M139.
+document.getElementById('navigator-ua').textContent =
+  'brand:' + navigator.userAgentData.brands[0].brand +
+  ',mobile:' + navigator.userAgentData.mobile +
+  ',platform:' + navigator.userAgentData.platform;
+// outerHTML setter replaces the node since M139.
+const oh = document.createElement('div');
+oh.id = 'outerhtml-src';
+oh.textContent = 'old';
+document.body.appendChild(oh);
+oh.outerHTML = '<p id="outerhtml-dst">new</p>';
+document.getElementById('outerhtml-set').textContent =
+  'src:' + (document.getElementById('outerhtml-src') === null) +
+  ',dst:' + document.getElementById('outerhtml-dst').tagName +
+  ',text:' + document.getElementById('outerhtml-dst').textContent;
+// MutationObserver: observe childList, then mutate.
+const moLog = [];
+const mo = new MutationObserver((recs) => {
+  moLog.push('records:' + recs.length + ':' + recs[0].type);
+  document.getElementById('mo').textContent = moLog.join('|');
+});
+mo.observe(document.getElementById('mo-target'), { childList: true });
+const added = document.createElement('span');
+added.textContent = 'mo-child';
+document.getElementById('mo-target').appendChild(added);
+// WebSocket: the test script starts a ws echo server on a second port
+// and stores its URL in window.__wsUrl before navigation completes
+// (set via evaluate right after goto; this fixture polls for it).
+const wsWait = setInterval(() => {
+  if (!window.__wsUrl) return;
+  clearInterval(wsWait);
+  const ws = new WebSocket(window.__wsUrl);
+  ws.onopen = () => { ws.send('hello-ws'); };
+  ws.onmessage = (ev) => {
+    document.getElementById('ws').textContent = 'echo:' + ev.data;
+    ws.close();
+  };
+  ws.onerror = () => {
+    document.getElementById('ws').textContent = 'ws-error';
+  };
+}, 50);
+setTimeout(() => {
+  if (document.getElementById('ws').textContent === 'unset') {
+    document.getElementById('ws').textContent = 'ws-no-url';
+  }
+}, 5000);
+</script>
+</body>
+</html>

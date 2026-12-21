@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>JS Smoke</title>
+<style>div{font-size:20px}</style>
+</head>
+<body style="margin:0">
+<div id="msg">before</div>
+<div id="box" style="width:120px;height:60px;background-color:red"></div>
+<script>
+console.log('smoke: script running');
+document.getElementById('msg').textContent = 'after';
+let d = document.createElement('div');
+d.setAttribute('style', 'width:120px;height:60px;background-color:blue');
+d.textContent = 'added';
+document.body.appendChild(d);
+document.getElementById('box').addEventListener('click', () => {
+  document.getElementById('msg').textContent = 'clicked';
+});
+console.info('smoke: dom mutated');
+</script>
+</body>
+</html>

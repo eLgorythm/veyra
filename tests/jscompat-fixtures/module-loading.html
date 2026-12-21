@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head><title>Module Loading</title>
+<script type="importmap">{"imports": {"my-lib": "./lib.mjs"}}</script>
+</head>
+<body>
+<div id="mod">unset</div>
+<div id="dyn">unset</div>
+<div id="meta">unset</div>
+<div id="resolve">unset</div>
+<div id="tla">unset</div>
+<div id="maps">unset</div>
+<div id="xorigin">unset</div>
+<script type="module">
+import { answer, greet } from './mod-a.mjs';
+document.getElementById('mod').textContent = 'answer:' + answer + ',greet:' + greet('veyra');
+document.getElementById('meta').textContent = 'meta-url:' + import.meta.url;
+document.getElementById('resolve').textContent = 'resolve:' + import.meta.resolve('./sibling.js');
+</script>
+<script type="module">
+const m = await import('./mod-b.mjs');
+document.getElementById('dyn').textContent = 'default:' + m.default;
+const waited = await Promise.resolve('tla-ok');
+document.getElementById('tla').textContent = waited;
+</script>
+<script type="module">
+import { v } from 'my-lib';
+document.getElementById('maps').textContent = 'maps:' + v;
+</script>
+</body>
+</html>

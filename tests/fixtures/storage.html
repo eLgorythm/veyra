@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<!-- Fixture: storage + URL + Blob capability smoke (M49/M83).
+     Local only, no network. Deterministic, expected results explicit.
+     Expected after load:
+       - localStorage 'k1' === 'v1'; sessionStorage 's1' === 'v2'
+       - new URLSearchParams('a=1&b=2').get('b') === '2'
+       - new Blob(['hello']).size === 5
+       - window.__storageOk === true (all of the above held)
+     NOTE: storage is per (context, origin) / per (tab, origin); this file
+     only asserts the in-page round-trip, never cross-origin isolation
+     (that is covered by the M42/M49 gates). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Storage Fixture</title>
+</head>
+<body style="margin:0">
+<div id="out"></div>
+<script>
+window.__storageOk = false;
+try {
+  localStorage.setItem('k1', 'v1');
+  sessionStorage.setItem('s1', 'v2');
+  const ok =
+    localStorage.getItem('k1') === 'v1' &&
+    sessionStorage.getItem('s1') === 'v2' &&
+    new URLSearchParams('a=1&b=2').get('b') === '2' &&
+    new Blob(['hello']).size === 5;
+  window.__storageOk = ok;
+  document.querySelector('#out').textContent = ok ? 'storage-ok' : 'storage-fail';
+} catch (e) {
+  document.querySelector('#out').textContent = 'storage-error: ' + e.message;
+}
+</script>
+</body>
+</html>

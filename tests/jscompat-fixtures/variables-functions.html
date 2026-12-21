@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head><title>Variables Functions</title></head>
+<body>
+<div id="vars">unset</div>
+<div id="funcs">unset</div>
+<div id="strict">unset</div>
+<div id="scope">unset</div>
+<script>
+var v1 = 1;
+let l1 = 2;
+const c1 = 3;
+var redeclared = 'a';
+var redeclared = 'b';
+let counter = 0;
+function add(a, b) { return a + b; }
+const arrow = (x) => x * 2;
+const arrowBlock = (x) => { const y = x + 1; return y * 10; };
+function outer() {
+  var innerVar = 'inner';
+  function innerFn() { return innerVar; }
+  return innerFn();
+}
+function withDefault(a, b = 5) { return a + b; }
+function withRest(a, ...rest) { return a + rest.length; }
+document.getElementById('vars').textContent =
+  'var:' + v1 + ',let:' + l1 + ',const:' + c1 + ',redecl:' + redeclared + ',counter:' + counter;
+document.getElementById('funcs').textContent =
+  'add:' + add(2, 3) + ',arrow:' + arrow(4) + ',arrowBlock:' + arrowBlock(4) +
+  ',outer:' + outer() + ',default:' + withDefault(1) + ',rest:' + withRest(1, 2, 3);
+// Global scope: var on window, let/const not on window (spec behaviour).
+document.getElementById('scope').textContent =
+  'window.v1:' + (window.v1 === 1) + ',window.l1:' + (window.l1 === undefined) +
+  ',window.add:' + (typeof window.add);
+// Strict mode: assignment to an undeclared variable throws ReferenceError.
+try {
+  const f = new Function("'use strict'; __undeclared_xyz = 1; return 'no-throw';");
+  document.getElementById('strict').textContent = 'strict:' + f();
+} catch (e) {
+  document.getElementById('strict').textContent = 'strict:throws:' + e.name;
+}
+</script>
+</body>
+</html>
