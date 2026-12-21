@@ -1,0 +1,74 @@
+[package]
+name = "veyra-engine-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Veyra Core public engine API: the single facade embedders (Android, Linux, DevTools) program against"
+
+[features]
+default = ["skia", "network", "js", "resources"]
+# Software rasterization (tiny-skia + fontdue). Without it, paint
+# still builds display lists, but `paint_png` returns None.
+skia = ["veyra-paint/skia", "veyra-compositor/skia"]
+# HTTP(S) page loading (hyper + rustls). Without it, `http(s)`
+# navigation is refused with `NetworkNotImplemented`, as in M1–M5.
+network = ["veyra-net/network"]
+# JavaScript runtime (Boa). Without it, scripts are inert: the
+# runtime still exists as a stub, but `run_scripts` does nothing
+# and the DOM stays exactly as parsed.
+js = ["veyra-js/js"]
+# Subresource loading (M8): external stylesheets, scripts, images
+# and the `fetch()` hook. Without it the loader is inert — pages
+# load with inline content only, exactly as in M7.
+resources = ["veyra-resource/resources"]
+
+[dependencies]
+serde_json = "1"
+veyra-dom = { path = "../veyra-dom" }
+veyra-html = { path = "../veyra-html" }
+veyra-core = { path = "../veyra-core" }
+veyra-css = { path = "../veyra-css" }
+veyra-style = { path = "../veyra-style" }
+veyra-layout = { path = "../veyra-layout" }
+# default-features = false: veyra-paint's own default is `skia`,
+# and a plain path dependency would enable it even when this crate
+# is built without `skia` (same trap as veyra-compositor/veyra-net
+# above). The `skia` feature re-enables it explicitly.
+veyra-paint = { path = "../veyra-paint", default-features = false }
+# default-features = false: veyra-compositor's own default is
+# `skia`, and a plain path dependency would enable it even when
+# this crate is built without `skia`. The `skia` feature below
+# re-enables it explicitly.
+veyra-compositor = { path = "../veyra-compositor", default-features = false }
+# Same pattern for veyra-net: its own default is `network`; the
+# `network` feature above re-enables it explicitly.
+veyra-net = { path = "../veyra-net", default-features = false }
+# Same pattern for veyra-js: its own default is `js` (Boa); a
+# plain path dependency would link Boa even when this crate is
+# built without `js`. The `js` feature above re-enables it
+# explicitly. The crate is always present — without `js` it is a
+# stub whose runtime is inert (scripts never run, DOM as parsed).
+veyra-js = { path = "../veyra-js", default-features = false }
+# Same pattern for veyra-resource: its own default is `resources`
+# (the `image` decoder crate); a plain path dependency would link
+# it even when this crate is built without `resources`. The
+# `resources` feature above re-enables it explicitly. The crate is
+# always present — without `resources` the loader is inert and the
+# engine loads inline content only, as in M7.
+veyra-resource = { path = "../veyra-resource", default-features = false }
+
+[dev-dependencies]
+# Local test server for tests/network.rs (plain HTTP only).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+# M68: the TestServer verifies Digest `Authorization` headers
+# by recomputing the expected response from the header's own
+# fields + the known password (independent formula code in
+# server.rs — the hash PRIMITIVE is shared with the engine,
+# the response composition is not; the RFC-vector unit tests
+# break the circularity from the other side).
+md-5 = "0.10"
+sha2 = "0.10"

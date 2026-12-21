@@ -1,0 +1,8 @@
+[package]
+name = "veyra-dom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Veyra Core DOM: Document, Node, Element, traversal, events (architecture) and serialization"
+
+[dependencies]
