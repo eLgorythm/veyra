@@ -1,7 +1,7 @@
 //! Browser configuration and defaults.
 //!
 //! Privacy-first defaults: DuckDuckGo as the search engine, DevTools
-//! disabled, private mode off (until Phase 3 storage profiles exist).
+//! disabled, private mode off.
 
 /// A search engine: display name + URL template containing `{q}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,17 +44,16 @@ pub const VEYRA_USER_AGENT: &str = "Veyra/0.1 (Veyra Core; +https://0xfndlabs.my
 pub struct Config {
     pub homepage: String,
     pub default_search_engine: SearchEngine,
-    /// Private browsing: no history/bookmark persistence. In Milestone 1
-    /// persistence does not exist yet, so this only gates the in-memory
-    /// global history.
+    /// Private browsing: gates the in-memory global history.
+    /// Disk persistence does not exist yet.
     pub private_mode: bool,
-    /// Veyra DevTools (CDP server). Disabled by default; Phase 6.
-    /// The port is configured but never bound while disabled.
+    /// Veyra DevTools (CDP server), loopback-only opt-in.
+    /// The port is never bound while disabled.
     pub devtools_enabled: bool,
     pub devtools_port: u16,
     pub user_agent: String,
-    /// Accepted in Milestone 1 but inert until the JS runtime lands
-    /// (Phase 4): there is no JavaScript to enable yet.
+    /// INERT (M225 Low, recorded): no reader gates script
+    /// execution on this yet; kept for API compatibility.
     pub javascript_enabled: bool,
     pub images_enabled: bool,
 }

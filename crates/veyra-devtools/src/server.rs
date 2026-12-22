@@ -2725,8 +2725,27 @@ impl Connection {
         ),
         (i64, String),
     > {
-        let node_id = params.get("nodeId").and_then(Value::as_u64);
-        let backend_node_id = params.get("backendNodeId").and_then(Value::as_u64);
+        // M225 Low: a present-but-non-integer id is an error, not
+        // absent. nodeId+backendNodeId together stay legal (drivers
+        // send both); objectId combined with either is ambiguous.
+        let strict_id = |key: &str| -> Result<Option<u64>, (i64, String)> {
+            match params.get(key) {
+                None => Ok(None),
+                Some(v) => v.as_u64().map(Some).ok_or((
+                    INVALID_PARAMS,
+                    format!("{key} must be a non-negative integer"),
+                )),
+            }
+        };
+        let node_id = strict_id("nodeId")?;
+        let backend_node_id = strict_id("backendNodeId")?;
+        if params.get("objectId").is_some()
+            && !params.get("objectId").unwrap().is_string()
+        {
+            return Err((INVALID_PARAMS, "objectId must be a string".to_string()));
+        }
+        // objectId+backendNodeId together stay legal too:
+        // Puppeteer's uploadFile sends both (regression-proven).
         // M184: a child-frame objectId is frame-tagged
         // (`f<frame_id>:<id>`); M204 H13: an isolated-world
         // objectId is world-tagged (`w<context>:<id>`). The
@@ -2766,8 +2785,27 @@ impl Connection {
         ),
         (i64, String),
     > {
-        let node_id = params.get("nodeId").and_then(Value::as_u64);
-        let backend_node_id = params.get("backendNodeId").and_then(Value::as_u64);
+        // M225 Low: a present-but-non-integer id is an error, not
+        // absent. nodeId+backendNodeId together stay legal (drivers
+        // send both); objectId combined with either is ambiguous.
+        let strict_id = |key: &str| -> Result<Option<u64>, (i64, String)> {
+            match params.get(key) {
+                None => Ok(None),
+                Some(v) => v.as_u64().map(Some).ok_or((
+                    INVALID_PARAMS,
+                    format!("{key} must be a non-negative integer"),
+                )),
+            }
+        };
+        let node_id = strict_id("nodeId")?;
+        let backend_node_id = strict_id("backendNodeId")?;
+        if params.get("objectId").is_some()
+            && !params.get("objectId").unwrap().is_string()
+        {
+            return Err((INVALID_PARAMS, "objectId must be a string".to_string()));
+        }
+        // objectId+backendNodeId together stay legal too:
+        // Puppeteer's uploadFile sends both (regression-proven).
         let (object_id, frame_id, world) = match params.get("objectId").and_then(Value::as_str) {
             Some(id) => {
                 let (numeric, realm) = self.parse_object_id(session_key, id)?;
@@ -3444,6 +3482,15 @@ impl Connection {
                 ]);
             }
         };
+        // M225 Low: params, when present, must be an object.
+        if !req.params.is_null() && !req.params.is_object() {
+            return Some(vec![CdpResponse::error(
+                id,
+                INVALID_PARAMS,
+                "params must be an object",
+            )
+            .to_text()]);
+        }
         let session_id = req.session_id.clone();
         let session_key = match self.resolve_session(&req) {
             Ok(key) => key,
@@ -3654,10 +3701,37 @@ impl Connection {
             // Controls `Target.targetCreated` / `targetDestroyed` /
             // `targetInfoChanged` events on this connection (F1).
             "Target.setDiscoverTargets" => {
-                self.discover = params
-                    .get("discover")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                // M225 Low: validate types instead of silently
+                // coercing; filter entries must be {type?,exclude?}.
+                match params.get("discover") {
+                    None => self.discover = false,
+                    Some(Value::Bool(b)) => self.discover = *b,
+                    Some(_) => {
+                        return Err((INVALID_PARAMS, "discover must be a boolean".to_string()))
+                    }
+                }
+                if let Some(filter) = params.get("filter") {
+                    let entries = filter.as_array().ok_or((
+                        INVALID_PARAMS,
+                        "filter must be an array".to_string(),
+                    ))?;
+                    for e in entries {
+                        let obj = e.as_object().ok_or((
+                            INVALID_PARAMS,
+                            "filter entries must be objects".to_string(),
+                        ))?;
+                        if let Some(t) = obj.get("type") {
+                            if !t.is_string() {
+                                return Err((INVALID_PARAMS, "filter type must be a string".to_string()));
+                            }
+                        }
+                        if let Some(x) = obj.get("exclude") {
+                            if !x.is_boolean() {
+                                return Err((INVALID_PARAMS, "filter exclude must be a boolean".to_string()));
+                            }
+                        }
+                    }
+                }
                 Ok((json!({}), vec![]))
             }
             // Flat mode (F1): the client drives targets over this
@@ -9027,12 +9101,20 @@ async fn run_connection(
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     // The page connection's execution context, sent at once.
     if let Some(session) = &conn.default_session {
+        // M225 Low: real origin from the target URL, not "".
+        let origin = match session.target_id {
+            Some(tid) => match state.actor.get_target(tid).await {
+                Some(Some(info)) => origin_of(&info.url),
+                _ => String::new(),
+            },
+            None => String::new(),
+        };
         let event = CdpEvent::new(
             "Runtime.executionContextCreated",
             json!({
                 "context": {
                     "id": session.context_id,
-                    "origin": "",
+                    "origin": origin,
                     "name": "",
                     "auxData": {
                         "isDefault": true,

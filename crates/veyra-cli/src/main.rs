@@ -1,4 +1,4 @@
-//! `veyra` — developer CLI for Veyra Core (Milestone 1 diagnostic tool).
+//! `veyra` — developer CLI for Veyra Core (diagnostic tool).
 //!
 //! Usage:
 //!   veyra --version
@@ -139,7 +139,7 @@ fn dump_item(item: &DisplayItem) -> String {
 }
 
 fn print_help() {
-    println!("Veyra — Veyra Core developer CLI (Milestones 1–8)");
+    println!("Veyra — Veyra Core developer CLI");
     println!("Veyra by 0xFND Labs — A lighter way to explore the web.");
     println!();
     println!("Usage:");
