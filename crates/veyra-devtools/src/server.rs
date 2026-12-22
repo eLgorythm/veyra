@@ -1215,6 +1215,9 @@ struct Session {
     /// sessions (Playwright enables it when a fileChooser
     /// listener exists).
     intercept_file_chooser: bool,
+    /// M226: pending intercepted chooser (frame, backendNodeId)
+    /// for `Page.handleFileChooser`.
+    pending_file_chooser: Option<(Option<u64>, u64)>,
     runtime_enabled: bool,
     lifecycle_enabled: bool,
     /// `DOM.enable` was called on this session (M27). Recorded
@@ -1364,6 +1367,7 @@ impl Session {
             context_id: next_context_id(),
             page_enabled: false,
             intercept_file_chooser: false,
+            pending_file_chooser: None,
             runtime_enabled: false,
             lifecycle_enabled: false,
             dom_enabled: false,
@@ -4322,6 +4326,30 @@ impl Connection {
                     session.intercept_file_chooser = enabled;
                 }
                 Ok((json!({}), vec![]))
+            }
+            // M226: `Page.handleFileChooser {action, files}` —
+            // accept sets files, cancel sets empty (fires the
+            // input `cancel` event / picker AbortError).
+            "Page.handleFileChooser" => {
+                let target_id = self.require_target(&session_key)?;
+                let action = params.get("action").and_then(Value::as_str).unwrap_or("");
+                let pending = self.session_mut(&session_key).and_then(|s| s.pending_file_chooser.take());
+                let Some((frame_id, backend_node_id)) = pending else {
+                    return Err((INVALID_REQUEST, "no file chooser is open".to_string()));
+                };
+                let paths: Vec<String> = if action == "cancel" { Vec::new() } else {
+                    params.get("files").and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default()
+                };
+                let files = crate::actor::read_selected_files(&paths)
+                    .map_err(|m| (INVALID_PARAMS, m))?;
+                match self.state.actor.dom_set_file_input_files(
+                    target_id, frame_id, None, None, Some(backend_node_id), None, files).await {
+                    Some(Ok(())) => Ok((json!({}), vec![])),
+                    Some(Err(m)) => Err((INVALID_PARAMS, m)),
+                    None => Err((INVALID_REQUEST, "DevTools server is shutting down".to_string())),
+                }
             }
             // Whether `Page.lifecycleEvent` is emitted for this
             // session (the 'load' one is real — see `event_texts`;
@@ -7794,6 +7822,16 @@ impl Connection {
                         "objectId": object_id_str,
                     },
                 });
+                for (_, sess) in self.sessions.iter_mut() {
+                    if sess.target_id == Some(target_id) && sess.intercept_file_chooser {
+                        sess.pending_file_chooser = Some((frame_id, backend_node_id));
+                    }
+                }
+                if let Some(sess) = self.default_session.as_mut() {
+                    if sess.target_id == Some(target_id) && sess.intercept_file_chooser {
+                        sess.pending_file_chooser = Some((frame_id, backend_node_id));
+                    }
+                }
                 let targets: Vec<Option<String>> = self
                     .sessions
                     .iter()

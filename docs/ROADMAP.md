@@ -1811,3 +1811,9 @@ sendiri.
 - M218 offline emulation DONE 2026-12-20 (gate READY).
 - M219 import supports/layer DONE 2026-12-21 (gate READY).
 - M220 cleanup Medium DONE 2026-12-21 (gate READY, regresi jujur 390/392).
+- M221 BroadcastChannel/worker.onerror/IDBDatabase DONE 2026-12-21 (gate READY).
+- M222 dialog showModal DONE 2026-12-22 (gate READY).
+- M223 @container DONE 2026-12-22 (gate READY).
+- M224 CDP screencast DONE 2026-12-22 (gate READY).
+- M225 cleanup Low DONE 2026-12-22 (antrean audit bersih).
+- M226 showOpenFilePicker + cancel DONE 2026-12-22 (gate READY).

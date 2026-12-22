@@ -5297,11 +5297,18 @@ impl BoaRuntime {
         {
             return Err("node is not a file input element".to_string());
         }
+        let empty = files.is_empty();
         let mut s = crate::bindings::ensure_input_state(target, &self.state);
         s.files = files;
         crate::bindings::set_input_state(target, &self.state, s);
-        self.dispatch_event(target, "input", true, false);
-        self.dispatch_event(target, "change", true, false);
+        if empty {
+            // M226: chooser dismissed — `cancel` fires at the
+            // input (bubbles), no input/change.
+            self.dispatch_event(target, "cancel", true, false);
+        } else {
+            self.dispatch_event(target, "input", true, false);
+            self.dispatch_event(target, "change", true, false);
+        }
         Ok(())
     }
 

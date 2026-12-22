@@ -225,3 +225,21 @@ Medium cleanup: gzip/deflate, cache Vary, cap naik, WS cookie/timeout, CDP error
 
 ## Since M219
 @import supports/layer + @layer + dynamic style.
+
+## Since M221
+BroadcastChannel same-origin; worker.onerror ErrorEvent; IDBDatabase EventTarget.
+
+## Since M222
+dialog showModal top layer + ::backdrop + Esc/cancel (no focus trap/:modal yet).
+
+## Since M223
+@container size queries + container-type/name (no style()/range/cq units yet).
+
+## Since M224
+CDP screencast PNG ack flow (jpeg unsupported, ~10fps tick-bound).
+
+## Since M225
+CDP param validation; Low bundle closed with adjudications.
+
+## Since M226
+showOpenFilePicker + FileSystemFileHandle + cancel event (save/dir pickers absent).

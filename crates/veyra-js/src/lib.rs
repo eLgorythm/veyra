@@ -167,6 +167,9 @@ mod broadcast_bindings;
 /// `HTMLDialogElement` (M222): Boa-only, gated like `bindings`.
 #[cfg(feature = "js")]
 mod dialog_bindings;
+/// `showOpenFilePicker` (M226): Boa-only.
+#[cfg(feature = "js")]
+mod file_picker_bindings;
 /// `unhandledrejection` / `rejectionhandled` (M194): Boa-only.
 #[cfg(feature = "js")]
 mod rejection_bindings;

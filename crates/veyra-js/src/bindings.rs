@@ -14659,6 +14659,7 @@ pub(crate) fn install_globals(
     // MessageEvents from its prototype).
     crate::message_channel_bindings::install_message_channel(ctx, state)?;
     crate::broadcast_bindings::install_broadcast_channel(ctx, state)?;
+    crate::file_picker_bindings::install_file_picker(ctx, state)?;
     crate::rejection_bindings::install_promise_rejection_event(ctx, state)?;
 
     // M67: minimal `IntersectionObserver` (initial entries
