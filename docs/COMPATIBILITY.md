@@ -246,3 +246,6 @@ showOpenFilePicker + FileSystemFileHandle + cancel event (save/dir pickers absen
 
 ## Since M227
 :modal, focus trap, inert background, async close event.
+
+## Since M228
+@container style(), range syntax, cq units.

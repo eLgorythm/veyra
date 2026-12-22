@@ -192,6 +192,12 @@ pub fn resolve_length(
                 // Approximations (documented): ch/ex need a font; use
                 // half an em, the same width FallbackMeasurer assigns.
                 LengthUnit::Ch | LengthUnit::Ex => v * font_size * 0.5,
+                // M228: cq rewritten to px in computed style; this is
+                // the no-container small-viewport fallback.
+                LengthUnit::Cqw | LengthUnit::Cqi => v * viewport.width / 100.0,
+                LengthUnit::Cqh | LengthUnit::Cqb => v * viewport.height / 100.0,
+                LengthUnit::Cqmin => v * viewport.width.min(viewport.height) / 100.0,
+                LengthUnit::Cqmax => v * viewport.width.max(viewport.height) / 100.0,
                 LengthUnit::Percent => return pct_base.map(|b| v * b / 100.0),
                 LengthUnit::Other(_) => return None,
             })

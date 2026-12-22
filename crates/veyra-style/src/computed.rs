@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use veyra_css::{
-    media_query_applies, parse_inline_style, ColorScheme, Combinator, CssRule,
+    container_condition_applies, media_query_applies, parse_inline_style, ColorScheme, Combinator, CssRule,
     CssStyleDeclaration, CssValue, LengthUnit, PseudoClass, ReducedMotion, Stylesheet, Viewport,
 };
 use veyra_dom::{descendants_inclusive, Document, NodeRef};
@@ -449,6 +449,13 @@ pub struct AncestorContainer {
     /// only; `size` containers answer both axes.
     pub inline_only: bool,
     pub size: Option<(f32, f32)>,
+    /// M228: every ancestor is a style container; only
+    /// `inline-size`/`size` ones answer size queries and
+    /// provide the cq-unit base.
+    pub is_size_container: bool,
+    /// M228: the ancestor's computed style, for `style()`
+    /// queries (custom + regular properties).
+    pub style: Rc<ComputedStyle>,
 }
 
 /// M223: does every enclosing `@container` query on `rule`
@@ -462,25 +469,169 @@ fn container_queries_match(
     ancestors: &[AncestorContainer],
 ) -> bool {
     rule.containers.iter().all(|q| {
-        let Some(c) = ancestors.iter().find(|c| match &q.name {
-            Some(name) => c.name.as_deref() == Some(name.as_str()),
-            None => true,
+        // M228: a condition with a size feature (anything
+        // parenthesised outside style(...)) needs a size
+        // container; a style-only condition selects the
+        // nearest ancestor (every element is a style
+        // container), named if a name is given.
+        let stripped = strip_style_terms(&q.condition);
+        let needs_size = stripped.contains('(');
+        let Some(c) = ancestors.iter().find(|c| {
+            (!needs_size || c.is_size_container)
+                && match &q.name {
+                    Some(name) => c.name.as_deref() == Some(name.as_str()),
+                    None => true,
+                }
         }) else {
             return false;
         };
-        let Some((w, h)) = c.size else {
+        if needs_size {
+            let Some((w, h)) = c.size else {
+                return false;
+            };
+            // An inline-size container cannot answer block-axis
+            // queries: any height/block-size feature fails.
+            if c.inline_only {
+                let cond = stripped.to_ascii_lowercase();
+                if cond.contains("height") || cond.contains("block-size") {
+                    return false;
+                }
+            }
+            let style = Rc::clone(&c.style);
+            container_condition_applies(&q.condition, &Viewport::new(w, h), &|inner| {
+                style_term_matches(inner, &style)
+            })
+        } else {
+            let style = Rc::clone(&c.style);
+            container_condition_applies(&q.condition, &Viewport::new(0.0, 0.0), &|inner| {
+                style_term_matches(inner, &style)
+            })
+        }
+    })
+}
+
+/// M228: remove `style(...)` spans (balanced) from a
+/// container condition, leaving the size-feature part.
+fn strip_style_terms(condition: &str) -> String {
+    let lower = condition.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < condition.len() {
+        if lower[i..].starts_with("style(") {
+            let mut depth = 0i32;
+            while i < condition.len() {
+                match condition.as_bytes()[i] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            out.push(' ');
+        } else {
+            let ch_len = condition[i..].chars().next().map_or(1, |c| c.len_utf8());
+            out.push_str(&condition[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
+/// M228: one `style(...)` term against the container's
+/// computed style: `style(--x: v)`, `style(--x)` (existence),
+/// or a regular property `style(color: red)`. Values compare
+/// whitespace-normalised; regular properties also
+/// case-insensitively (keywords), custom values verbatim.
+fn style_term_matches(inner: &str, style: &ComputedStyle) -> bool {
+    let norm = |v: &str| v.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (name, value) = match inner.split_once(':') {
+        Some((n, v)) => (n.trim(), Some(v.trim())),
+        None => (inner.trim(), None),
+    };
+    if let Some(custom) = name.strip_prefix("--").map(|_| name) {
+        let Some(actual) = style.custom(custom) else {
             return false;
         };
-        // An inline-size container cannot answer block-axis
-        // queries: any height/block-size feature fails.
-        if c.inline_only {
-            let cond = q.condition.to_ascii_lowercase();
-            if cond.contains("height") || cond.contains("block-size") {
-                return false;
+        return match value {
+            None => true,
+            Some(v) => {
+                norm(&actual.to_css()) == norm(v)
+                    || norm(&actual.to_css()) == norm(&CssValue::parse(v).to_css())
+            }
+        };
+    }
+    let prop = PropertyId::from_name(&name.to_ascii_lowercase());
+    if matches!(prop, PropertyId::Unknown(_)) {
+        return false;
+    }
+    match (style.get(prop), value) {
+        (Some(actual), Some(v)) => {
+            norm(&actual.to_css()).to_ascii_lowercase() == norm(v).to_ascii_lowercase()
+        }
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// M228: does this value contain a cq length anywhere?
+fn contains_cq(value: &CssValue) -> bool {
+    match value {
+        CssValue::Length(_, u) => matches!(
+            u,
+            LengthUnit::Cqw
+                | LengthUnit::Cqh
+                | LengthUnit::Cqi
+                | LengthUnit::Cqb
+                | LengthUnit::Cqmin
+                | LengthUnit::Cqmax
+        ),
+        CssValue::Function(_, args) | CssValue::List(args) | CssValue::Group(args) => {
+            args.iter().any(contains_cq)
+        }
+        _ => false,
+    }
+}
+
+/// M228: rewrite cq lengths to px against the nearest size
+/// container (`cq`), or the small-viewport fallback when
+/// there is none (spec). Done at computed-value time so
+/// layout/calc/paint only ever see px; the winner identity
+/// then also reflects the resolved size.
+fn rewrite_cq(value: &CssValue, cq: Option<(f32, f32)>, viewport: &Viewport) -> CssValue {
+    let (w, h) = cq.unwrap_or((viewport.width, viewport.height));
+    match value {
+        CssValue::Length(v, u) => {
+            let base = match u {
+                LengthUnit::Cqw | LengthUnit::Cqi => Some(w),
+                LengthUnit::Cqh | LengthUnit::Cqb => Some(h),
+                LengthUnit::Cqmin => Some(w.min(h)),
+                LengthUnit::Cqmax => Some(w.max(h)),
+                _ => None,
+            };
+            match base {
+                Some(b) => CssValue::Length(*v * b as f64 / 100.0, LengthUnit::Px),
+                None => value.clone(),
             }
         }
-        media_query_applies(&q.condition, &Viewport::new(w, h))
-    })
+        CssValue::Function(name, args) => CssValue::Function(
+            name.clone(),
+            args.iter().map(|a| rewrite_cq(a, cq, viewport)).collect(),
+        ),
+        CssValue::List(args) => {
+            CssValue::List(args.iter().map(|a| rewrite_cq(a, cq, viewport)).collect())
+        }
+        CssValue::Group(args) => {
+            CssValue::Group(args.iter().map(|a| rewrite_cq(a, cq, viewport)).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 fn compute_winners(
@@ -942,6 +1093,12 @@ fn feed_unit(h: &mut FxHasher, unit: &LengthUnit) {
         LengthUnit::Q => h.write_u8(13),
         LengthUnit::Ch => h.write_u8(14),
         LengthUnit::Ex => h.write_u8(15),
+        LengthUnit::Cqw => h.write_u8(17),
+        LengthUnit::Cqh => h.write_u8(18),
+        LengthUnit::Cqi => h.write_u8(19),
+        LengthUnit::Cqb => h.write_u8(20),
+        LengthUnit::Cqmin => h.write_u8(21),
+        LengthUnit::Cqmax => h.write_u8(22),
         LengthUnit::Other(s) => {
             h.write_u8(16);
             h.write_usize(s.len());
@@ -1589,7 +1746,18 @@ fn compute_map(
         // M223: ancestor containers, nearest first, from the
         // styles computed so far in this pass (pre-order walk
         // guarantees ancestors are done).
-        let ancestors: Vec<AncestorContainer> = if has_container_rules {
+        // M228: also collect when this element's inline style
+        // uses cq units (sheet-level cq/container-type is
+        // already in has_container_rules).
+        let inline_cq = node
+            .borrow()
+            .get_attribute("style")
+            .is_some_and(|v| {
+                let l = v.to_ascii_lowercase();
+                l.contains("cqw") || l.contains("cqh") || l.contains("cqi")
+                    || l.contains("cqb") || l.contains("cqmin") || l.contains("cqmax")
+            });
+        let ancestors: Vec<AncestorContainer> = if has_container_rules || inline_cq {
             let mut list = Vec::new();
             let mut cur = veyra_dom::composed_parent(&node);
             while let Some(anc) = cur {
@@ -1599,12 +1767,13 @@ fn compute_map(
                         .get(PropertyId::ContainerType)
                         .map(|v| v.to_css())
                         .unwrap_or_else(|| "normal".to_string());
-                    if ctype == "inline-size" || ctype == "size" {
-                        let cname = astyle
-                            .get(PropertyId::ContainerName)
-                            .map(|v| v.to_css())
-                            .filter(|n| n != "none");
-                        let size = container_sizes.get(&aptr).copied().or_else(|| {
+                    let is_size = ctype == "inline-size" || ctype == "size";
+                    let cname = astyle
+                        .get(PropertyId::ContainerName)
+                        .map(|v| v.to_css())
+                        .filter(|n| n != "none");
+                    let size = if is_size {
+                        container_sizes.get(&aptr).copied().or_else(|| {
                             // Pre-layout fallback: definite px
                             // width/height from computed style.
                             let px = |prop: PropertyId| match astyle.get(prop) {
@@ -1618,26 +1787,32 @@ fn compute_map(
                                 }
                                 _ => None,
                             }
-                        });
-                        // container-name may list several names;
-                        // register one entry per name (plus the
-                        // unnamed entry) at this depth.
-                        let names: Vec<Option<String>> = match &cname {
-                            Some(n) => {
-                                let mut v: Vec<Option<String>> =
-                                    n.split_whitespace().map(|x| Some(x.to_string())).collect();
-                                v.push(None);
-                                v
-                            }
-                            None => vec![None],
-                        };
-                        for name in names {
-                            list.push(AncestorContainer {
-                                name,
-                                inline_only: ctype == "inline-size",
-                                size,
-                            });
+                        })
+                    } else {
+                        None
+                    };
+                    // container-name may list several names;
+                    // register one entry per name (plus the
+                    // unnamed entry) at this depth. M228:
+                    // non-size ancestors register too — they
+                    // are style containers.
+                    let names: Vec<Option<String>> = match &cname {
+                        Some(n) => {
+                            let mut v: Vec<Option<String>> =
+                                n.split_whitespace().map(|x| Some(x.to_string())).collect();
+                            v.push(None);
+                            v
                         }
+                        None => vec![None],
+                    };
+                    for name in names {
+                        list.push(AncestorContainer {
+                            name,
+                            inline_only: ctype == "inline-size",
+                            size,
+                            is_size_container: is_size,
+                            style: Rc::clone(astyle),
+                        });
                     }
                 }
                 cur = veyra_dom::composed_parent(&anc);
@@ -1646,7 +1821,7 @@ fn compute_map(
         } else {
             Vec::new()
         };
-        let (regular, raw_custom) = compute_winners(
+        let (mut regular, mut raw_custom) = compute_winners(
             &node,
             eff_compiled,
             eff_index,
@@ -1658,6 +1833,24 @@ fn compute_map(
             #[cfg(feature = "style-profiling")]
             &mut t,
         );
+        // M228: resolve cq units against the nearest size
+        // container before identity/build, so sharing sees px.
+        if has_container_rules || inline_cq {
+            let cq = ancestors
+                .iter()
+                .find(|c| c.is_size_container)
+                .and_then(|c| c.size);
+            for (_, v) in regular.iter_mut() {
+                if contains_cq(v) {
+                    *v = rewrite_cq(v, cq, viewport);
+                }
+            }
+            for v in raw_custom.values_mut() {
+                if contains_cq(v) {
+                    *v = rewrite_cq(v, cq, viewport);
+                }
+            }
+        }
         // M74 bucket (v-a): the winner-identity hash itself
         // (hash of ~4 winners + raw customs + parent identity —
         // not the 72-entry style M73 hashed). M93 (B): the chain
@@ -2069,9 +2262,19 @@ impl StyleEngine {
 /// M223: any `@container` rule anywhere in the sheets
 /// (nested included)?
 fn sheets_have_container_rules(sheets: &[(Stylesheet, Origin)]) -> bool {
+    // M228: container-dependence is wider than @container
+    // rules — a container-type/name declaration or a cq unit
+    // anywhere also makes styles depend on ancestors (sharing
+    // bypass + ancestor collection + size-feedback dirtying).
     fn walk(rules: &[CssRule]) -> bool {
         rules.iter().any(|r| match r {
             CssRule::Container { .. } => true,
+            CssRule::Style(style) => style.declarations.declarations.iter().any(|d| {
+                matches!(
+                    d.property.as_str(),
+                    "container-type" | "container-name" | "container"
+                ) || contains_cq(&d.value)
+            }),
             CssRule::Media { rules, .. }
             | CssRule::Supports { rules, .. }
             | CssRule::Layer { rules, .. } => walk(rules),

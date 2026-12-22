@@ -17,7 +17,7 @@ pub mod value;
 pub use calc::{calc_is_length_percentage, calc_type, eval_calc, CalcContext, CalcType};
 
 pub use error::CssError;
-pub use media::{media_query_applies, ColorScheme, ReducedMotion, Viewport};
+pub use media::{container_condition_applies, media_query_applies, ColorScheme, ReducedMotion, Viewport};
 pub use selector::{
     parse_nth, AttrOp, AttrSelector, Combinator, ComplexSelector,
     CompoundSelector, PseudoClass, PseudoElement, SelectorList, TypeSelector,

@@ -22,8 +22,8 @@
 //! NOT supported (documented gaps — each makes the query
 //! evaluate to false; fail closed, never crash, never silently
 //! apply):
-//! - exact `(width: Npx)` / `(height: Npx)`;
-//! - range syntax `(width > 600px)` (malformed for this parser);
+//! - range syntax `(width > 600px)`, `(400px <= width <= 800px)`
+//!   (M228, also used by `@container`);
 //! - `resolution`, `hover`, `pointer`, `prefers-*` other than
 //!   `prefers-color-scheme` and `prefers-reduced-motion` (M21),
 //!   `aspect-ratio` (unknown features → false);
@@ -187,13 +187,19 @@ fn eval_query_rest(p: &mut Cursor, vp: &Viewport) -> Result<bool, ()> {
     } else {
         return Err(()); // Empty query (e.g. just "not") or garbage.
     }
+    // M228: `or` combinator (MQ4): or of and-groups.
+    let mut or_result = false;
     loop {
         p.skip_ws();
         if p.at_end() {
             break;
         }
+        let mut is_or = false;
         if !first {
-            if !p.eat_ident("and") {
+            if p.eat_ident("and") {
+            } else if p.eat_ident("or") {
+                is_or = true;
+            } else {
                 return Err(());
             }
             p.skip_ws();
@@ -202,11 +208,15 @@ fn eval_query_rest(p: &mut Cursor, vp: &Viewport) -> Result<bool, ()> {
         if p.peek() != Some(b'(') {
             return Err(());
         }
-        if !eval_feature(p, vp)? {
-            result = false;
+        let v = eval_feature(p, vp)?;
+        if is_or {
+            or_result = or_result || result;
+            result = v;
+        } else {
+            result = result && v;
         }
     }
-    Ok(result)
+    Ok(or_result || result)
 }
 
 /// Evaluate one `(feature: value)` group. `Ok(false)` = the
@@ -217,10 +227,53 @@ fn eval_feature(p: &mut Cursor, vp: &Viewport) -> Result<bool, ()> {
         return Err(());
     }
     p.skip_ws();
+    // M228 range syntax, value-first: `(400px <= width <= 800px)`.
+    if matches!(p.peek(), Some(b'0'..=b'9' | b'.' | b'+' | b'-')) {
+        let lo = parse_px(p)?.ok_or(())?;
+        p.skip_ws();
+        let op1 = parse_cmp(p)?;
+        p.skip_ws();
+        let name = p.ident().ok_or(())?;
+        let actual = range_feature_value(&name, vp)?;
+        p.skip_ws();
+        let mut result = cmp_apply(lo, op1, actual);
+        if let Ok(op2) = parse_cmp(p) {
+            // Chained comparisons must point the same way
+            // (`400px <= width <= 800px`); mixed = malformed.
+            if cmp_dir(op1) != cmp_dir(op2) {
+                return Err(());
+            }
+            p.skip_ws();
+            let hi = parse_px(p)?.ok_or(())?;
+            result = result && cmp_apply(actual, op2, hi);
+            p.skip_ws();
+        }
+        if !p.eat(b')') {
+            return Err(());
+        }
+        return Ok(result);
+    }
     let name = p.ident().ok_or(())?;
     p.skip_ws();
+    // M228 range syntax, feature-first: `(width >= 400px)`,
+    // and boolean context `(width)`.
+    if matches!(p.peek(), Some(b'<' | b'>' | b'=')) {
+        let actual = range_feature_value(&name, vp)?;
+        let op = parse_cmp(p)?;
+        p.skip_ws();
+        let v = parse_px(p)?.ok_or(())?;
+        p.skip_ws();
+        if !p.eat(b')') {
+            return Err(());
+        }
+        return Ok(cmp_apply(actual, op, v));
+    }
+    if p.eat(b')') {
+        // Boolean context: non-zero size features are true.
+        return Ok(range_feature_value(&name, vp)? != 0.0);
+    }
     if !p.eat(b':') {
-        return Err(()); // Bare feature or range syntax: malformed.
+        return Err(());
     }
     p.skip_ws();
     match name.as_str() {
@@ -295,6 +348,147 @@ fn eval_feature(p: &mut Cursor, vp: &Viewport) -> Result<bool, ()> {
             Err(())
         }
     }
+}
+
+
+/// M228: comparison operator in range syntax.
+#[derive(Clone, Copy, PartialEq)]
+enum Cmp { Lt, Le, Gt, Ge, Eq }
+
+fn parse_cmp(p: &mut Cursor) -> Result<Cmp, ()> {
+    match p.peek() {
+        Some(b'<') => { p.pos += 1; if p.eat(b'=') { Ok(Cmp::Le) } else { Ok(Cmp::Lt) } }
+        Some(b'>') => { p.pos += 1; if p.eat(b'=') { Ok(Cmp::Ge) } else { Ok(Cmp::Gt) } }
+        Some(b'=') => { p.pos += 1; Ok(Cmp::Eq) }
+        _ => Err(()),
+    }
+}
+
+fn cmp_dir(c: Cmp) -> i8 {
+    match c { Cmp::Lt | Cmp::Le => -1, Cmp::Gt | Cmp::Ge => 1, Cmp::Eq => 0 }
+}
+
+fn cmp_apply(a: f32, op: Cmp, b: f32) -> bool {
+    match op {
+        Cmp::Lt => a < b,
+        Cmp::Le => a <= b,
+        Cmp::Gt => a > b,
+        Cmp::Ge => a >= b,
+        Cmp::Eq => (a - b).abs() < 0.01,
+    }
+}
+
+/// M228: the actual value of a range-capable size feature.
+/// `min-`/`max-` prefixed names are invalid in range syntax.
+fn range_feature_value(name: &str, vp: &Viewport) -> Result<f32, ()> {
+    match name {
+        "width" | "inline-size" => Ok(vp.width),
+        "height" | "block-size" => Ok(vp.height),
+        _ => Err(()),
+    }
+}
+
+/// M228: evaluate an `@container` condition against the
+/// selected container's size (`vp`) and style. `style_eval`
+/// receives the raw inside of each `style(...)` term
+/// (case preserved — custom property names/values are
+/// case-sensitive) and answers whether it matches the
+/// container's computed style. Grammar: `and`/`or`/`not`,
+/// parenthesised groups, size features (incl. range syntax),
+/// and `style(...)` terms. Malformed = false, never negated
+/// into true (same fail-closed rule as media queries).
+pub fn container_condition_applies(
+    condition: &str,
+    vp: &Viewport,
+    style_eval: &dyn Fn(&str) -> bool,
+) -> bool {
+    let mut p = Cursor::new(condition.trim());
+    match parse_cond_or(&mut p, vp, style_eval) {
+        Ok(v) => {
+            p.skip_ws();
+            v && p.at_end()
+        }
+        Err(()) => false,
+    }
+}
+
+fn parse_cond_or(p: &mut Cursor, vp: &Viewport, se: &dyn Fn(&str) -> bool) -> Result<bool, ()> {
+    let mut result = parse_cond_and(p, vp, se)?;
+    loop {
+        p.skip_ws();
+        if p.eat_ident("or") {
+            let rhs = parse_cond_and(p, vp, se)?;
+            result = result || rhs;
+        } else {
+            return Ok(result);
+        }
+    }
+}
+
+fn parse_cond_and(p: &mut Cursor, vp: &Viewport, se: &dyn Fn(&str) -> bool) -> Result<bool, ()> {
+    let mut result = parse_cond_unary(p, vp, se)?;
+    loop {
+        p.skip_ws();
+        if p.eat_ident("and") {
+            let rhs = parse_cond_unary(p, vp, se)?;
+            result = result && rhs;
+        } else {
+            return Ok(result);
+        }
+    }
+}
+
+fn parse_cond_unary(p: &mut Cursor, vp: &Viewport, se: &dyn Fn(&str) -> bool) -> Result<bool, ()> {
+    p.skip_ws();
+    if p.eat_ident("not") {
+        return Ok(!parse_cond_unary(p, vp, se)?);
+    }
+    parse_cond_primary(p, vp, se)
+}
+
+fn parse_cond_primary(p: &mut Cursor, vp: &Viewport, se: &dyn Fn(&str) -> bool) -> Result<bool, ()> {
+    p.skip_ws();
+    // style(...) term: capture the balanced inside verbatim.
+    let save = p.pos;
+    if p.eat_ident("style") {
+        p.skip_ws();
+        if p.eat(b'(') {
+            let start = p.pos;
+            let mut depth = 1i32;
+            while let Some(b) = p.peek() {
+                p.pos += 1;
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            let inner = std::str::from_utf8(&p.s[start..p.pos - 1])
+                                .map_err(|_| ())?;
+                            return Ok(se(inner.trim()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return Err(());
+        }
+        p.pos = save;
+    }
+    if p.peek() == Some(b'(') {
+        // Size feature first; on failure retry as a group.
+        let save = p.pos;
+        if let Ok(v) = eval_feature(p, vp) {
+            return Ok(v);
+        }
+        p.pos = save + 1;
+        let v = parse_cond_or(p, vp, se)?;
+        p.skip_ws();
+        if !p.eat(b')') {
+            return Err(());
+        }
+        return Ok(v);
+    }
+    Err(())
 }
 
 /// Skip to the matching ')' of the '(' already consumed.
@@ -406,14 +600,17 @@ impl<'a> Cursor<'a> {
             self.pos += 1;
         }
         let mut n = 0usize;
-        while matches!(self.peek(), Some(b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_')) {
+        while matches!(self.peek(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_')) {
             self.pos += 1;
             n += 1;
         }
         if n == 0 {
             return None;
         }
-        Some(String::from_utf8_lossy(&self.s[start..self.pos]).into_owned())
+        // M228: keywords/features are ASCII case-insensitive;
+        // the container evaluator feeds the un-lowercased
+        // condition (style() contents stay verbatim).
+        Some(String::from_utf8_lossy(&self.s[start..self.pos]).to_ascii_lowercase())
     }
 
     fn peek_ident(&self) -> Option<String> {
@@ -550,7 +747,7 @@ mod tests {
             "not",
             "(width: 600px)",       // exact width: unsupported gap
             "(height: 600px)",      // exact height: unsupported gap
-            "(width > 600px)",      // range syntax: unsupported gap
+            "(width > 600px)",      // range: 500 > 600 is false
             "(resolution: 2dppx)",  // unsupported feature
             "(prefers-color-scheme: dark)",
             "(aspect-ratio: 16/9)",
@@ -560,6 +757,43 @@ mod tests {
                 "{bad} must fail closed, got true"
             );
         }
+    }
+
+    #[test]
+    fn range_syntax() {
+        let v = vp(500.0, 800.0);
+        assert!(media_query_applies("(width >= 400px)", &v));
+        assert!(media_query_applies("(width > 400px)", &v));
+        assert!(!media_query_applies("(width > 500px)", &v));
+        assert!(media_query_applies("(width = 500px)", &v));
+        assert!(media_query_applies("(400px <= width <= 800px)", &v));
+        assert!(!media_query_applies("(600px <= width <= 800px)", &v));
+        assert!(media_query_applies("(800px >= width >= 400px)", &v));
+        assert!(!media_query_applies("(400px <= width >= 800px)", &v)); // mixed dirs
+        assert!(media_query_applies("(height >= 700px)", &v));
+        assert!(media_query_applies("(inline-size < 600px)", &v));
+        assert!(!media_query_applies("(min-width >= 400px)", &v)); // prefixed invalid
+        assert!(media_query_applies("(width)", &v));
+        assert!(!media_query_applies("(width)", &vp(0.0, 800.0)));
+        assert!(media_query_applies("(max-width: 400px) or (min-width: 450px)", &v));
+        assert!(!media_query_applies("not (width >= 400px)", &v));
+    }
+
+    #[test]
+    fn container_condition_style_and_range() {
+        let v = vp(500.0, 800.0);
+        let se = |inner: &str| inner == "--theme: dark";
+        assert!(container_condition_applies("style(--theme: dark)", &v, &se));
+        assert!(!container_condition_applies("style(--theme: light)", &v, &se));
+        assert!(container_condition_applies(
+            "(width >= 400px) and style(--theme: dark)", &v, &se));
+        assert!(!container_condition_applies(
+            "(width >= 600px) and style(--theme: dark)", &v, &se));
+        assert!(container_condition_applies(
+            "style(--theme: light) or (400px <= width <= 800px)", &v, &se));
+        assert!(container_condition_applies("not style(--theme: light)", &v, &se));
+        assert!(!container_condition_applies("not (unknown: x)", &v, &se));
+        assert!(!container_condition_applies("style(--theme: dark) garbage", &v, &se));
     }
 
     /// M21: `prefers-color-scheme` is evaluated against the

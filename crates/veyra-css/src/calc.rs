@@ -352,6 +352,13 @@ impl<'a> Parser<'a> {
             // Same approximation as `resolve_length`: ch/ex
             // need a font; use half an em.
             LengthUnit::Ch | LengthUnit::Ex => n as f32 * ctx.font_size * 0.5,
+            // M228: cq units are rewritten to px at computed-value
+            // time (container known there); reaching calc means no
+            // container context — spec fallback is small viewport.
+            LengthUnit::Cqw | LengthUnit::Cqi => n as f32 * ctx.viewport_width / 100.0,
+            LengthUnit::Cqh | LengthUnit::Cqb => n as f32 * ctx.viewport_height / 100.0,
+            LengthUnit::Cqmin => n as f32 * ctx.viewport_width.min(ctx.viewport_height) / 100.0,
+            LengthUnit::Cqmax => n as f32 * ctx.viewport_width.max(ctx.viewport_height) / 100.0,
             LengthUnit::Percent | LengthUnit::Other(_) => unreachable!(),
         };
         Some(Val::Lp { px, pct: 0.0, has_pct: false })

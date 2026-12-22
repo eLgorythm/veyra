@@ -709,7 +709,7 @@ mod tests {
 /// container name and the query condition.
 fn split_container_prelude(prelude: &str) -> (Option<String>, String) {
     let t = prelude.trim();
-    if t.starts_with('(') {
+    if t.starts_with('(') || t.to_ascii_lowercase().starts_with("style(") {
         return (None, t.to_string());
     }
     let mut parts = t.splitn(2, char::is_whitespace);

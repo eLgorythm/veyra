@@ -4,6 +4,8 @@ use crate::tokenizer::{format_num, tokenize, Token};
 #[derive(Debug, Clone, PartialEq)]
 pub enum LengthUnit {
     Px, Em, Rem, Percent, Vw, Vh, Vmin, Vmax, Pt, Pc, In, Cm, Mm, Q, Ch, Ex,
+    // M228: container query length units.
+    Cqw, Cqh, Cqi, Cqb, Cqmin, Cqmax,
     Other(String),
 }
 
@@ -26,6 +28,12 @@ impl LengthUnit {
             "q" => LengthUnit::Q,
             "ch" => LengthUnit::Ch,
             "ex" => LengthUnit::Ex,
+            "cqw" => LengthUnit::Cqw,
+            "cqh" => LengthUnit::Cqh,
+            "cqi" => LengthUnit::Cqi,
+            "cqb" => LengthUnit::Cqb,
+            "cqmin" => LengthUnit::Cqmin,
+            "cqmax" => LengthUnit::Cqmax,
             other => LengthUnit::Other(other.to_string()),
         }
     }
@@ -36,7 +44,10 @@ impl LengthUnit {
             LengthUnit::Vmin => "vmin", LengthUnit::Vmax => "vmax", LengthUnit::Pt => "pt",
             LengthUnit::Pc => "pc", LengthUnit::In => "in", LengthUnit::Cm => "cm",
             LengthUnit::Mm => "mm", LengthUnit::Q => "q", LengthUnit::Ch => "ch",
-            LengthUnit::Ex => "ex", LengthUnit::Other(_) => "",
+            LengthUnit::Ex => "ex", LengthUnit::Cqw => "cqw", LengthUnit::Cqh => "cqh",
+            LengthUnit::Cqi => "cqi", LengthUnit::Cqb => "cqb",
+            LengthUnit::Cqmin => "cqmin", LengthUnit::Cqmax => "cqmax",
+            LengthUnit::Other(_) => "",
         }
     }
 }
