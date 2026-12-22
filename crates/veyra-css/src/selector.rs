@@ -34,6 +34,7 @@ pub enum PseudoClass {
     Not(Box<CompoundSelector>),
     Root,
     Empty,
+    Modal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +209,7 @@ impl CompoundSelector {
                 PseudoClass::Not(inner) => format!("not({})", inner.to_css_depth(depth + 1)),
                 PseudoClass::Root => "root".to_string(),
                 PseudoClass::Empty => "empty".to_string(),
+                PseudoClass::Modal => "modal".to_string(),
             });
         }
         if let Some(pe) = &self.pseudo_element {
@@ -547,6 +549,7 @@ impl SelParser {
                         "last-of-type" => comp.pseudo_classes.push(PseudoClass::LastOfType),
                         "root" => comp.pseudo_classes.push(PseudoClass::Root),
                         "empty" => comp.pseudo_classes.push(PseudoClass::Empty),
+                        "modal" => comp.pseudo_classes.push(PseudoClass::Modal),
                         "nth-child" | "nth-last-child" | "nth-of-type" => {
                             self.skip_ws();
                             if self.bump() != Some('(') {

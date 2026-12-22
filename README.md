@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M226 (2026-12-22).**
+> **Development status: work in progress, milestone M227 (2026-12-22).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -122,10 +122,10 @@ Compatibility numbers below are test results with provenance, not browser
 compatibility percentages. Test coverage, pass rates, spec compliance, and
 real-world site compatibility are different measurements.
 
-- Capability matrix: **221 tracked / 136 verified** (M226).
+- Capability matrix: **221 tracked / 136 verified** (M227).
 - JS compatibility suite: **149 + 149 + 6** checks green on CDP and BiDi
-  paths (M226).
-- Regression suite: **402/404** scripts (M226; two modern-site probes time
+  paths (M227).
+- Regression suite: **404/406** scripts (M227; two modern-site probes time
   out on Wikipedia — recorded, not hidden).
 - WPT html5lib tree-construction: **1344/1692 (79.4%)** at last measurement.
 - Unit/integration battery: **2099 / 2121 / 2099** (default / real-text /
@@ -179,6 +179,7 @@ raw protocol checks, and the JS compatibility suite.
 | M224 | 2026-12-22 | CDP screencast (Page.startScreencast, ack flow) |
 | M225 | 2026-12-22 | Low cleanup: CDP param validation, stale docs |
 | M226 | 2026-12-22 | showOpenFilePicker + cancel event |
+| M227 | 2026-12-22 | dialog completion: :modal, focus trap, inert |
 
 ## Project Structure
 

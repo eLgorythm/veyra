@@ -243,3 +243,6 @@ CDP param validation; Low bundle closed with adjudications.
 
 ## Since M226
 showOpenFilePicker + FileSystemFileHandle + cancel event (save/dir pickers absent).
+
+## Since M227
+:modal, focus trap, inert background, async close event.

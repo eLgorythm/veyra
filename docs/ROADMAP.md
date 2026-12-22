@@ -1817,3 +1817,4 @@ sendiri.
 - M224 CDP screencast DONE 2026-12-22 (gate READY).
 - M225 cleanup Low DONE 2026-12-22 (antrean audit bersih).
 - M226 showOpenFilePicker + cancel DONE 2026-12-22 (gate READY).
+- M227 dialog completion DONE 2026-12-22 (gate READY).

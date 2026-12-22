@@ -2157,6 +2157,9 @@ pub(crate) struct HostState {
     /// next tick; registrations during a drain fire on the tick
     /// after that). Same discipline as `timers`.
     pub raf_callbacks: HashMap<u64, u64>,
+    /// M227: queued dialog `close` events (spec queues a task;
+    /// drained by `tick`, never fired synchronously from close()).
+    pub pending_dialog_close: Vec<veyra_dom::NodeRef>,
     pub next_raf_id: u64,
     /// DOM node pointer (`Rc` address) → wrapper ref id in
     /// `__veyra_refs`. Preserves wrapper identity: the same node
@@ -2298,6 +2301,7 @@ impl HostState {
             next_timer_id: 1,
             now: Instant::now(),
             raf_callbacks: HashMap::new(),
+            pending_dialog_close: Vec::new(),
             next_raf_id: 1,
             wrapper_cache: HashMap::new(),
             listeners: HashMap::new(),
@@ -4950,6 +4954,11 @@ impl BoaRuntime {
         // observers first, so the delivery jobs scheduled here run
         // at the `drain_jobs()` at the end of this same tick.
         crate::bindings::drain_shared_mutations(&mut self.context, &self.state);
+        // M227: dialog close events are queued tasks.
+        let pending_close: Vec<_> = std::mem::take(&mut self.state.borrow_mut().pending_dialog_close);
+        for node in pending_close {
+            crate::events::dispatch_js_event(&mut self.context, &self.state, &node, "close", false, false);
+        }
         // Snapshot the due timers first: callbacks may add, clear
         // or reschedule timers.
         let mut due: Vec<(u64, Timer)> = self
@@ -5868,9 +5877,9 @@ impl BoaRuntime {
     /// → edit → `input`; Backspace/Delete edit through
     /// `beforeinput` (`deleteContentBackward` /
     /// `deleteContentForward`); arrows/Home/End move the caret
-    /// (Shift extends the selection); `Tab`, `Enter` in a
+    /// (Shift extends the selection); `Enter` in a
     /// single-line input, `Escape`, F-keys and friends dispatch
-    /// `keydown` only — no focus traversal, no form submit
+    /// `keydown` only — M227 Tab traverses focus, no form submit
     /// (plan §8). `char` inserts text without a key event.
     /// `keyCode` comes from the driver's
     /// `windowsVirtualKeyCode` — Veyra has no keyboard layout
@@ -5940,6 +5949,27 @@ impl BoaRuntime {
             return;
         }
         if matches!(key, "Shift" | "Control" | "Alt" | "Meta") {
+            return;
+        }
+        // M227: Tab sequential focus navigation, trapped inside
+        // the topmost modal when one is open (inert background).
+        if key == "Tab" {
+            let root = match crate::dialog_bindings::topmost_modal(&self.state) {
+                Some(modal) => modal,
+                None => self.state.borrow().shared.borrow().document_root.clone(),
+            };
+            let list = crate::dialog_bindings::sequential_focusables(&root);
+            if !list.is_empty() {
+                let current = self.state.borrow().shared.borrow().active_element.clone();
+                let pos = current.and_then(|c| list.iter().position(|n| std::rc::Rc::ptr_eq(n, &c)));
+                let next = match (pos, base.shift) {
+                    (Some(i), false) => (i + 1) % list.len(),
+                    (Some(i), true) => (i + list.len() - 1) % list.len(),
+                    (None, false) => 0,
+                    (None, true) => list.len() - 1,
+                };
+                crate::bindings::focus_element(&self.state, &list[next].clone(), &mut self.context);
+            }
             return;
         }
         // M222: Escape closes the topmost modal dialog through
@@ -6093,7 +6123,7 @@ impl BoaRuntime {
             );
             return;
         }
-        // Tab, Escape, F-keys, ...: keydown only.
+        // Escape handled above; F-keys etc: keydown only.
     }
 
     /// Convert a Boa value to the host `JsValue`. Objects (including

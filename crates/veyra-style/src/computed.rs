@@ -1176,6 +1176,7 @@ fn sharing_sensitivity(compiled: &[CompiledRule]) -> u8 {
                 | PseudoClass::NthOfType(..) => *bits |= 2,
                 PseudoClass::Empty => *bits |= 8,
                 PseudoClass::Not(inner) => scan_compound(inner, bits),
+                PseudoClass::Modal => *bits |= 16,
                 PseudoClass::Root => {}
             }
         }
@@ -1267,6 +1268,9 @@ fn sharing_key(
         {
             h.write(style.as_bytes());
         }
+    }
+    if sens & 16 != 0 {
+        h.write_u8(borrowed.dialog_modal as u8);
     }
     if sens & 8 != 0 {
         let has_kids = borrowed

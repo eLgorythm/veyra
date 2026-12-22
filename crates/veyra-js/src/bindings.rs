@@ -1193,7 +1193,7 @@ fn sanitize_number_value(value: &str) -> String {
 /// `contenteditable` elements. A `disabled` control is never
 /// focusable. `isContentEditable` itself is NOT built (plan §8) —
 /// only the attribute presence counts for focusability.
-fn is_focusable(node: &NodeRef) -> bool {
+pub(crate) fn is_focusable(node: &NodeRef) -> bool {
     let borrowed = node.borrow();
     if borrowed.tag_name_lower().is_none() {
         return false;
@@ -1244,6 +1244,10 @@ pub(crate) fn focus_element(
     ctx: &mut Context,
 ) {
     if !is_focusable(node) || !is_connected_node(node) {
+        return;
+    }
+    // M227: inert background — focus cannot leave the topmost modal.
+    if crate::dialog_bindings::is_inert(state, node) {
         return;
     }
     if let Some(current) = state.borrow().shared.borrow().active_element.clone() {

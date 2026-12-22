@@ -331,10 +331,10 @@ fn home_end_move_caret() {
     );
 }
 
-// §3.3 — Tab dispatches `keydown` only: no focus traversal,
-// no `keypress`, no edit (plan §8).
+// M227 — Tab dispatches `keydown` (no keypress/edit) and then
+// sequential focus navigation moves to the next focusable.
 #[test]
-fn tab_dispatches_keydown_only() {
+fn tab_traverses_focus() {
     let mut engine = engine_with();
     focus_name(&mut engine);
     keydown(&mut engine, "Tab", "Tab", "", 9, 0);
@@ -342,7 +342,7 @@ fn tab_dispatches_keydown_only() {
     assert_eq!(events(&mut engine), "keydown:Tab:9");
     assert!(eval_str(
         &mut engine,
-        "document.activeElement === document.getElementById('name') ? 'yes' : 'no'"
+        "document.activeElement === document.getElementById('bio') ? 'yes' : 'no'"
     ) == "yes");
 }
 

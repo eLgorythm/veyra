@@ -577,7 +577,33 @@ pub(crate) fn hit_test(
     let mut order = 0usize;
     walk(root, 0, 0, map, adjust, doc, x, y, &mut order, &mut hits);
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
-    hits.into_iter().map(|(_, _, _, node)| node).collect()
+    // M227 inert: with a modal open, background never hits; only
+    // the topmost modal subtree (its backdrop covers the rest).
+    let top_seq = hits.iter().map(|h| h.0).max().unwrap_or(0);
+    // top_seq from hits alone misses a modal not under the point:
+    // scan the tree for any open modal.
+    fn any_modal(node: &NodeRef) -> u64 {
+        let own = if node.borrow().dialog_modal { node.borrow().dialog_top_seq.max(1) } else { 0 };
+        node.borrow().children.clone().iter().map(any_modal).max().unwrap_or(0).max(own)
+    }
+    let modal_seq = any_modal(root).max(top_seq);
+    let filtered: Vec<NodeRef> = hits.into_iter()
+        .filter(|(seq, _, _, _)| modal_seq == 0 || *seq == modal_seq)
+        .map(|(_, _, _, node)| node)
+        .collect();
+    if modal_seq > 0 && filtered.is_empty() {
+        // Backdrop: the point hits the modal dialog itself.
+        fn find_modal(node: &NodeRef, seq: u64) -> Option<NodeRef> {
+            if node.borrow().dialog_modal && node.borrow().dialog_top_seq.max(1) == seq {
+                return Some(node.clone());
+            }
+            node.borrow().children.clone().iter().find_map(|c| find_modal(c, seq))
+        }
+        if let Some(d) = find_modal(root, modal_seq) {
+            return vec![d];
+        }
+    }
+    filtered
 }
 
 impl Engine {

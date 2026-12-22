@@ -1,9 +1,9 @@
 //! `HTMLDialogElement` (M222): show/showModal/close, open and
 //! returnValue, modal top-layer flag on the DOM node (paint and
 //! hit-test read it), focus into the dialog on open, `close`
-//! event. Tier 1: the `close` event fires synchronously (spec
-//! queues a task), no focus trap beyond initial focus, and
-//! removing the `open` attribute does not fire `close`.
+//! event. M227: `close` is a queued task, Tab cycles inside the
+//! topmost modal, background is inert for focus and hit-test.
+//! Removing the `open` attribute does not fire `close`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -46,7 +46,68 @@ pub(crate) fn close_dialog(
         }
     }
     mark_mutated(state);
-    crate::events::dispatch_js_event(ctx, state, node, "close", false, false);
+    // M227: spec queues the close event as a task.
+    let _ = ctx;
+    state.borrow_mut().pending_dialog_close.push(node.clone());
+}
+
+/// True when `node` is inside (or is) `ancestor`.
+pub(crate) fn is_within(node: &NodeRef, ancestor: &NodeRef) -> bool {
+    let mut cur = Some(node.clone());
+    while let Some(n) = cur {
+        if std::rc::Rc::ptr_eq(&n, ancestor) {
+            return true;
+        }
+        cur = veyra_dom::parent_node(&n);
+    }
+    false
+}
+
+/// M227 inert: with a modal open, only its subtree is focusable.
+pub(crate) fn is_inert(state: &Rc<RefCell<HostState>>, node: &NodeRef) -> bool {
+    match topmost_modal(state) {
+        Some(modal) => !is_within(node, &modal),
+        None => false,
+    }
+}
+
+/// Sequential-focus candidates under `root` (document or modal),
+/// positive tabindex first (ascending), then document order;
+/// tabindex=-1 and disabled excluded.
+pub(crate) fn sequential_focusables(root: &NodeRef) -> Vec<NodeRef> {
+    let mut positive: Vec<(i64, usize, NodeRef)> = Vec::new();
+    let mut normal: Vec<NodeRef> = Vec::new();
+    for (i, n) in descendants_inclusive(root).into_iter().enumerate() {
+        if !crate::bindings::is_focusable(&n) {
+            continue;
+        }
+        // The dialog element itself is not in sequential order
+        // (implicit tabindex=-1), and descendants of a closed
+        // dialog are not rendered/focusable.
+        if n.borrow().tag_name_lower().as_deref() == Some("dialog") {
+            continue;
+        }
+        let mut anc = veyra_dom::parent_node(&n);
+        let mut in_closed_dialog = false;
+        while let Some(a) = anc {
+            if std::rc::Rc::ptr_eq(&a, root) { break; }
+            if a.borrow().tag_name_lower().as_deref() == Some("dialog")
+                && a.borrow().get_attribute("open").is_none() {
+                in_closed_dialog = true; break;
+            }
+            anc = veyra_dom::parent_node(&a);
+        }
+        if in_closed_dialog { continue; }
+        let ti = n.borrow().get_attribute("tabindex")
+            .and_then(|v| v.trim().parse::<i64>().ok());
+        match ti {
+            Some(t) if t < 0 => {}
+            Some(t) if t > 0 => positive.push((t, i, n)),
+            _ => normal.push(n),
+        }
+    }
+    positive.sort_by_key(|(t, i, _)| (*t, *i));
+    positive.into_iter().map(|(_, _, n)| n).chain(normal).collect()
 }
 
 /// The topmost modal dialog in the document, if any (Esc target).

@@ -277,6 +277,10 @@ fn matches_pseudo(node: &NodeRef, pc: &PseudoClass, ctx: &mut MatchContext) -> b
         PseudoClass::NthOfType(a, b) => {
             type_position(node, ctx).map(|(i, _)| nth_matches(i, *a, *b)).unwrap_or(false)
         }
+        PseudoClass::Modal => {
+            let b = node.borrow();
+            b.dialog_modal && b.get_attribute("open").is_some()
+        }
         PseudoClass::Not(inner) => !matches_compound(node, inner, ctx),
     }
 }

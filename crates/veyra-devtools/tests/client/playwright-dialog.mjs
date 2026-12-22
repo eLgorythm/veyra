@@ -115,12 +115,14 @@ try {
       window.__events.length = 0;
       d.close('yes');
       const after = { open: d.open, rv: d.returnValue, ev: [...window.__events] };
+      // M227: close event is a queued task, not synchronous.
+      after.evSync = after.ev.length;
       d.show();
       after.reshown = d.open;
       d.close();
       return after;
     });
-    return { ok: r.open === false && r.rv === 'yes' && r.ev.includes('close:yes') && r.reshown === true, r };
+    return { ok: r.open === false && r.rv === 'yes' && r.evSync === 0 && r.reshown === true, r };
   });
   await runCheck('4 Esc cancel preventDefault then close', async () => {
     await page.evaluate(() => { window.__events.length = 0; window.__preventCancel = true; document.getElementById('d').showModal(); });
@@ -133,6 +135,8 @@ try {
   await runCheck('5 form method=dialog returnValue', async () => {
     await page.evaluate(() => { window.__events.length = 0; document.getElementById('d').showModal(); });
     await page.evaluate(() => document.getElementById('fb').click());
+    // M227: close event is a queued task.
+    await page.waitForFunction(() => window.__events.includes('close:formval'), null, { timeout: 5000 }).catch(() => {});
     const r = await page.evaluate(() => { const d = document.getElementById('d'); return { open: d.open, rv: d.returnValue, ev: [...window.__events] }; });
     return { ok: r.open === false && r.rv === 'formval' && r.ev.includes('close:formval'), r };
   });
