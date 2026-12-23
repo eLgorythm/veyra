@@ -3775,6 +3775,33 @@ fn install_input_members(
     });
     define_accessor(&proto, "multiple", Some(get), Some(set), ctx)?;
 
+    // `input.webkitdirectory` (M229): boolean attribute
+    // reflection, same shape as `multiple` — Playwright's
+    // setInputFiles reads it to allow directory paths.
+    let get = native_fn(ctx, "get webkitdirectory", 0, state, |this, _args, _state, _ctx| {
+        let node = this_node(this)?;
+        if node.borrow().tag_name_lower().as_deref() != Some("input") {
+            return Ok(BoaValue::undefined());
+        }
+        let v = node.borrow().get_attribute("webkitdirectory").is_some();
+        Ok(js_bool(v))
+    });
+    let set = native_fn(ctx, "set webkitdirectory", 1, state, |this, args, state, _ctx| {
+        let node = this_node(this)?;
+        if node.borrow().tag_name_lower().as_deref() != Some("input") {
+            return Ok(BoaValue::undefined());
+        }
+        let value = args.first().map(|v| v.to_boolean()).unwrap_or(false);
+        if value {
+            node.borrow_mut().set_attribute("webkitdirectory", "");
+        } else {
+            node.borrow_mut().remove_attribute("webkitdirectory");
+        }
+        mark_mutated(state);
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(&proto, "webkitdirectory", Some(get), Some(set), ctx)?;
+
     // `input.checked` (M66): silent (Chrome fires no events
     // for a programmatic set). Only checkbox/radio carry
     // checkedness — other types read `false` and ignore writes

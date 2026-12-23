@@ -120,6 +120,9 @@ fn merged_peer_for(
     state: &Rc<RefCell<HostState>>,
     event_state: &Rc<RefCell<EventState>>,
 ) -> Option<MergedPeer> {
+    if state.borrow().suppress_merged_peer {
+        return None;
+    }
     let peer = state.borrow().merged_peer.clone()?;
     let event_obj = peer
         .borrow_mut()

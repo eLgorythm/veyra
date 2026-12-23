@@ -1171,18 +1171,43 @@ impl Engine {
         frame_hint: Option<u64>,
         files: Vec<SelectedFile>,
     ) -> Result<(), String> {
+        let empty = files.is_empty();
         let owner = self.frame_of_node(node).or(frame_hint);
         if let Some(frame_id) = owner {
             let (_, runtime, _) = self
                 .frame_runtime(frame_id)
                 .ok_or_else(|| format!("no frame with id {frame_id}"))?;
-            return runtime.borrow_mut().set_input_files(node, files);
+            runtime.borrow_mut().set_input_files(node, files)?;
+        } else {
+            let mut rt = self
+                .tab_js()
+                .runtime_mut()
+                .ok_or_else(|| "no JavaScript runtime: no document loaded".to_string())?;
+            rt.set_input_files(node, files)?;
         }
-        let mut rt = self
+        // M229: replay the same events into sandbox (utility)
+        // realms — automation registers its wait listener
+        // there (Playwright directory upload waits on an
+        // `input` promise from the utility world), while the
+        // selection dispatch above ran in the document realm
+        // only. Isolated dispatch: main listeners already ran
+        // and must not run again through the merged walk.
+        let sandboxes: Vec<_> = self
             .tab_js()
-            .runtime_mut()
-            .ok_or_else(|| "no JavaScript runtime: no document loaded".to_string())?;
-        rt.set_input_files(node, files)
+            .sandbox_runtimes
+            .values()
+            .cloned()
+            .collect();
+        for sandbox in sandboxes {
+            let mut rt = sandbox.borrow_mut();
+            if empty {
+                rt.dispatch_event_isolated(node, "cancel", true, false);
+            } else {
+                rt.dispatch_event_isolated(node, "input", true, false);
+                rt.dispatch_event_isolated(node, "change", true, false);
+            }
+        }
+        Ok(())
     }
 
     /// CDP `DOM.setFileInputFiles` (M195): resolve the node

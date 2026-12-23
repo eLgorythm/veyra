@@ -3150,26 +3150,59 @@ impl EngineActor {
 /// `""`, never invented). A missing/unreadable path is an
 /// honest error naming the path.
 pub fn read_selected_files(paths: &[String]) -> Result<Vec<SelectedFile>, String> {
-    let mut out = Vec::new();
-    for path in paths {
+    fn one(path: &str) -> Result<SelectedFile, String> {
         let bytes = std::fs::read(path)
             .map_err(|e| format!("Failed to load file: {path}: {e}"))?;
         let name = std::path::Path::new(path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.clone());
+            .unwrap_or_else(|| path.to_string());
         let last_modified = std::fs::metadata(path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as f64)
             .unwrap_or(0.0);
-        out.push(SelectedFile {
+        Ok(SelectedFile {
             type_: mime_guess(&name).to_string(),
             name,
             last_modified,
             bytes: std::sync::Arc::new(bytes),
-        });
+            path: Some(path.to_string()),
+        })
+    }
+    // M229: a directory path expands recursively (sorted) —
+    // the `webkitdirectory` / `showDirectoryPicker` shape.
+    // Each file keeps its real path, so the picker glue can
+    // reconstruct the chosen root. Symlinks are not followed
+    // into directories (cycle safety); unreadable entries
+    // are honest errors.
+    fn expand(dir: &std::path::Path, out: &mut Vec<SelectedFile>) -> Result<(), String> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .map_err(|e| format!("Failed to load file: {}: {e}", dir.display()))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("Failed to load file: {}: {e}", dir.display()))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("Failed to load file: {}: {e}", path.display()))?;
+            if ft.is_dir() {
+                expand(&path, out)?;
+            } else if ft.is_file() {
+                out.push(one(&path.to_string_lossy())?);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    for path in paths {
+        if std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false) {
+            expand(std::path::Path::new(path), &mut out)?;
+        } else {
+            out.push(one(path)?);
+        }
     }
     Ok(out)
 }

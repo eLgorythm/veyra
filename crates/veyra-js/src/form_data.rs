@@ -142,6 +142,7 @@ fn entry_js_value(
                     name: filename.clone().unwrap_or_else(|| name.clone()),
                     type_: blob.type_.clone(),
                     last_modified: *last_modified,
+                    path: None,
                     bytes: std::sync::Arc::new(blob.bytes.as_ref().clone()),
                 },
                 ctx,
@@ -592,6 +593,7 @@ mod tests {
             bytes: Rc::new(b"hello".to_vec()),
             type_: "text/plain".to_string(),
             file: None,
+            path: None,
         });
         let entries = vec![(
             "file".to_string(),
@@ -613,6 +615,7 @@ mod tests {
             bytes: Rc::new(vec![0, 1, 2]),
             type_: String::new(),
             file: None,
+            path: None,
         });
         let entries = vec![("f".to_string(), FormDataEntry::Blob(blob, None))];
         let (bytes, _) = encode_multipart(&entries);

@@ -754,6 +754,14 @@ pub struct SelectedFile {
     /// channel to the engine thread (M195). The JS side
     /// copies into its `Rc` world at the boundary.
     pub bytes: std::sync::Arc<Vec<u8>>,
+    /// M229: the on-disk path automation selected, when it
+    /// came from one (`DOM.setFileInputFiles` /
+    /// `input.setFiles` / file-chooser accept). Never exposed
+    /// to page JS as a string — it backs
+    /// `FileSystemFileHandle.createWritable` and directory
+    /// handles through closure-captured native helpers.
+    /// `None` for JS-constructed `File`s.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2121,6 +2129,11 @@ pub(crate) struct HostState {
     /// `run_window_phase`), never for a whole walk.
     #[cfg(feature = "js")]
     pub merged_peer: Option<Rc<RefCell<BoaRuntime>>>,
+    /// M229: while true, `merged_peer_for` returns `None` —
+    /// an isolated dispatch into a sandbox realm (file-input
+    /// events replayed from the document realm) must not
+    /// re-run the main realm's listeners.
+    pub suppress_merged_peer: bool,
     /// The engine-assigned worker id of THIS runtime (M120):
     /// `Some(id)` only for a worker runtime (built by
     /// `BoaRuntime::new_worker`, set by the engine right after
@@ -2292,6 +2305,7 @@ impl HostState {
             is_document_realm: false,
             #[cfg(feature = "js")]
             merged_peer: None,
+            suppress_merged_peer: false,
             worker_id: Cell::new(None),
             host_id: NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed),
             console_staging: Vec::new(),
@@ -5234,6 +5248,52 @@ impl BoaRuntime {
         self.state.borrow_mut().merged_peer = Some(peer);
     }
 
+    /// M229: dispatch into THIS realm only (no merged main
+    /// listeners), and only when `target` lives in this
+    /// realm's document. The engine replays file-input
+    /// `input`/`change`/`cancel` into sandbox (utility)
+    /// realms after the document-realm dispatch, because
+    /// automation registers its wait listener there
+    /// (Playwright directory upload) while the selection is
+    /// set from the document realm.
+    pub fn dispatch_event_isolated(
+        &mut self,
+        target: &NodeRef,
+        event_type: &str,
+        bubbles: bool,
+        cancelable: bool,
+    ) -> bool {
+        let root = self.state.borrow().shared.borrow().document_root.clone();
+        let mut cur = Some(target.clone());
+        let mut in_doc = false;
+        while let Some(node) = cur {
+            if Rc::ptr_eq(&node, &root) {
+                in_doc = true;
+                break;
+            }
+            cur = veyra_dom::parent_node(&node);
+        }
+        // A detached picker input is not in the document,
+        // but automation's wait listener may still be
+        // registered on it in this realm — that registration
+        // is exactly the signal to dispatch here.
+        let ptr = Rc::as_ptr(target) as *const () as usize;
+        let has_listener = self
+            .state
+            .borrow()
+            .listeners
+            .get(&(ptr, event_type.to_string()))
+            .map(|list| !list.is_empty())
+            .unwrap_or(false);
+        if !in_doc && !has_listener {
+            return true;
+        }
+        self.state.borrow_mut().suppress_merged_peer = true;
+        let result = self.dispatch_event(target, event_type, bubbles, cancelable);
+        self.state.borrow_mut().suppress_merged_peer = false;
+        result
+    }
+
     /// Run `f` with this runtime's live context + host state
     /// (M121): the merged walk borrows the MAIN runtime per
     /// phase through this — the borrow never spans a whole
@@ -6377,6 +6437,17 @@ impl BoaRuntime {
     /// Dispatch a `click` event (bubbles, cancelable) at `target`.
     pub fn dispatch_click(&mut self, target: &NodeRef) -> bool {
         self.dispatch_event(target, "click", true, true)
+    }
+
+    /// Stub (M229): no JS listeners in any realm.
+    pub fn dispatch_event_isolated(
+        &mut self,
+        _target: &NodeRef,
+        _event_type: &str,
+        _bubbles: bool,
+        _cancelable: bool,
+    ) -> bool {
+        true
     }
 
     /// Stub (M195): no JS, no file selection — honest error,

@@ -55,6 +55,9 @@ pub(crate) struct BlobData {
     /// decides `instanceof File`; this decides the `name` /
     /// `lastModified` getters and the FormData filename.
     pub file: Option<(String, f64)>,
+    /// M229: on-disk path behind a selected `File` (see
+    /// `SelectedFile::path`); internal only.
+    pub path: Option<String>,
 }
 
 unsafe impl Trace for BlobData {
@@ -109,6 +112,7 @@ pub(crate) fn make_blob_object(
             bytes,
             type_,
             file: None,
+            path: None,
         },
         proto,
         ctx,
@@ -135,6 +139,7 @@ pub(crate) fn make_file_object(
             bytes: Rc::new(file.bytes.as_ref().clone()),
             type_: file.type_.clone(),
             file: Some((file.name.clone(), file.last_modified)),
+            path: file.path.clone(),
         },
         proto,
         ctx,
@@ -152,6 +157,7 @@ pub(crate) fn selected_file_of(value: &BoaValue) -> Option<SelectedFile> {
         type_: blob.type_,
         last_modified,
         bytes: std::sync::Arc::new(blob.bytes.as_ref().clone()),
+        path: blob.path,
     })
 }
 
@@ -624,6 +630,7 @@ fn build_file_constructor(
             type_,
             last_modified,
             bytes: std::sync::Arc::new(bytes),
+            path: None,
         };
         Ok(BoaValue::from(make_file_object(&file, ctx, state)?))
     });
