@@ -90,8 +90,8 @@ try {
     );
     eq(
       await page.evaluate(() => String(document.getElementById('t').content)),
-      'undefined',
-      '2 template.content is undefined',
+      '[object DocumentFragment]',
+      '2 template.content is a DocumentFragment (M232)',
     );
     eq(
       await page.evaluate(() => String(document.getElementById('inner') !== null)),

@@ -102,7 +102,7 @@ const PROBE = () => {
     i.name = 'x';
     if (i.getAttribute('name') !== 'x') return 'set-attr';
     i.name = '';
-    if (i.getAttribute('name') !== null || i.name !== '') return 'empty-removes';
+    if (i.getAttribute('name') !== '' || i.name !== '') return 'empty-removes'; // M232: DOMString reflection keeps empty attr (spec)
     i.setAttribute('name', 'y');
     i.removeAttribute('name');
     if (i.name !== '') return 'remove-attr';
@@ -114,7 +114,7 @@ const PROBE = () => {
     i.placeholder = 'ketik';
     if (i.getAttribute('placeholder') !== 'ketik') return 'set-attr';
     i.placeholder = '';
-    if (i.getAttribute('placeholder') !== null || i.placeholder !== '') return 'empty-removes';
+    if (i.getAttribute('placeholder') !== '' || i.placeholder !== '') return 'empty-removes'; // M232 spec reflection
     return 'ok';
   });
   // 4: input.form — inside / formless / form="f1" / bad id.

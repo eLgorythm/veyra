@@ -160,7 +160,7 @@ try {
       return [String(a.hash), new URL('http://127.0.0.1/p#a b').hash,
         new URLSearchParams('q=a b').toString()].join('|');
     });
-    return { ok: v === 'undefined|#a%20b|q=a+b', v };
+    return { ok: v === '#a%20b|#a%20b|q=a+b', v }; // M232: anchor.hash present
   });
   await runCheck('8 location.hash setter settle percent-encode', async () => {
     const v = await page.evaluate(async () => {

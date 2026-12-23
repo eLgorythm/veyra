@@ -526,9 +526,16 @@ pub(crate) struct LiveStyle {
     /// the source fingerprint they were expanded from.
     expanded: RefCell<HashMap<usize, (u64, Stylesheet)>>,
     viewport: Cell<(f32, f32)>,
+    /// M232: emulated preferences at the last style pass,
+    /// for the hook-side recompute + flush.
+    scheme: Cell<ColorScheme>,
+    motion: Cell<ReducedMotion>,
+    /// M232: DOM-mutation generation the geometry map was
+    /// last flushed at (forced-reflow bookkeeping).
+    flushed_generation: Cell<u64>,
     quirks: Cell<bool>,
     /// Hook-side recompute cache keyed by fingerprint.
-    cache: RefCell<Option<(u64, HashMap<usize, Rc<ComputedStyle>>)>>,
+    cache: RefCell<Option<((u64, u64, u32, u32), HashMap<usize, Rc<ComputedStyle>>)>>,
 }
 
 impl LiveStyle {
@@ -539,6 +546,9 @@ impl LiveStyle {
             external: RefCell::new(HashMap::new()),
             expanded: RefCell::new(HashMap::new()),
             viewport: Cell::new((1280.0, 720.0)),
+            scheme: Cell::new(ColorScheme::Light),
+            motion: Cell::new(ReducedMotion::NoPreference),
+            flushed_generation: Cell::new(0),
             quirks: Cell::new(false),
             cache: RefCell::new(None),
         })
@@ -603,6 +613,21 @@ fn live_style_recompute(
     doc_url: &str,
     policy: &veyra_core::DocumentPolicy,
 ) -> HashMap<usize, Rc<ComputedStyle>> {
+    live_style_map(live, root, doc_url, policy)
+        .entries
+        .iter()
+        .map(|(node, style)| (Rc::as_ptr(node) as usize, Rc::clone(style)))
+        .collect()
+}
+
+/// M232: the StyleMap form of `live_style_recompute`, for
+/// the synchronous layout flush in the layout hook.
+fn live_style_map(
+    live: &LiveStyle,
+    root: &NodeRef,
+    doc_url: &str,
+    policy: &veyra_core::DocumentPolicy,
+) -> StyleMap {
     let doc = veyra_dom::Document {
         root: root.clone(),
         quirks_mode: live.quirks.get(),
@@ -644,13 +669,13 @@ fn live_style_recompute(
     let mut engine = StyleEngine::new();
     engine.set_inline_style_attr_allowed(policy.allows_inline_style_attr());
     let (w, h) = live.viewport.get();
-    let _ = engine.set_viewport(Viewport::new(w, h));
+    let _ = engine.set_viewport(
+        Viewport::new(w, h)
+            .with_color_scheme(live.scheme.get())
+            .with_reduced_motion(live.motion.get()),
+    );
     engine.set_stylesheets(sheets);
-    let map = engine.compute(&doc);
-    map.entries
-        .iter()
-        .map(|(node, style)| (Rc::as_ptr(node) as usize, Rc::clone(style)))
-        .collect()
+    engine.compute(&doc)
 }
 
 impl TabJs {
@@ -3159,7 +3184,46 @@ impl Engine {
     // O(nodes)).
     let layout_geometry_map = Rc::clone(geometry_map);
     let scroll_maps = runtime.scroll_maps();
+    // M232: synchronous layout flush (forced reflow). When
+    // the DOM mutated since the geometry map was last
+    // flushed (mutation generation moved), recompute
+    // styles + layout from the live DOM inside the hook —
+    // the M219 live-style precedent — and merge the fresh
+    // geometry/scroll info before answering. Main document
+    // only (frame roots keep the merged map, like the
+    // style hook). Merge (not replace) preserves frame
+    // entries; removed-node entries may linger until the
+    // next engine layout replaces the map wholesale.
+    let flush_live = Rc::clone(style_live);
+    let flush_root = doc_root.clone();
+    let flush_doc_url = hook_doc_url.clone();
+    let flush_policy = policy.clone();
+    let flush_generation = runtime.mutation_generation();
+    let flush_geometry = Rc::clone(geometry_map);
+    let flush_scroll = runtime.scroll_maps();
     let layout_hook: LayoutHook = Rc::new(move |node: &NodeRef| {
+        let generation = flush_generation.get();
+        if generation != flush_live.flushed_generation.get()
+            && flush_live.root_ptr.get() == Rc::as_ptr(&flush_root) as usize
+            && flush_live.root_ptr.get() != 0
+        {
+            flush_live.flushed_generation.set(generation);
+            let styles = live_style_map(&flush_live, &flush_root, &flush_doc_url, &flush_policy);
+            let doc = veyra_dom::Document {
+                root: flush_root.clone(),
+                quirks_mode: flush_live.quirks.get(),
+                url: Some(flush_doc_url.clone()),
+            };
+            let (w, h) = flush_live.viewport.get();
+            let tree = veyra_layout::layout_document(
+                &doc,
+                &styles,
+                LayoutSize::new(w, h),
+                &FallbackMeasurer,
+            );
+            crate::dom::merge_geometry_map(&flush_geometry, &tree);
+            crate::dom::refresh_scroll_info(&flush_scroll, &tree, &flush_root, (w, h));
+        }
         let rect = layout_geometry_map
             .borrow()
             .get(&(Rc::as_ptr(node) as usize))
@@ -3225,16 +3289,24 @@ impl Engine {
     let style_root = doc_root.clone();
     let style_doc_url = hook_doc_url;
     let style_policy = policy.clone();
+    // M232: any DOM mutation (class/style/attribute/tree)
+    // also restyles synchronously on read — the cache key
+    // carries the mutation generation alongside the
+    // style-element fingerprint.
+    let style_generation = runtime.mutation_generation();
     let style_hook: StyleHook = Rc::new(move |node: &NodeRef| {
         let key = Rc::as_ptr(node) as usize;
         if style_live.root_ptr.get() == Rc::as_ptr(&style_root) as usize {
             let fp = style_elements_fingerprint(&style_root);
-            if fp != style_live.fingerprint.get() {
+            let generation = style_generation.get();
+            if fp != style_live.fingerprint.get() || generation != 0 {
                 let mut cache = style_live.cache.borrow_mut();
-                let hit = matches!(&*cache, Some((cached_fp, _)) if *cached_fp == fp);
+                let (vw, vh) = style_live.viewport.get();
+                let cache_key = (fp, generation, vw.to_bits(), vh.to_bits());
+                let hit = matches!(&*cache, Some((cached, _)) if *cached == cache_key);
                 if !hit {
                     *cache = Some((
-                        fp,
+                        cache_key,
                         live_style_recompute(
                             &style_live,
                             &style_root,
@@ -6843,6 +6915,8 @@ impl Engine {
                     self.layout_engine.viewport.width,
                     self.layout_engine.viewport.height,
                 ));
+                live.scheme.set(self.color_scheme);
+                live.motion.set(self.reduced_motion);
             }
             let style_snapshot = self.tab_js().style_snapshot.clone();
             *style_snapshot.borrow_mut() = map
@@ -10579,6 +10653,8 @@ impl Engine {
         for tab in self.js_runtimes.values_mut() {
             if let Some(mut rt) = tab.runtime_mut() {
                 rt.set_viewport(width, height);
+                // M232: matchMedia preferences.
+                rt.set_media_preferences(self.color_scheme, self.reduced_motion);
             }
         }
     }

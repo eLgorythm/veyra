@@ -210,6 +210,10 @@ pub(crate) struct EventState {
     pub target_port_id: Option<u64>,
     /// Same, for `currentTarget` — cleared when the dispatch ends.
     pub current_target_port_id: Option<u64>,
+    /// `target` is a `MediaQueryList` (M232): refs `__mql_<id>`.
+    pub target_mql_id: Option<u64>,
+    /// Same, for `currentTarget`.
+    pub current_target_mql_id: Option<u64>,
     /// `composed` init flag (M24; observed since M180 — the
     /// dispatch path crosses shadow boundaries only when set).
     pub composed: bool,
@@ -357,6 +361,8 @@ impl EventState {
             current_target_upload_id: None,
             target_port_id: None,
             current_target_port_id: None,
+            target_mql_id: None,
+            current_target_mql_id: None,
             composed,
             path: Vec::new(),
             path_includes_window: false,
@@ -1076,7 +1082,13 @@ fn init_number(obj: &JsObject, name: &str, ctx: &mut Context, default: f64) -> f
 /// entry point and invalidates style/layout/paint/compositor.
 /// `pub(crate)` (M95): `style_bindings` marks the same way.
 pub(crate) fn mark_mutated(state: &Rc<RefCell<HostState>>) {
-    state.borrow_mut().shared.borrow_mut().mutated = true;
+    let shared = state.borrow().shared.clone();
+    let mut shared = shared.borrow_mut();
+    shared.mutated = true;
+    // M232: forced-reflow generation (layout/style hooks).
+    shared
+        .mutation_generation
+        .set(shared.mutation_generation.get().wrapping_add(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -3110,6 +3122,8 @@ const HTML_ELEMENT_TABLE: &[(&str, &[&str])] = &[
     ("HTMLButtonElement", &["button"]),
     ("HTMLCanvasElement", &["canvas"]),
     ("HTMLDialogElement", &["dialog"]),
+    ("HTMLDetailsElement", &["details"]),
+    ("HTMLTemplateElement", &["template"]),
     ("HTMLDivElement", &["div"]),
     ("HTMLFormElement", &["form"]),
     ("HTMLHeadingElement", &["h1", "h2", "h3", "h4", "h5", "h6"]),
@@ -3222,11 +3236,16 @@ fn build_html_tag_proto(
     match ctor {
         "HTMLInputElement" | "HTMLTextAreaElement" => {
             install_input_members(&proto, ctx, state)?;
+            crate::idl_reflect::install_input_reflect(&proto, ctx, state)?;
+            crate::idl_reflect::install_form_owner(&proto, ctx, state)?;
             // M154: `.labels` (a hidden input reads `undefined` —
             // the getter guards on the type, plan §3.1 shape (b)).
             install_labels_accessor(&proto, ctx, state)?
         }
-        "HTMLImageElement" => install_image_members(&proto, ctx, state)?,
+        "HTMLImageElement" => {
+            install_image_members(&proto, ctx, state)?;
+            crate::idl_reflect::install_img_reflect(&proto, ctx, state)?;
+        }
         "HTMLSourceElement" => install_source_members(&proto, ctx, state)?,
         "HTMLCanvasElement" => {
             crate::canvas_bindings::install_canvas_members(&proto, ctx, state)?
@@ -3241,7 +3260,10 @@ fn build_html_tag_proto(
         "HTMLDialogElement" => {
             crate::dialog_bindings::install_dialog_members(&proto, ctx, state)?
         }
-        "HTMLAnchorElement" => install_anchor_members(&proto, ctx, state)?,
+        "HTMLAnchorElement" => {
+            install_anchor_members(&proto, ctx, state)?;
+            crate::idl_reflect::install_anchor_url_parts(&proto, ctx, state)?;
+        }
         "HTMLScriptElement" => install_script_members(&proto, ctx, state)?,
         "HTMLLinkElement" => install_link_members(&proto, ctx, state)?,
         "HTMLIFrameElement" => {
@@ -3256,10 +3278,13 @@ fn build_html_tag_proto(
         "HTMLFormElement" => install_form_members(&proto, ctx, state)?,
         "HTMLSelectElement" => {
             install_select_members(&proto, ctx, state)?;
+            crate::idl_reflect::install_select_reflect(&proto, ctx, state)?;
+            crate::idl_reflect::install_form_owner(&proto, ctx, state)?;
             // M154: `.labels`.
             install_labels_accessor(&proto, ctx, state)?
         }
         "HTMLButtonElement" => {
+            crate::idl_reflect::install_button_reflect(&proto, ctx, state)?;
             install_labels_accessor(&proto, ctx, state)?
         }
         "HTMLMeterElement" => {
@@ -3282,7 +3307,16 @@ fn build_html_tag_proto(
         "HTMLTableRowElement" => install_table_row_members(&proto, ctx, state)?,
         "HTMLTableCellElement" => install_table_cell_members(&proto, ctx, state)?,
         "HTMLLabelElement" => install_label_members(&proto, ctx, state)?,
-        "HTMLOptionElement" => install_option_members(&proto, ctx, state)?,
+        "HTMLOptionElement" => {
+            install_option_members(&proto, ctx, state)?;
+            crate::idl_reflect::install_option_reflect(&proto, ctx, state)?;
+        }
+        "HTMLDetailsElement" => {
+            crate::idl_reflect::install_details_reflect(&proto, ctx, state)?;
+        }
+        "HTMLTemplateElement" => {
+            crate::idl_reflect::install_template_reflect(&proto, ctx, state)?;
+        }
         _ => {}
     }
     Ok(proto)
@@ -7299,7 +7333,7 @@ fn point_args(args: &[BoaValue], ctx: &mut Context) -> Option<(f64, f64)> {
 
 /// The driver-read camelCase properties (plan §3.1): the
 /// camelCase name and the kebab-case property it reads.
-const COMPUTED_CAMEL_PROPS: [(&str, &str); 15] = [
+const COMPUTED_CAMEL_PROPS: [(&str, &str); 31] = [
     ("display", "display"),
     ("visibility", "visibility"),
     ("cursor", "cursor"),
@@ -7317,6 +7351,23 @@ const COMPUTED_CAMEL_PROPS: [(&str, &str); 15] = [
     ("paddingBottom", "padding-bottom"),
     ("containerType", "container-type"),
     ("containerName", "container-name"),
+    // M232: the geometry/text props standard scripts read.
+    ("width", "width"),
+    ("height", "height"),
+    ("color", "color"),
+    ("backgroundColor", "background-color"),
+    ("fontSize", "font-size"),
+    ("fontFamily", "font-family"),
+    ("fontWeight", "font-weight"),
+    ("lineHeight", "line-height"),
+    ("position", "position"),
+    ("top", "top"),
+    ("left", "left"),
+    ("right", "right"),
+    ("bottom", "bottom"),
+    ("marginTop", "margin-top"),
+    ("marginLeft", "margin-left"),
+    ("overflow", "overflow"),
 ];
 
 /// Build the snapshot `CSSStyleDeclaration`-like object for
@@ -7503,6 +7554,12 @@ pub(crate) fn build_event_proto(
             );
         }
         let target = borrowed.target.clone();
+        if let Some(id) = borrowed.target_mql_id {
+            return Ok(
+                get_from_refs(state, &format!("__mql_{id}"), ctx)
+                    .unwrap_or(BoaValue::null()),
+            );
+        }
         let current = borrowed.current_target.clone();
         drop(borrowed);
         match target {
@@ -7586,6 +7643,12 @@ pub(crate) fn build_event_proto(
         if let Some(id) = borrowed.current_target_port_id {
             return Ok(
                 get_from_refs(state, &format!("__port_{id}"), ctx)
+                    .unwrap_or(BoaValue::null()),
+            );
+        }
+        if let Some(id) = borrowed.current_target_mql_id {
+            return Ok(
+                get_from_refs(state, &format!("__mql_{id}"), ctx)
                     .unwrap_or(BoaValue::null()),
             );
         }
@@ -7722,6 +7785,7 @@ pub(crate) fn build_event_proto(
                 (borrowed.target_worker_id, "__worker_"),
                 (borrowed.target_upload_id, "__xhr_upload_"),
                 (borrowed.target_port_id, "__port_"),
+                (borrowed.target_mql_id, "__mql_"),
             ] {
                 if let Some(id) = id {
                     let value = get_from_refs(state, &format!("{prefix}{id}"), ctx)
@@ -14211,6 +14275,10 @@ pub(crate) fn install_globals(
     // DOMStringMap`).
     install_dataset_accessor(&html_element_proto, ctx, state)?;
     install_dataset_accessor(&svg_element_proto, ctx, state)?;
+    // M232: HTMLElement globals + Element ARIA reflection.
+    crate::idl_reflect::install_html_element_globals(&html_element_proto, ctx, state)?;
+    crate::idl_reflect::install_element_aria(&element_proto, ctx, state)?;
+    crate::idl_reflect::install_offset_members(&element_proto, ctx, state)?;
     let dataset_proto = crate::dataset_bindings::dataset_proto(state, ctx);
     let dom_string_map_ctor =
         build_abstract_constructor(ctx, state, "DOMStringMap", &dataset_proto)?;
@@ -14594,6 +14662,8 @@ pub(crate) fn install_globals(
         Ok(BoaValue::from(state.borrow().shared.borrow().device_pixel_ratio.get() as f64))
     });
     define_accessor(&global, "devicePixelRatio", Some(get_dpr), None, ctx)?;
+    // M232: window.matchMedia + MediaQueryList globals.
+    crate::media_query_bindings::install_match_media(&global, ctx, state)?;
 
     // M179: window frame members — `parent` / `top` /
     // `frames` / `length` / `frameElement` / `name`.

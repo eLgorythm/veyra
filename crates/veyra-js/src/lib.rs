@@ -267,6 +267,13 @@ mod class_list_bindings;
 /// proto is created lazily on first access. Boa-only.
 #[cfg(feature = "js")]
 mod dataset_bindings;
+/// `window.matchMedia` + `MediaQueryList` (M232).
+#[cfg(feature = "js")]
+mod media_query_bindings;
+/// IDL reflection batch (M232): HTMLElement globals,
+/// input/select/option/button/img/anchor/details/template.
+#[cfg(feature = "js")]
+mod idl_reflect;
 /// Live `NodeList` / `HTMLCollection` (M158): the DOM §4.2.10
 /// collections (a `JsProxy` with six traps, M132 precedent).
 /// No `install_*` step — the accessors are installed on the

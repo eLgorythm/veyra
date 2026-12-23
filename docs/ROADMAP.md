@@ -1822,3 +1822,4 @@ sendiri.
 - M229 save/dir pickers DONE 2026-12-23 (gate READY).
 - M230 dataset/DOMStringMap DONE 2026-12-23 (gate READY).
 - M231 IDB lifecycle DONE 2026-12-23 (gate READY).
+- M232 flush/matchMedia/IDL DONE 2026-12-23 (gate READY).

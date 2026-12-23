@@ -258,3 +258,6 @@ HTMLElement/SVGElement dataset live DOMStringMap.
 
 ## Since M231
 IDB versionchange/blocked/close, error/abort bubbling.
+
+## Since M232
+Synchronous layout flush, matchMedia, IDL reflection batch, offset*.

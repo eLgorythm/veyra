@@ -1657,6 +1657,13 @@ pub struct SharedDocState {
     /// after every JS entry point and calls the single invalidation
     /// point `Engine::note_dom_mutation()`.
     pub(crate) mutated: bool,
+    /// M232: monotonic DOM-mutation generation, bumped by
+    /// `mark_mutated`. The engine's layout/style hooks compare
+    /// it against the generation they last flushed to decide
+    /// whether a synchronous style+layout recompute is due
+    /// (forced reflow). `Rc<Cell>` so hook closures can read
+    /// it without borrowing `SharedDocState`.
+    pub(crate) mutation_generation: Rc<Cell<u64>>,
     /// Host hook for `fetch()`, installed by `Engine`
     /// (`BoaRuntime::set_fetch_hook`). `None` means `fetch()` is
     /// unavailable and rejects with a `TypeError`.
@@ -1717,6 +1724,10 @@ pub struct SharedDocState {
     pub(crate) viewport: Cell<(f32, f32)>,
     /// M215: device pixel ratio (1.0 default; CDP deviceScaleFactor emulation). `window.devicePixelRatio` + srcset choice read it.
     pub(crate) device_pixel_ratio: Cell<f32>,
+    /// M232: emulated color scheme / reduced motion for
+    /// `matchMedia` (engine-forwarded, like the viewport).
+    pub(crate) color_scheme: Cell<veyra_css::ColorScheme>,
+    pub(crate) reduced_motion: Cell<veyra_css::ReducedMotion>,
     /// Emulated touch points (M40): `navigator.maxTouchPoints`
     /// reads this cell — `0` when touch emulation is off (the
     /// default), `N` when `Emulation.setTouchEmulationEnabled`
@@ -1989,6 +2000,7 @@ impl Default for SharedDocState {
             output_state: HashMap::new(),
             clipboard: None,
             mutated: false,
+            mutation_generation: Rc::new(Cell::new(0)),
             fetch_hook: None,
             ws_cookie_hook: None,
             async_fetch_hook: None,
@@ -2001,6 +2013,8 @@ impl Default for SharedDocState {
             idb_hook: None,
             viewport: Cell::new((800.0, 600.0)),
             device_pixel_ratio: Cell::new(1.0),
+            color_scheme: Cell::new(veyra_css::ColorScheme::Light),
+            reduced_motion: Cell::new(veyra_css::ReducedMotion::NoPreference),
             max_touch_points: Cell::new(0),
             offline: Cell::new(false),
             history_length: Cell::new(0),
@@ -2298,6 +2312,14 @@ pub(crate) struct HostState {
     /// connections of this realm to close, FIFO.
     #[cfg(feature = "js")]
     pub idb_pending: Vec<crate::indexed_db_bindings::IdbPendingRequest>,
+    /// M232: live `MediaQueryList` objects of this realm
+    /// (weak-ish registry: entries hold the JS object; a
+    /// list with no listeners is pruned on viewport change).
+    #[cfg(feature = "js")]
+    pub media_query_lists: Vec<crate::media_query_bindings::MqlEntry>,
+    /// M232: next MediaQueryList id.
+    #[cfg(feature = "js")]
+    pub next_mql_id: u64,
 }
 
 impl HostState {
@@ -2366,6 +2388,10 @@ impl HostState {
             idb_connections: Vec::new(),
             #[cfg(feature = "js")]
             idb_pending: Vec::new(),
+            #[cfg(feature = "js")]
+            media_query_lists: Vec::new(),
+            #[cfg(feature = "js")]
+            next_mql_id: 1,
         }
     }
 }
@@ -2591,7 +2617,37 @@ impl BoaRuntime {
     /// a fresh runtime is created; the getters read this cell, so
     /// no runtime rebuild is needed.
     pub fn set_viewport(&mut self, width: f32, height: f32) {
+        let old = self.state.borrow().shared.borrow().viewport.get();
         self.state.borrow().shared.borrow().viewport.set((width, height));
+        // M232: MediaQueryList change events on a real resize.
+        #[cfg(feature = "js")]
+        if old != (width, height) {
+            crate::media_query_bindings::notify_media_change(&mut self.context, &self.state);
+            self.drain_staging();
+        }
+    }
+
+    /// M232: forward emulated media preferences for
+    /// `matchMedia`; fires `change` on flipped lists.
+    pub fn set_media_preferences(
+        &mut self,
+        scheme: veyra_css::ColorScheme,
+        motion: veyra_css::ReducedMotion,
+    ) {
+        let changed = {
+            let state = self.state.borrow();
+            let shared = state.shared.borrow();
+            let changed = shared.color_scheme.get() != scheme
+                || shared.reduced_motion.get() != motion;
+            shared.color_scheme.set(scheme);
+            shared.reduced_motion.set(motion);
+            changed
+        };
+        #[cfg(feature = "js")]
+        if changed {
+            crate::media_query_bindings::notify_media_change(&mut self.context, &self.state);
+            self.drain_staging();
+        }
     }
 
     /// Set the emulated touch-point count `navigator.maxTouchPoints`
@@ -3124,6 +3180,13 @@ impl BoaRuntime {
     /// shared with the runtime.
     pub fn scroll_maps(&self) -> crate::scroll::ScrollMaps {
         self.state.borrow().shared.borrow().scroll_maps.clone()
+    }
+
+    /// M232: the shared DOM-mutation generation cell (see
+    /// `SharedDocState::mutation_generation`); the engine's
+    /// layout/style hook closures capture the clone.
+    pub fn mutation_generation(&self) -> Rc<Cell<u64>> {
+        self.state.borrow().shared.borrow().mutation_generation.clone()
     }
 
     /// Install the host hook for `window.getComputedStyle()` /
