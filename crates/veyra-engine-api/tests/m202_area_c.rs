@@ -133,8 +133,9 @@ fn keepalive_body_over_quota_rejects() {
 fn sandbox_popups_modals_downloads_are_vacuum() {
     // H2 residual verification, M214 update: window.open
     // exists now (popup tab + allow-popups enforced at the
-    // frame drain); alert / confirm / prompt / download
-    // still have no path to enforce against.
+    // frame drain). M234 update: alert / confirm / prompt
+    // exist as auto-dismiss dialogs (no dialog UI to block
+    // on; sandbox modal suppression is vacuous).
     let mut engine = Engine::new(Config::default());
     engine.load_html("test", HTML);
     assert_eq!(
@@ -142,7 +143,7 @@ fn sandbox_popups_modals_downloads_are_vacuum() {
             &mut engine,
             "[typeof window.open, typeof alert, typeof confirm, typeof prompt].join(',')"
         ),
-        "function,undefined,undefined,undefined"
+        "function,function,function,function"
     );
 }
 

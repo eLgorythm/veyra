@@ -1854,6 +1854,11 @@ pub struct SharedDocState {
     /// `form::ensure_select_state` (defaults from the
     /// `selected` attributes / the first non-disabled option).
     pub(crate) select_state: HashMap<usize, Vec<usize>>,
+    /// M234: selectedness of detached <option> nodes
+    /// (keyed by node ptr), set via the `selected` IDL
+    /// setter / `new Option(..., selected)` before the
+    /// option has an owner <select>.
+    pub(crate) option_selectedness: HashMap<usize, bool>,
     /// Past names map (M162, WHATWG HTML §4.10.3): per-form
     /// name → the element the form's named getter resolved
     /// that name to, so a rename keeps resolving the old
@@ -1989,6 +1994,12 @@ pub struct SharedDocState {
     /// (maintained on mint/revoke for the byte cap).
     #[cfg(feature = "js")]
     pub(crate) blob_url_bytes: usize,
+    /// M234: `navigator.userActivation.hasBeenActive` — set by
+    /// trusted input dispatch (mousedown/click/keydown/touch).
+    pub(crate) user_has_been_active: Cell<bool>,
+    /// M234: last trusted activation instant (`isActive`
+    /// transient window, ~5s like Chrome).
+    pub(crate) user_last_activation: Cell<Option<Instant>>,
 }
 
 impl Default for SharedDocState {
@@ -2047,6 +2058,7 @@ impl Default for SharedDocState {
             worker_outbound: RefCell::new(Vec::new()),
             worker_pending_by_host: RefCell::new(HashMap::new()),
             select_state: HashMap::new(),
+            option_selectedness: HashMap::new(),
             past_form_names: HashMap::new(),
             time_origin: Instant::now(),
             time_origin_epoch_ms: SystemTime::now()
@@ -2082,6 +2094,8 @@ impl Default for SharedDocState {
             next_blob_id: 1,
             #[cfg(feature = "js")]
             blob_url_bytes: 0,
+            user_has_been_active: Cell::new(false),
+            user_last_activation: Cell::new(None),
         }
     }
 }
@@ -2331,6 +2345,86 @@ pub(crate) struct HostState {
     /// M232: next MediaQueryList id.
     #[cfg(feature = "js")]
     pub next_mql_id: u64,
+    /// M234: `console.count` counters per label.
+    pub console_counts: std::collections::HashMap<String, u64>,
+    /// M234: `console.group` nesting depth (message indent).
+    pub console_group_depth: usize,
+    /// M234: legacy `window.status` string.
+    pub window_status: String,
+    /// M234: pending `requestIdleCallback` registrations.
+    #[cfg(feature = "js")]
+    pub idle_callbacks: Vec<IdleCallback>,
+    /// M234: next idle-callback id.
+    #[cfg(feature = "js")]
+    pub next_idle_id: u64,
+    /// M234: `performance.mark/measure` entries (marks and
+    /// measures in creation order; the navigation entry is
+    /// synthesized on read).
+    #[cfg(feature = "js")]
+    pub perf_entries: Vec<PerfEntry>,
+    /// M234: Web Locks state for this realm (held + queue).
+    #[cfg(feature = "js")]
+    pub locks: std::collections::HashMap<String, LockEntry>,
+    /// M234: in-flight lock requests by request id.
+    #[cfg(feature = "js")]
+    pub lock_requests: std::collections::HashMap<u64, LockRequest>,
+    /// M234: next lock request id.
+    #[cfg(feature = "js")]
+    pub next_lock_id: u64,
+}
+
+/// M234: one pending `requestIdleCallback`.
+#[cfg(feature = "js")]
+pub(crate) struct IdleCallback {
+    pub id: u64,
+    pub ref_id: u64,
+    pub registered: Instant,
+    pub timeout: Option<std::time::Duration>,
+}
+
+/// M234: one `performance` timeline entry (mark or measure).
+#[cfg(feature = "js")]
+#[derive(Clone)]
+pub(crate) struct PerfEntry {
+    pub name: String,
+    pub entry_type: &'static str,
+    pub start_time: f64,
+    pub duration: f64,
+    /// `__cb_<id>` refs key holding the `detail` value.
+    pub detail_ref: Option<u64>,
+}
+
+/// M234: Web Locks per-name state (one realm; cross-tab
+/// locking is a recorded remainder).
+#[cfg(feature = "js")]
+#[derive(Default)]
+pub(crate) struct LockEntry {
+    /// Granted holders: (request id, mode).
+    pub held: Vec<(u64, String)>,
+    /// Waiting request ids, FIFO.
+    pub queue: std::collections::VecDeque<u64>,
+}
+
+/// M234: one `navigator.locks.request` in flight.
+#[cfg(feature = "js")]
+pub(crate) struct LockRequest {
+    pub name: String,
+    pub mode: String,
+    pub if_available: bool,
+    /// `__cb_<id>` refs key holding the callback.
+    pub callback_ref: u64,
+    /// Deferred-promise resolver id for the returned promise.
+    pub deferred_id: u64,
+}
+
+/// M234: record a trusted user activation
+/// (`navigator.userActivation`).
+#[cfg(feature = "js")]
+pub(crate) fn mark_user_activation(state: &Rc<RefCell<HostState>>) {
+    let shared = state.borrow().shared.clone();
+    let shared = shared.borrow();
+    shared.user_has_been_active.set(true);
+    shared.user_last_activation.set(Some(Instant::now()));
 }
 
 impl HostState {
@@ -2403,6 +2497,21 @@ impl HostState {
             media_query_lists: Vec::new(),
             #[cfg(feature = "js")]
             next_mql_id: 1,
+            console_counts: std::collections::HashMap::new(),
+            console_group_depth: 0,
+            window_status: String::new(),
+            #[cfg(feature = "js")]
+            idle_callbacks: Vec::new(),
+            #[cfg(feature = "js")]
+            next_idle_id: 1,
+            #[cfg(feature = "js")]
+            perf_entries: Vec::new(),
+            #[cfg(feature = "js")]
+            locks: std::collections::HashMap::new(),
+            #[cfg(feature = "js")]
+            lock_requests: std::collections::HashMap::new(),
+            #[cfg(feature = "js")]
+            next_lock_id: 1,
         }
     }
 }
@@ -5170,6 +5279,14 @@ impl BoaRuntime {
                 &mut self.context,
             );
         }
+        // M234: `requestIdleCallback` — the tick is the idle
+        // point; callbacks registered before this tick run
+        // now (a callback registering another waits a tick).
+        crate::navigator_window_bindings::fire_idle_callbacks(
+            &mut self.context,
+            &self.state,
+            now,
+        );
         // `ResizeObserver` delivery (M198): after rAF (the
         // update-rendering order), before the task polls. The
         // engine lays out before `tick_js`, so sizes read here
@@ -5523,6 +5640,10 @@ impl BoaRuntime {
         event_type: &str,
         init: MouseEventInit,
     ) -> bool {
+        // M234: trusted activation-triggering input.
+        if matches!(event_type, "mousedown" | "click" | "pointerdown") {
+            mark_user_activation(&self.state);
+        }
         use crate::bindings::{get_from_refs, wrap_event_with_proto, EventState};
         let Some(proto) = get_from_refs(&self.state, "__mouse_event_proto", &mut self.context)
             .and_then(|v| v.as_object())
@@ -5840,6 +5961,10 @@ impl BoaRuntime {
         event_type: &str,
         init: TouchEventInit,
     ) -> bool {
+        // M234: trusted activation-triggering input.
+        if matches!(event_type, "touchstart" | "touchend") {
+            mark_user_activation(&self.state);
+        }
         use crate::bindings::{get_from_refs, wrap_event_with_proto, EventState};
         let Some(proto) = get_from_refs(&self.state, "__touch_event_proto", &mut self.context)
             .and_then(|v| v.as_object())
@@ -6058,6 +6183,10 @@ impl BoaRuntime {
         modifiers: u32,
     ) {
         use crate::bindings::{ensure_input_state, set_input_state};
+        // M234: trusted activation-triggering input.
+        if kind == KeyEventKind::KeyDown {
+            mark_user_activation(&self.state);
+        }
         if kind == KeyEventKind::Char {
             self.insert_text(text);
             return;
@@ -7472,7 +7601,9 @@ mod tests {
         // history API in M57 (see the assertions below);
         // everything else here is still unimplemented and must
         // stay a ReferenceError.
-        for name in ["alert"] {
+        // M234: `alert` arrived (auto-dismissed dialog);
+        // `Notification` is still absent.
+        for name in ["Notification"] {
             assert_eq!(
                 eval_str(&mut rt, &format!("typeof {name}")),
                 "undefined",

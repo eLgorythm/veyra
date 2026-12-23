@@ -90,8 +90,11 @@ fn websocket_present_and_shape() {
         "new MessageEvent('message', {data: 'x'}).data === 'x'"
     ));
     assert!(eval_bool(&mut rt, "typeof CloseEvent === 'undefined'"));
-    // `alert` is still absent (M82 touched only `WebSocket`).
-    assert!(eval_bool(&mut rt, "typeof alert === 'undefined'"));
+    // M234: `alert` exists as an auto-dismiss dialog
+    // (no dialog UI; confirm -> false, prompt -> null).
+    assert!(eval_bool(&mut rt, "typeof alert === 'function'"));
+    assert!(eval_bool(&mut rt, "confirm('x') === false"));
+    assert!(eval_bool(&mut rt, "prompt('x') === null"));
 }
 
 #[test]

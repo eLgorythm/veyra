@@ -264,3 +264,6 @@ Synchronous layout flush, matchMedia, IDL reflection batch, offset*.
 
 ## Since M233
 toggleAttribute/insertAdjacent*/before/after/replaceChildren, document.cookie on context jar.
+
+## Since M234
+navigator identity/language/hardware, sendBeacon, storage/permissions/locks, window globals/screen/dialogs, requestIdleCallback, EventTarget/Image/Audio/Option, DOMMatrix/DOMPoint, console batch, performance entries.

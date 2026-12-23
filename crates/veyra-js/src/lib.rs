@@ -277,6 +277,9 @@ mod idl_reflect;
 /// Element/Node method batch + document.cookie (M233).
 #[cfg(feature = "js")]
 mod element_methods;
+/// Navigator batch + window globals/console/performance (M234).
+#[cfg(feature = "js")]
+mod navigator_window_bindings;
 /// Live `NodeList` / `HTMLCollection` (M158): the DOM §4.2.10
 /// collections (a `JsProxy` with six traps, M132 precedent).
 /// No `install_*` step — the accessors are installed on the

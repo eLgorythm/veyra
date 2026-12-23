@@ -22,14 +22,11 @@
 //! (`{ maxTouchPoints }` only, M40), `localStorage` /
 //! `sessionStorage` (M49), `Element` / `HTMLElement` /
 //! `HTML*Element` + `document.createRange()` / `Range` (M54).
-//! Deliberately ABSENT: `alert`,
-//! `XMLHttpRequest`, `WebSocket`,
-//! `history.back()` / `forward()` / `go()` / `pushState()` /
-//! `replaceState()` (M52: `window.history` exists ONLY for its
-//! `length` getter — navigation from JS needs the engine hook
-//! + re-entrancy rule, a named follow-up), and any host-OS
-//! access (`fs`, `process`, `require`, `Buffer`). Pages
-//! calling those names get a `ReferenceError`.
+//! Deliberately ABSENT: `Notification` and hardware APIs
+//! with no honest backing (share, geolocation,
+//! mediaDevices, serviceWorker, bluetooth…), and any
+//! host-OS access (`fs`, `process`, `require`, `Buffer`).
+//! Pages calling those names get a `ReferenceError`.
 //!
 //! ## `fetch()` honesty
 //!
@@ -214,6 +211,11 @@ pub(crate) struct EventState {
     pub target_mql_id: Option<u64>,
     /// Same, for `currentTarget`.
     pub current_target_mql_id: Option<u64>,
+    /// `target` is a plain `EventTarget` (M234): refs
+    /// `__event_target_<id>`.
+    pub target_event_target_id: Option<u64>,
+    /// Same, for `currentTarget`.
+    pub current_target_event_target_id: Option<u64>,
     /// `composed` init flag (M24; observed since M180 — the
     /// dispatch path crosses shadow boundaries only when set).
     pub composed: bool,
@@ -363,6 +365,8 @@ impl EventState {
             current_target_port_id: None,
             target_mql_id: None,
             current_target_mql_id: None,
+            target_event_target_id: None,
+            current_target_event_target_id: None,
             composed,
             path: Vec::new(),
             path_includes_window: false,
@@ -5829,7 +5833,18 @@ fn install_option_members(
             return Ok(BoaValue::undefined());
         }
         let Some(select) = crate::form::owner_select(&node) else {
-            return Ok(js_bool(false));
+            // Detached option: own selectedness (M234),
+            // defaulting to the `selected` attribute.
+            let key = Rc::as_ptr(&node) as usize;
+            let selected = state
+                .borrow()
+                .shared
+                .borrow()
+                .option_selectedness
+                .get(&key)
+                .copied()
+                .unwrap_or_else(|| node.borrow().get_attribute("selected").is_some());
+            return Ok(js_bool(selected));
         };
         let options = crate::form::options_of(&select);
         let index = options.iter().position(|o| Rc::ptr_eq(o, &node));
@@ -5845,6 +5860,16 @@ fn install_option_members(
             return Ok(BoaValue::undefined());
         }
         let value = args.first().map(|v| v.to_boolean()).unwrap_or(false);
+        if crate::form::owner_select(&node).is_none() {
+            let key = Rc::as_ptr(&node) as usize;
+            state
+                .borrow_mut()
+                .shared
+                .borrow_mut()
+                .option_selectedness
+                .insert(key, value);
+            return Ok(BoaValue::undefined());
+        }
         if let Some(select) = crate::form::owner_select(&node) {
             let options = crate::form::options_of(&select);
             if let Some(index) = options.iter().position(|o| Rc::ptr_eq(o, &node)) {
@@ -7563,6 +7588,12 @@ pub(crate) fn build_event_proto(
                 get_from_refs(state, &format!("__port_{id}"), ctx).unwrap_or(BoaValue::null())
             );
         }
+        if let Some(id) = borrowed.target_event_target_id {
+            return Ok(
+                get_from_refs(state, &format!("__event_target_{id}"), ctx)
+                    .unwrap_or(BoaValue::null()),
+            );
+        }
         let target = borrowed.target.clone();
         if let Some(id) = borrowed.target_mql_id {
             return Ok(
@@ -7659,6 +7690,12 @@ pub(crate) fn build_event_proto(
         if let Some(id) = borrowed.current_target_mql_id {
             return Ok(
                 get_from_refs(state, &format!("__mql_{id}"), ctx)
+                    .unwrap_or(BoaValue::null()),
+            );
+        }
+        if let Some(id) = borrowed.current_target_event_target_id {
+            return Ok(
+                get_from_refs(state, &format!("__event_target_{id}"), ctx)
                     .unwrap_or(BoaValue::null()),
             );
         }
@@ -7796,6 +7833,7 @@ pub(crate) fn build_event_proto(
                 (borrowed.target_upload_id, "__xhr_upload_"),
                 (borrowed.target_port_id, "__port_"),
                 (borrowed.target_mql_id, "__mql_"),
+                (borrowed.target_event_target_id, "__event_target_"),
             ] {
                 if let Some(id) = id {
                     let value = get_from_refs(state, &format!("{prefix}{id}"), ctx)
@@ -9967,7 +10005,11 @@ pub(crate) fn build_console(
         });
         init.function(native, js_string!(name), 0);
     }
-    Ok(init.build())
+    let console = init.build();
+    // M234: console batch (trace/dir/table/group/count/
+    // assert/clear) — shared by window and worker consoles.
+    crate::navigator_window_bindings::augment_console(&console, ctx, state);
+    Ok(console)
 }
 
 /// M100: the document URL as a parsed `VeyraUrl` for the
@@ -11110,7 +11152,7 @@ pub(crate) fn install_to_string_tags(
         "Response", "AbortController", "AbortSignal",
         "XMLHttpRequest", "WebSocket", "Worker", "MessageChannel",
         "MessagePort", "BroadcastChannel", "TextEncoder", "TextDecoder", "XPathResult",
-        "IDBKeyRange",
+        "IDBKeyRange", "EventTarget", "DOMMatrix", "DOMPoint",
     ];
     let global = ctx.global_object();
     let mut names: Vec<&str> = CTORS.to_vec();
@@ -15337,6 +15379,13 @@ pub(crate) fn install_globals(
             Ok(BoaValue::undefined())
         },
     );
+
+    // M234: navigator batch + window globals (self/screen/
+    // origin/alert/requestIdleCallback/visualViewport/
+    // EventTarget/Image/Audio/Option/DOMMatrix/DOMPoint) +
+    // performance entries. Augments the navigator /
+    // performance singletons installed above.
+    crate::navigator_window_bindings::install_navigator_window(&global, ctx, state)?;
 
     // M194 (issue 109): Symbol.toStringTag on every host
     // prototype + singleton, once all constructors exist.
