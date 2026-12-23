@@ -255,3 +255,6 @@ showSaveFilePicker/createWritable, showDirectoryPicker entries.
 
 ## Since M230
 HTMLElement/SVGElement dataset live DOMStringMap.
+
+## Since M231
+IDB versionchange/blocked/close, error/abort bubbling.

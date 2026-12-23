@@ -792,6 +792,8 @@ pub(crate) struct IdbRequestState {
     pub on_success: Option<u64>,
     pub on_error: Option<u64>,
     pub on_upgrade: Option<u64>,
+    /// M231: `IDBOpenDBRequest.onblocked` handler ref id.
+    pub on_blocked: Option<u64>,
     /// The transaction this request belongs to (pending
     /// counting + completion). `None` for `open` /
     /// `deleteDatabase` requests.
@@ -863,7 +865,14 @@ impl JsData for IdbTxData {}
 #[derive(Debug, Clone)]
 pub(crate) struct IdbDbData {
     pub name: String,
+    /// M231: connection id (= the open request's id); keys
+    /// the realm's connection registry entry.
+    pub conn_id: u64,
     pub closed: Rc<Cell<bool>>,
+    /// M231: true once the open request succeeded — only
+    /// established connections receive `versionchange` and
+    /// block upgrades/deletes.
+    pub established: Rc<Cell<bool>>,
     /// M221: `IDBDatabase` is an `EventTarget` — listeners +
     /// `on*` handler ref ids, the request/tx shape.
     pub listeners: Rc<RefCell<Vec<(String, u64, bool)>>>,
@@ -880,6 +889,58 @@ unsafe impl Trace for IdbDbData {
 impl Finalize for IdbDbData {}
 
 impl JsData for IdbDbData {}
+
+/// M231: one open connection in the realm registry
+/// (`HostState::idb_connections`). Holds only `Rc` clones of
+/// the `IdbDbData` cells + the `__veyra_refs` key of the JS
+/// object — never a `JsValue` (the module GC rule).
+#[derive(Debug, Clone)]
+pub(crate) struct IdbConnectionEntry {
+    pub conn_id: u64,
+    pub name: String,
+    pub origin: String,
+    pub context: String,
+    /// `__idb_db_<conn_id>` — where the JS object lives.
+    pub refs_key: String,
+    pub closed: Rc<Cell<bool>>,
+    pub established: Rc<Cell<bool>>,
+    pub listeners: Rc<RefCell<Vec<(String, u64, bool)>>>,
+    pub on_close: Rc<Cell<Option<u64>>>,
+    pub on_versionchange: Rc<Cell<Option<u64>>>,
+    pub on_abort: Rc<Cell<Option<u64>>>,
+    pub on_error: Rc<Cell<Option<u64>>>,
+}
+
+/// M231: what a blocked request wants to do once the other
+/// connections close.
+#[derive(Debug, Clone)]
+pub(crate) enum IdbPendingKind {
+    /// `open(name, version)` needing an upgrade (or queued
+    /// behind a pending upgrade/delete of the same database).
+    Open { version: Option<u64> },
+    /// `deleteDatabase(name)`.
+    Delete,
+}
+
+/// M231: one upgrade/delete request waiting for other
+/// connections of this realm to close
+/// (`HostState::idb_pending`, FIFO per database).
+#[derive(Debug, Clone)]
+pub(crate) struct IdbPendingRequest {
+    pub req_id: u64,
+    pub name: String,
+    pub origin: String,
+    pub context: String,
+    pub kind: IdbPendingKind,
+    /// Versions for the `versionchange` / `blocked` events
+    /// (`new_version: None` = delete).
+    pub old_version: u64,
+    pub new_version: Option<u64>,
+    /// `versionchange` already dispatched to the blockers;
+    /// `blocked` fires once, right after that dispatch, if
+    /// any blocker remains.
+    pub notified: bool,
+}
 
 /// One `IDBObjectStore` JS object: which store, of which
 /// database, under which transaction.
@@ -1190,7 +1251,28 @@ fn dispatch_idb_event(
     event_type: &str,
     event_state: &Rc<RefCell<EventState>>,
 ) -> Vec<u64> {
+    dispatch_idb_event_phase(
+        ctx, state, target, event_obj, on_handler, listeners, event_type, event_state, 2,
+    )
+}
+
+/// M231: one dispatch phase at an explicit `eventPhase`
+/// (2 = AT_TARGET, 3 = BUBBLING for the transaction /
+/// database phases of a bubbling `error` / `abort`).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_idb_event_phase(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    target: &BoaValue,
+    event_obj: &JsObject,
+    on_handler: Option<u64>,
+    listeners: &[(String, u64, bool)],
+    event_type: &str,
+    event_state: &Rc<RefCell<EventState>>,
+    phase: u8,
+) -> Vec<u64> {
     event_state.borrow_mut().begin_target_dispatch();
+    event_state.borrow_mut().event_phase = phase;
     if let Some(id) = on_handler {
         if let Err((err, thrown)) =
             call_stored_callback_thrown(ctx, state, id, target, &[BoaValue::from(event_obj.clone())])
@@ -1237,6 +1319,99 @@ fn drop_once_listeners(
     }
 }
 
+/// M231: dispatch one event at one database connection
+/// (its `on*` handler + listeners), with `currentTarget`
+/// set to the connection for the dispatch and restored to
+/// `restore_current` after (the bubble phases keep the
+/// original `target`). Returns false when the JS object is
+/// gone from refs (nothing dispatched).
+fn dispatch_db_connection_event(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    entry: &IdbConnectionEntry,
+    event_obj: &JsObject,
+    event_state: &Rc<RefCell<EventState>>,
+    event_type: &str,
+    phase: u8,
+    restore_current: &BoaValue,
+) -> bool {
+    let Some(db_obj) = get_from_refs(state, &entry.refs_key, ctx).and_then(|v| v.as_object())
+    else {
+        return false;
+    };
+    let on_handler = match event_type {
+        "close" => entry.on_close.get(),
+        "versionchange" => entry.on_versionchange.get(),
+        "abort" => entry.on_abort.get(),
+        "error" => entry.on_error.get(),
+        _ => None,
+    };
+    let listeners = entry.listeners.borrow().clone();
+    let target = BoaValue::from(db_obj);
+    let _ = define_data(event_obj, "currentTarget", target.clone(), true, true, true, ctx);
+    let once_fired = dispatch_idb_event_phase(
+        ctx,
+        state,
+        &target,
+        event_obj,
+        on_handler,
+        &listeners,
+        event_type,
+        event_state,
+        phase,
+    );
+    drop_once_listeners(state, &mut entry.listeners.borrow_mut(), &once_fired, ctx);
+    let _ = define_data(
+        event_obj,
+        "currentTarget",
+        restore_current.clone(),
+        true,
+        true,
+        true,
+        ctx,
+    );
+    true
+}
+
+/// M231: the registry entry for one connection id.
+fn connection_entry(
+    state: &Rc<RefCell<HostState>>,
+    conn_id: u64,
+) -> Option<IdbConnectionEntry> {
+    state
+        .borrow()
+        .idb_connections
+        .iter()
+        .find(|e| e.conn_id == conn_id)
+        .cloned()
+}
+
+/// M231: established, still-open connections to one database
+/// in this realm, excluding `exclude_conn` (the requester's
+/// own not-yet-established connection never blocks itself).
+fn blocking_connections(
+    state: &Rc<RefCell<HostState>>,
+    context: &str,
+    origin: &str,
+    name: &str,
+    exclude_conn: u64,
+) -> Vec<IdbConnectionEntry> {
+    state
+        .borrow()
+        .idb_connections
+        .iter()
+        .filter(|e| {
+            e.context == context
+                && e.origin == origin
+                && e.name == name
+                && e.conn_id != exclude_conn
+                && e.established.get()
+                && !e.closed.get()
+        })
+        .cloned()
+        .collect()
+}
+
 /// Build a real `Event` object for an IDB dispatch, with own
 /// `target` / `currentTarget` data properties (via
 /// `define_property_or_throw`, NOT `set` — the prototype's
@@ -1249,10 +1424,17 @@ fn idb_event_object(
     target: &BoaValue,
     extra: &[(&str, BoaValue)],
 ) -> (JsObject, Rc<RefCell<EventState>>) {
+    // M231: IDB event flags — `error` bubbles + cancelable,
+    // `abort` bubbles; everything else neither.
+    let (bubbles, cancelable) = match event_type {
+        "error" => (true, true),
+        "abort" => (true, false),
+        _ => (false, false),
+    };
     let event_state = Rc::new(RefCell::new(EventState::new(
         event_type.to_string(),
-        false,
-        false,
+        bubbles,
+        cancelable,
         false,
     )));
     {
@@ -1314,6 +1496,7 @@ fn new_idb_request(
         on_success: None,
         on_error: None,
         on_upgrade: None,
+        on_blocked: None,
         tx,
         upgrade,
         upgrade_active: false,
@@ -1337,12 +1520,15 @@ fn new_idb_db_object(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
     name: &str,
+    conn_id: u64,
 ) -> Result<JsObject, BoaError> {
     let proto = idb_proto(state, "__idb_db_proto", ctx)?;
     let obj = ObjectInitializer::with_native_data_and_proto(
         IdbDbData {
             name: name.to_string(),
+            conn_id,
             closed: Rc::new(Cell::new(false)),
+            established: Rc::new(Cell::new(false)),
             listeners: Rc::new(RefCell::new(Vec::new())),
             on_close: Rc::new(Cell::new(None)),
             on_versionchange: Rc::new(Cell::new(None)),
@@ -1507,19 +1693,24 @@ fn schedule_idb_tx_complete(
     );
 }
 
-/// Enqueue the `error` + `abort` jobs for one transaction
-/// (a request error aborts the transaction, per spec).
+/// Enqueue the abort jobs for one transaction. Manual
+/// `tx.abort()` fires `error` + `abort` (the pinned M51
+/// deviation); a request error already bubbled its `error`
+/// through the transaction, so only `abort` follows.
 fn schedule_idb_tx_abort(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
     tx_id: u64,
+    with_error: bool,
 ) {
     let state2 = state.clone();
     let realm = ctx.realm().clone();
     ctx.enqueue_job(
         GenericJob::new(
             move |ctx: &mut Context| {
-                complete_idb_tx(ctx, &state2, tx_id, "error", 0);
+                if with_error {
+                    complete_idb_tx(ctx, &state2, tx_id, "error", 0);
+                }
                 complete_idb_tx(ctx, &state2, tx_id, "abort", 0);
                 state2.borrow_mut().host_jobs_run += 1;
                 Ok(BoaValue::undefined())
@@ -1614,6 +1805,18 @@ fn complete_idb_tx(
         &event_state,
     );
     drop_once_listeners(state, &mut tx_state.borrow_mut().listeners, &once_fired, ctx);
+    // M231: `error` / `abort` bubble to the database.
+    if event_type == "error" || event_type == "abort" {
+        bubble_idb_event_to_db(
+            ctx,
+            state,
+            &tx_state,
+            &target,
+            &event_obj,
+            &event_state,
+            event_type,
+        );
+    }
 }
 
 /// The request completion job: mark the request done, then
@@ -1663,21 +1866,96 @@ fn complete_idb_request(ctx: &mut Context, state: &Rc<RefCell<HostState>>, req_i
             &event_state,
         );
         drop_once_listeners(state, &mut req_state.borrow_mut().listeners, &once_fired, ctx);
-        // A request error aborts its transaction.
+        // M231: the error bubbles request -> transaction ->
+        // database (same event object, `target` stays the
+        // request). `preventDefault()` at any phase keeps
+        // the transaction alive; otherwise it aborts.
         if let Some(tx_state) = tx {
             let tx_id = tx_state.borrow().id;
-            let mut borrowed = tx_state.borrow_mut();
-            if borrowed.pending > 0 {
-                borrowed.pending -= 1;
-            }
-            if borrowed.active {
-                borrowed.active = false;
-                if borrowed.error.is_none() {
-                    borrowed.error = Some((name, message));
+            if !event_state.borrow().propagation_stopped {
+                if let Some(tx_obj) =
+                    get_from_refs(state, &format!("__idb_tx_{tx_id}"), ctx)
+                        .and_then(|v| v.as_object())
+                {
+                    let (tx_on, tx_listeners) = {
+                        let borrowed = tx_state.borrow();
+                        (borrowed.on_error, borrowed.listeners.clone())
+                    };
+                    let tx_target = BoaValue::from(tx_obj);
+                    let _ = define_data(
+                        &event_obj,
+                        "currentTarget",
+                        tx_target.clone(),
+                        true,
+                        true,
+                        true,
+                        ctx,
+                    );
+                    let once = dispatch_idb_event_phase(
+                        ctx,
+                        state,
+                        &tx_target,
+                        &event_obj,
+                        tx_on,
+                        &tx_listeners,
+                        "error",
+                        &event_state,
+                        3,
+                    );
+                    drop_once_listeners(
+                        state,
+                        &mut tx_state.borrow_mut().listeners,
+                        &once,
+                        ctx,
+                    );
+                    bubble_idb_event_to_db(
+                        ctx,
+                        state,
+                        &tx_state,
+                        &target,
+                        &event_obj,
+                        &event_state,
+                        "error",
+                    );
+                    let _ = define_data(
+                        &event_obj,
+                        "currentTarget",
+                        target.clone(),
+                        true,
+                        true,
+                        true,
+                        ctx,
+                    );
                 }
             }
-            drop(borrowed);
-            schedule_idb_tx_abort(ctx, state, tx_id);
+            let canceled = event_state.borrow().default_prevented;
+            let (pending, active) = {
+                let mut borrowed = tx_state.borrow_mut();
+                if borrowed.pending > 0 {
+                    borrowed.pending -= 1;
+                }
+                if !canceled && borrowed.active {
+                    borrowed.active = false;
+                    if borrowed.error.is_none() {
+                        borrowed.error = Some((name, message));
+                    }
+                }
+                (borrowed.pending, borrowed.active)
+            };
+            if canceled {
+                if pending == 0 && active {
+                    schedule_idb_tx_complete(ctx, state, tx_id, 0);
+                }
+            } else {
+                schedule_idb_tx_abort(ctx, state, tx_id, false);
+            }
+        } else if let Some(entry) = connection_entry(state, req_id) {
+            // A failed open never establishes its connection.
+            entry.closed.set(true);
+            state
+                .borrow_mut()
+                .idb_connections
+                .retain(|e| e.conn_id != req_id);
         }
         return;
     }
@@ -1734,6 +2012,14 @@ fn complete_idb_request(ctx: &mut Context, state: &Rc<RefCell<HostState>>, req_i
             schedule_idb_tx_complete(ctx, state, upgrade_tx_id, 0);
         }
     }
+    // M231: a successful open establishes its connection
+    // (it can now receive `versionchange` and block later
+    // upgrades/deletes).
+    if matches!(req_state.borrow().result, IdbRequestResult::Db) {
+        if let Some(entry) = connection_entry(state, req_id) {
+            entry.established.set(true);
+        }
+    }
     {
         let (on_handler, listeners) = {
             let borrowed = req_state.borrow();
@@ -1783,6 +2069,460 @@ fn complete_idb_request(ctx: &mut Context, state: &Rc<RefCell<HostState>>, req_i
             schedule_idb_tx_complete(ctx, state, tx_id, 0);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// M231 lifecycle: connection registry, blocked upgrades/deletes
+// ---------------------------------------------------------------------------
+
+/// Enqueue the lifecycle job: dispatch `versionchange` to
+/// blockers, `blocked` to a still-blocked request, and apply
+/// every pending request whose blockers have closed. Runs as
+/// a job (a task), never synchronously inside `open()` /
+/// `deleteDatabase()` / `close()`.
+fn schedule_idb_lifecycle(ctx: &mut Context, state: &Rc<RefCell<HostState>>) {
+    let state2 = state.clone();
+    let realm = ctx.realm().clone();
+    ctx.enqueue_job(
+        GenericJob::new(
+            move |ctx: &mut Context| {
+                process_idb_pending(ctx, &state2);
+                state2.borrow_mut().host_jobs_run += 1;
+                Ok(BoaValue::undefined())
+            },
+            realm,
+        )
+        .into(),
+    );
+}
+
+/// Apply one open request's outcome against the store
+/// (version bump / creation / error) and schedule its
+/// completion. The request + database objects already exist
+/// (created by `idb_open`, possibly long before a blocked
+/// upgrade unblocks); the version is bumped NOW, before
+/// `upgradeneeded` runs — no rollback on a throwing
+/// listener (the M51 documented shape).
+fn apply_idb_open(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    req_id: u64,
+    name: &str,
+    origin: &IdbOrigin,
+    version: Option<u64>,
+) {
+    let (needs_upgrade, old_version, new_version, open_error) = {
+        let mut maps = origin.maps.borrow_mut();
+        match maps.get_db_mut(&origin.context, &origin.origin, name) {
+            Some(db) => {
+                let cur = db.version;
+                match version {
+                    None => (false, cur, cur, None),
+                    Some(v) if v > cur => {
+                        db.version = v;
+                        (true, cur, v, None)
+                    }
+                    Some(v) if v == cur => (false, cur, cur, None),
+                    Some(v) => (
+                        false,
+                        cur,
+                        cur,
+                        Some((
+                            "VersionError".to_string(),
+                            format!(
+                                "The requested version ({v}) is less than the existing version ({cur})"
+                            ),
+                        )),
+                    ),
+                }
+            }
+            None => {
+                if maps.databases(&origin.context, &origin.origin).len()
+                    >= MAX_IDB_DATABASES_PER_ORIGIN
+                {
+                    (
+                        false,
+                        0,
+                        0,
+                        Some((
+                            "QuotaExceededError".to_string(),
+                            "Too many IndexedDB databases for this origin".to_string(),
+                        )),
+                    )
+                } else {
+                    let v = version.unwrap_or(1);
+                    let db = maps.open_db(&origin.context, &origin.origin, name);
+                    db.version = v;
+                    (true, 0, v, None)
+                }
+            }
+        }
+    };
+    let req_state = {
+        let Some(req_obj) = get_from_refs(state, &format!("__idb_req_{req_id}"), ctx)
+            .and_then(|v| v.as_object())
+        else {
+            return;
+        };
+        let Some(data) = req_obj.downcast_ref::<IdbRequestData>() else {
+            return;
+        };
+        data.state.clone()
+    };
+    if let Some(error) = open_error {
+        let mut borrowed = req_state.borrow_mut();
+        borrowed.result = IdbRequestResult::Undefined;
+        borrowed.error = Some(error);
+        drop(borrowed);
+        schedule_idb_completion(ctx, state, req_id);
+        return;
+    }
+    if needs_upgrade {
+        let tx_state = Rc::new(RefCell::new(IdbTxState {
+            id: next_ref_id(state),
+            db_name: name.to_string(),
+            store_names: Vec::new(),
+            mode: "versionchange".to_string(),
+            versionchange: true,
+            pending: 0,
+            active: true,
+            error: None,
+            listeners: Vec::new(),
+            on_complete: None,
+            on_error: None,
+            on_abort: None,
+            db_key: format!("__idb_db_{req_id}"),
+        }));
+        let Ok(tx_obj) = new_idb_tx_object(ctx, state, tx_state.clone()) else {
+            return;
+        };
+        store_in_refs(
+            state,
+            &format!("__idb_upgrade_{name}"),
+            BoaValue::from(tx_obj),
+            ctx,
+        );
+        req_state.borrow_mut().upgrade = Some((old_version, new_version, tx_state));
+    }
+    schedule_idb_completion(ctx, state, req_id);
+}
+
+/// Apply one delete request: remove the database and
+/// schedule the request's `success`.
+fn apply_idb_delete(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    req_id: u64,
+    name: &str,
+    origin: &IdbOrigin,
+) {
+    origin
+        .maps
+        .borrow_mut()
+        .delete_db(&origin.context, &origin.origin, name);
+    schedule_idb_completion(ctx, state, req_id);
+}
+
+/// Fire `versionchange` (old/new versions; `new` is `null`
+/// for a delete) at every blocking connection.
+fn dispatch_versionchange(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    pending: &IdbPendingRequest,
+    blockers: &[IdbConnectionEntry],
+) {
+    let new_value = match pending.new_version {
+        Some(v) => BoaValue::from(v as f64),
+        None => BoaValue::null(),
+    };
+    for entry in blockers {
+        let Some(db_obj) =
+            get_from_refs(state, &entry.refs_key, ctx).and_then(|v| v.as_object())
+        else {
+            continue;
+        };
+        let target = BoaValue::from(db_obj);
+        let (event_obj, event_state) = idb_event_object(
+            ctx,
+            state,
+            "versionchange",
+            &target,
+            &[
+                ("oldVersion", BoaValue::from(pending.old_version as f64)),
+                ("newVersion", new_value.clone()),
+            ],
+        );
+        dispatch_db_connection_event(
+            ctx,
+            state,
+            entry,
+            &event_obj,
+            &event_state,
+            "versionchange",
+            2,
+            &target,
+        );
+    }
+}
+
+/// Fire `blocked` at the waiting request (once, after the
+/// `versionchange` dispatch left a blocker open).
+fn dispatch_blocked(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    pending: &IdbPendingRequest,
+) {
+    let Some(req_obj) = get_from_refs(state, &format!("__idb_req_{}", pending.req_id), ctx)
+        .and_then(|v| v.as_object())
+    else {
+        return;
+    };
+    let req_state = {
+        let Some(data) = req_obj.downcast_ref::<IdbRequestData>() else {
+            return;
+        };
+        data.state.clone()
+    };
+    let (on_handler, listeners) = {
+        let borrowed = req_state.borrow();
+        (borrowed.on_blocked, borrowed.listeners.clone())
+    };
+    let new_value = match pending.new_version {
+        Some(v) => BoaValue::from(v as f64),
+        None => BoaValue::null(),
+    };
+    let target = BoaValue::from(req_obj);
+    let (event_obj, event_state) = idb_event_object(
+        ctx,
+        state,
+        "blocked",
+        &target,
+        &[
+            ("oldVersion", BoaValue::from(pending.old_version as f64)),
+            ("newVersion", new_value),
+        ],
+    );
+    let once_fired = dispatch_idb_event(
+        ctx,
+        state,
+        &target,
+        &event_obj,
+        on_handler,
+        &listeners,
+        "blocked",
+        &event_state,
+    );
+    drop_once_listeners(state, &mut req_state.borrow_mut().listeners, &once_fired, ctx);
+}
+
+/// Drive the pending queue: FIFO per database. A head
+/// request with blockers gets its `versionchange` dispatch
+/// (once) and `blocked` if a blocker remains; a head
+/// request without blockers applies immediately. Other
+/// databases' requests are not held up by a blocked head.
+fn process_idb_pending(ctx: &mut Context, state: &Rc<RefCell<HostState>>) {
+    loop {
+        // Prune closed connections from the registry.
+        state
+            .borrow_mut()
+            .idb_connections
+            .retain(|e| !e.closed.get());
+        let pendings = state.borrow().idb_pending.clone();
+        if pendings.is_empty() {
+            return;
+        }
+        let mut progressed = false;
+        for (index, pending) in pendings.iter().enumerate() {
+            // FIFO per database: an earlier pending request
+            // for the same database goes first.
+            if pendings[..index].iter().any(|p| {
+                p.context == pending.context
+                    && p.origin == pending.origin
+                    && p.name == pending.name
+            }) {
+                continue;
+            }
+            let blockers = blocking_connections(
+                state,
+                &pending.context,
+                &pending.origin,
+                &pending.name,
+                pending.req_id,
+            );
+            if blockers.is_empty() {
+                state
+                    .borrow_mut()
+                    .idb_pending
+                    .retain(|p| p.req_id != pending.req_id);
+                let hook = {
+                    let borrowed = state.borrow();
+                    let shared = borrowed.shared.borrow();
+                    shared.idb_hook.clone()
+                };
+                let Some(hook) = hook else {
+                    return;
+                };
+                let mut origin = hook(&pending.origin);
+                origin.context = pending.context.clone();
+                origin.origin = pending.origin.clone();
+                match &pending.kind {
+                    IdbPendingKind::Open { version } => {
+                        apply_idb_open(ctx, state, pending.req_id, &pending.name, &origin, *version)
+                    }
+                    IdbPendingKind::Delete => {
+                        apply_idb_delete(ctx, state, pending.req_id, &pending.name, &origin)
+                    }
+                }
+                progressed = true;
+                break;
+            }
+            if !pending.notified {
+                if let Some(p) = state
+                    .borrow_mut()
+                    .idb_pending
+                    .iter_mut()
+                    .find(|p| p.req_id == pending.req_id)
+                {
+                    p.notified = true;
+                }
+                dispatch_versionchange(ctx, state, pending, &blockers);
+                // Handlers may have closed every blocker —
+                // loop to apply; otherwise `blocked` fires.
+                let remaining = blocking_connections(
+                    state,
+                    &pending.context,
+                    &pending.origin,
+                    &pending.name,
+                    pending.req_id,
+                );
+                if remaining.is_empty() {
+                    progressed = true;
+                    break;
+                }
+                dispatch_blocked(ctx, state, pending);
+            }
+        }
+        if !progressed {
+            return;
+        }
+    }
+}
+
+/// M231: abnormal-close detection, called from the tick
+/// pump. An established connection whose database vanished
+/// from the store (deleted from another realm/tab, or the
+/// context's data cleared) is force-closed: mark it closed
+/// and fire the `close` event. `close()` itself never fires
+/// it (spec). Returns whether any event fired.
+pub(crate) fn check_idb_forced_close(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> bool {
+    let entries: Vec<IdbConnectionEntry> = state
+        .borrow()
+        .idb_connections
+        .iter()
+        .filter(|e| e.established.get() && !e.closed.get())
+        .cloned()
+        .collect();
+    if entries.is_empty() {
+        return false;
+    }
+    let hook = {
+        let borrowed = state.borrow();
+        let shared = borrowed.shared.borrow();
+        shared.idb_hook.clone()
+    };
+    let Some(hook) = hook else {
+        return false;
+    };
+    let mut fired = false;
+    for entry in &entries {
+        let origin = hook(&entry.origin);
+        let exists = origin
+            .maps
+            .borrow()
+            .get_db(&origin.context, &entry.origin, &entry.name)
+            .is_some();
+        if exists {
+            continue;
+        }
+        entry.closed.set(true);
+        let Some(db_obj) =
+            get_from_refs(state, &entry.refs_key, ctx).and_then(|v| v.as_object())
+        else {
+            continue;
+        };
+        let target = BoaValue::from(db_obj);
+        let (event_obj, event_state) =
+            idb_event_object(ctx, state, "close", &target, &[]);
+        if dispatch_db_connection_event(
+            ctx,
+            state,
+            entry,
+            &event_obj,
+            &event_state,
+            "close",
+            2,
+            &target,
+        ) {
+            fired = true;
+        }
+    }
+    if fired {
+        // A forced close may unblock a pending upgrade/delete.
+        process_idb_pending(ctx, state);
+    }
+    fired
+}
+
+/// M231: bubble one `error` / `abort` event from a
+/// transaction to its database connection (phase BUBBLING,
+/// `target` unchanged), unless propagation was stopped.
+fn bubble_idb_event_to_db(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    tx_state: &Rc<RefCell<IdbTxState>>,
+    tx_target: &BoaValue,
+    event_obj: &JsObject,
+    event_state: &Rc<RefCell<EventState>>,
+    event_type: &str,
+) {
+    if event_state.borrow().propagation_stopped {
+        return;
+    }
+    let db_key = tx_state.borrow().db_key.clone();
+    let Some(db_obj) = get_from_refs(state, &db_key, ctx).and_then(|v| v.as_object()) else {
+        return;
+    };
+    let Some(data) = db_obj.downcast_ref::<IdbDbData>() else {
+        return;
+    };
+    let data = data.clone();
+    let entry = connection_entry(state, data.conn_id).unwrap_or(IdbConnectionEntry {
+        conn_id: data.conn_id,
+        name: data.name.clone(),
+        origin: String::new(),
+        context: String::new(),
+        refs_key: db_key,
+        closed: data.closed.clone(),
+        established: data.established.clone(),
+        listeners: data.listeners.clone(),
+        on_close: data.on_close.clone(),
+        on_versionchange: data.on_versionchange.clone(),
+        on_abort: data.on_abort.clone(),
+        on_error: data.on_error.clone(),
+    });
+    dispatch_db_connection_event(
+        ctx,
+        state,
+        &entry,
+        event_obj,
+        event_state,
+        event_type,
+        3,
+        tx_target,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1850,105 +2590,74 @@ fn idb_open(
         }
     };
     let origin = idb_origin(ctx, state)?;
-    // Decide the outcome against the Rust store, synchronously.
-    // The version is bumped NOW (before `upgradeneeded` runs):
-    // there is no rollback on a throwing listener (documented).
-    let (needs_upgrade, old_version, new_version, open_error) = {
-        let mut maps = origin.maps.borrow_mut();
-        match maps.get_db_mut(&origin.context, &origin.origin, &name) {
-            Some(db) => {
-                let cur = db.version;
-                match version {
-                    None => (false, cur, cur, None),
-                    Some(v) if v > cur => {
-                        db.version = v;
-                        (true, cur, v, None)
-                    }
-                    Some(v) if v == cur => (false, cur, cur, None),
-                    Some(_) => (
-                        false,
-                        cur,
-                        cur,
-                        Some((
-                            "VersionError".to_string(),
-                            format!(
-                                "The requested version ({}) is less than the existing version ({cur})",
-                                version.unwrap()
-                            ),
-                        )),
-                    ),
-                }
-            }
-            None => {
-                // M203 A200-H8: per-origin database cap.
-                if maps.databases(&origin.context, &origin.origin).len()
-                    >= MAX_IDB_DATABASES_PER_ORIGIN
-                {
-                    (
-                        false,
-                        0,
-                        0,
-                        Some((
-                            "QuotaExceededError".to_string(),
-                            "Too many IndexedDB databases for this origin".to_string(),
-                        )),
-                    )
-                } else {
-                    let v = version.unwrap_or(1);
-                    let db = maps.open_db(&origin.context, &origin.origin, &name);
-                    db.version = v;
-                    (true, 0, v, None)
-                }
-            }
+    // M231: an upgrade (or any open queued behind a pending
+    // upgrade/delete of the same database) waits for other
+    // established connections of this realm to close. With
+    // no blockers the outcome applies synchronously, exactly
+    // as before (the driver restore determinism).
+    let (exists, cur_version) = {
+        let maps = origin.maps.borrow();
+        match maps.get_db(&origin.context, &origin.origin, &name) {
+            Some(db) => (true, db.version),
+            None => (false, 0),
         }
     };
-    let db_obj = new_idb_db_object(ctx, state, &name)?;
+    let needs_upgrade = exists && version.map_or(false, |v| v > cur_version);
+    let pending_exists = state.borrow().idb_pending.iter().any(|p| {
+        p.context == origin.context && p.origin == origin.origin && p.name == name
+    });
     let (req_obj, req_state) = new_idb_request(
         ctx,
         state,
-        if open_error.is_some() {
-            IdbRequestResult::Undefined
-        } else {
-            IdbRequestResult::Db
-        },
-        open_error,
+        IdbRequestResult::Db,
+        None,
         None,
         None,
         false,
         None,
     )?;
     let req_id = req_state.borrow().id;
+    let db_obj = new_idb_db_object(ctx, state, &name, req_id)?;
+    let entry = {
+        let data = db_obj
+            .downcast_ref::<IdbDbData>()
+            .expect("fresh IDBDatabase object")
+            .clone();
+        IdbConnectionEntry {
+            conn_id: req_id,
+            name: name.clone(),
+            origin: origin.origin.clone(),
+            context: origin.context.clone(),
+            refs_key: format!("__idb_db_{req_id}"),
+            closed: data.closed.clone(),
+            established: data.established.clone(),
+            listeners: data.listeners.clone(),
+            on_close: data.on_close.clone(),
+            on_versionchange: data.on_versionchange.clone(),
+            on_abort: data.on_abort.clone(),
+            on_error: data.on_error.clone(),
+        }
+    };
     store_in_refs(state, &format!("__idb_db_{req_id}"), BoaValue::from(db_obj), ctx);
-    if needs_upgrade {
-        let tx_state = Rc::new(RefCell::new(IdbTxState {
-            id: next_ref_id(state),
-            db_name: name.clone(),
-            store_names: Vec::new(),
-            mode: "versionchange".to_string(),
-            versionchange: true,
-            pending: 0,
-            active: true,
-            error: None,
-            listeners: Vec::new(),
-            on_complete: None,
-            on_error: None,
-            on_abort: None,
-            db_key: format!("__idb_db_{req_id}"),
-        }));
-        let tx_obj = new_idb_tx_object(ctx, state, tx_state.clone())?;
-        // The upgrade window marker: `createObjectStore` /
-        // `createIndex` / `deleteIndex` / `deleteObjectStore`
-        // check this refs entry; the completion job deletes it
-        // after `upgradeneeded` dispatches.
-        store_in_refs(
-            state,
-            &format!("__idb_upgrade_{name}"),
-            BoaValue::from(tx_obj),
-            ctx,
-        );
-        req_state.borrow_mut().upgrade = Some((old_version, new_version, tx_state));
+    state.borrow_mut().idb_connections.push(entry);
+    let blockers = blocking_connections(state, &origin.context, &origin.origin, &name, req_id);
+    if pending_exists || (needs_upgrade && !blockers.is_empty()) {
+        state.borrow_mut().idb_pending.push(IdbPendingRequest {
+            req_id,
+            name: name.clone(),
+            origin: origin.origin.clone(),
+            context: origin.context.clone(),
+            kind: IdbPendingKind::Open { version },
+            old_version: cur_version,
+            new_version: version,
+            // A plain open queued behind another request
+            // fires no versionchange/blocked of its own.
+            notified: !needs_upgrade,
+        });
+        schedule_idb_lifecycle(ctx, state);
+    } else {
+        apply_idb_open(ctx, state, req_id, &name, &origin, version);
     }
-    schedule_idb_completion(ctx, state, req_id);
     Ok(BoaValue::from(req_obj))
 }
 
@@ -1983,10 +2692,6 @@ fn idb_delete_database(
 ) -> Result<BoaValue, BoaError> {
     let name = arg_string(args, 0, ctx)?;
     let origin = idb_origin(ctx, state)?;
-    // Applied synchronously (see the module docs): the driver
-    // fires this without awaiting it, and the next `open()`
-    // must already see the database gone.
-    origin.maps.borrow_mut().delete_db(&origin.context, &origin.origin, &name);
     let (req_obj, req_state) = new_idb_request(
         ctx,
         state,
@@ -1998,7 +2703,37 @@ fn idb_delete_database(
         None,
     )?;
     let req_id = req_state.borrow().id;
-    schedule_idb_completion(ctx, state, req_id);
+    // M231: with other established connections open (or a
+    // pending upgrade/delete ahead of it), the delete waits:
+    // `versionchange` (newVersion null) fires at the
+    // blockers, `blocked` at this request if they stay open.
+    // With no blockers it applies synchronously, as before —
+    // the driver fires this without awaiting it, and the
+    // next `open()` must already see the database gone.
+    let cur_version = origin
+        .maps
+        .borrow()
+        .get_db(&origin.context, &origin.origin, &name)
+        .map(|db| db.version);
+    let pending_exists = state.borrow().idb_pending.iter().any(|p| {
+        p.context == origin.context && p.origin == origin.origin && p.name == name
+    });
+    let blockers = blocking_connections(state, &origin.context, &origin.origin, &name, req_id);
+    if cur_version.is_some() && (pending_exists || !blockers.is_empty()) {
+        state.borrow_mut().idb_pending.push(IdbPendingRequest {
+            req_id,
+            name: name.clone(),
+            origin: origin.origin.clone(),
+            context: origin.context.clone(),
+            kind: IdbPendingKind::Delete,
+            old_version: cur_version.unwrap_or(0),
+            new_version: None,
+            notified: false,
+        });
+        schedule_idb_lifecycle(ctx, state);
+    } else {
+        apply_idb_delete(ctx, state, req_id, &name, &origin);
+    }
     Ok(BoaValue::from(req_obj))
 }
 
@@ -2106,12 +2841,14 @@ fn build_idb_request_proto(
         ("onsuccess", 0u8),
         ("onerror", 1u8),
         ("onupgradeneeded", 2u8),
+        ("onblocked", 3u8),
     ] {
         let get = native_fn(ctx, &format!("get {prop}"), 0, state, move |this, _args, state, ctx| {
             let req = this_request(this)?;
             let id = match field {
                 0 => req.borrow().on_success,
                 1 => req.borrow().on_error,
+                3 => req.borrow().on_blocked,
                 _ => req.borrow().on_upgrade,
             };
             Ok(get_idb_callback(state, id, ctx))
@@ -2123,6 +2860,7 @@ fn build_idb_request_proto(
             let slot = match field {
                 0 => &mut borrowed.on_success,
                 1 => &mut borrowed.on_error,
+                3 => &mut borrowed.on_blocked,
                 _ => &mut borrowed.on_upgrade,
             };
             *slot = set_idb_callback(state, *slot, &value, ctx);
@@ -2342,9 +3080,15 @@ fn build_idb_db_proto(
         },
     );
 
-    set_method(&proto, ctx, state, "close", 0, move |this, _args, _state, _ctx| {
+    set_method(&proto, ctx, state, "close", 0, move |this, _args, state, ctx| {
         let db = this_db(this)?;
-        db.closed.set(true);
+        // M231: closing may unblock a pending upgrade/delete.
+        // No `close` event here — spec fires it only on
+        // abnormal closure (see `check_idb_forced_close`).
+        if !db.closed.get() {
+            db.closed.set(true);
+            schedule_idb_lifecycle(ctx, state);
+        }
         Ok(BoaValue::undefined())
     });
 
@@ -2445,11 +3189,9 @@ fn build_idb_db_proto(
         },
     );
 
-    // M221: EventTarget surface. Handler props store real
-    // callbacks; no lifecycle event is faked — this engine
-    // does not track open connections, so close/versionchange
-    // are not fired (recorded remainder), while
-    // dispatchEvent + listeners work for real.
+    // M221 EventTarget surface; M231 lifecycle events
+    // (versionchange / close / error / abort bubbling) are
+    // dispatched for real over the connection registry.
     set_method(&proto, ctx, state, "addEventListener", 2, move |this, args, state, ctx| {
         let db = this_db(this)?;
         idb_add_event_listener(&mut db.listeners.borrow_mut(), state, args, ctx);
@@ -2684,7 +3426,7 @@ fn build_idb_tx_proto(
             ));
         }
         tx.borrow_mut().active = false;
-        schedule_idb_tx_abort(ctx, state, tx_id);
+        schedule_idb_tx_abort(ctx, state, tx_id, true);
         Ok(BoaValue::undefined())
     });
 

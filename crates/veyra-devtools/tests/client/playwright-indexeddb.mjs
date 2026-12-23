@@ -107,6 +107,7 @@ try {
       const open = indexedDB.open('t1', 1);
       open.onupgradeneeded = () => { open.result.createObjectStore('s1', { keyPath: 'id' }); };
       const db = await req(open);
+      window.__t1db = db;
       const tx = db.transaction('s1', 'readwrite');
       await req(tx.objectStore('s1').add({ id: 1, name: 'one' }));
       await req(tx.objectStore('s1').add({ id: 2, name: 'two' }));
@@ -124,8 +125,11 @@ try {
     '2 databases() lists t1 v1',
   );
 
-  // 3. deleteDatabase removes it.
+  // 3. deleteDatabase removes it. M231: the check-1
+  // connection must close first — a delete now correctly
+  // blocks (versionchange/blocked) while it stays open.
   await page.evaluate(async () => {
+    window.__t1db.close();
     await req(indexedDB.deleteDatabase('t1'));
   });
   eq(

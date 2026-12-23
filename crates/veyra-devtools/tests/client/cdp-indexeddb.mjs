@@ -176,6 +176,7 @@ try {
         // helper below overwrites r.onsuccess with its resolver.
         r.addEventListener('success', () => { order.push('success:' + r.readyState); });
         const db = await req(r);
+        window.__cdp1db = db;
         order.push('awaited:' + db.name + ':' + db.version);
         return order.join(',');
       })()`,
@@ -192,10 +193,13 @@ try {
 
   // 5. deleteDatabase removes it (awaited here; the driver
   // fires it un-awaited, which the sync-mutation design also covers).
+  // M231: close the check-3 connection first — a delete now
+  // correctly blocks while it stays open.
   assert(
     (await evalAsync(
       `(async () => {
         function req(r){return new Promise((res,rej)=>{r.onsuccess=()=>res(r.result);r.onerror=()=>rej(new Error(String(r.error)));});}
+        window.__cdp1db.close();
         await req(indexedDB.deleteDatabase('cdp1'));
         return JSON.stringify(await indexedDB.databases());
       })()`,

@@ -2287,6 +2287,17 @@ pub(crate) struct HostState {
     /// by `BoaRuntime::tick` like `ws_poll`.
     #[cfg(feature = "js")]
     pub pending_async: Vec<crate::bindings::PendingAsync>,
+    /// M231: open `IDBDatabase` connections of THIS realm
+    /// (the lifecycle registry: `versionchange` targets +
+    /// upgrade/delete blockers). Per-realm like `observers` —
+    /// a connection from another tab is not visible here
+    /// (recorded remainder).
+    #[cfg(feature = "js")]
+    pub idb_connections: Vec<crate::indexed_db_bindings::IdbConnectionEntry>,
+    /// M231: upgrade/delete requests waiting for other
+    /// connections of this realm to close, FIFO.
+    #[cfg(feature = "js")]
+    pub idb_pending: Vec<crate::indexed_db_bindings::IdbPendingRequest>,
 }
 
 impl HostState {
@@ -2351,6 +2362,10 @@ impl HostState {
             ws_poll: Vec::new(),
             #[cfg(feature = "js")]
             pending_async: Vec::new(),
+            #[cfg(feature = "js")]
+            idb_connections: Vec::new(),
+            #[cfg(feature = "js")]
+            idb_pending: Vec::new(),
         }
     }
 }
@@ -5219,6 +5234,15 @@ impl BoaRuntime {
             let _ = self.drain_jobs();
         }
         if crate::message_channel_bindings::dispatch_port_messages(
+            &mut self.context,
+            &self.state,
+        ) {
+            let _ = self.drain_jobs();
+        }
+        // M231: IndexedDB abnormal-close detection — a
+        // connection whose database was deleted from another
+        // realm/tab fires its `close` event here.
+        if crate::indexed_db_bindings::check_idb_forced_close(
             &mut self.context,
             &self.state,
         ) {

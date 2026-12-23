@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M230 (2026-12-23).**
+> **Development status: work in progress, milestone M231 (2026-12-23).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -122,10 +122,10 @@ Compatibility numbers below are test results with provenance, not browser
 compatibility percentages. Test coverage, pass rates, spec compliance, and
 real-world site compatibility are different measurements.
 
-- Capability matrix: **221 tracked / 136 verified** (M230).
+- Capability matrix: **221 tracked / 136 verified** (M231).
 - JS compatibility suite: **149 + 149 + 6** checks green on CDP and BiDi
-  paths (M230).
-- Regression suite: **411/412** scripts (M230; two modern-site probes time
+  paths (M231).
+- Regression suite: **412/414** scripts (M231; two modern-site probes time
   out on Wikipedia — recorded, not hidden).
 - WPT html5lib tree-construction: **1344/1692 (79.4%)** at last measurement.
 - Unit/integration battery: **2099 / 2121 / 2099** (default / real-text /
@@ -183,6 +183,7 @@ raw protocol checks, and the JS compatibility suite.
 | M228 | 2026-12-22 | container completion: style(), range, cq units |
 | M229 | 2026-12-23 | showSaveFilePicker + showDirectoryPicker |
 | M230 | 2026-12-23 | dataset/DOMStringMap |
+| M231 | 2026-12-23 | IDBDatabase lifecycle events |
 
 ## Project Structure
 
