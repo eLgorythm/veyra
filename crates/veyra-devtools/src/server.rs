@@ -5491,9 +5491,8 @@ impl Connection {
             // (M40). The engine hit-tests the point and dispatches
             // the events; a point with no hit target is a success
             // with no event (Chrome dispatches no element event
-            // for an empty point either). `modifiers` and `force`
-            // are accepted and IGNORED (the engine has no keyboard
-            // state — recorded deviation). `mouseWheel` (M88)
+            // for an empty point either). `force` is accepted and IGNORED;
+            // `modifiers` reaches the event (M235). `mouseWheel` (M88)
             // wheel-scrolls the innermost scrollable ancestor
             // under the point (`x`/`y`/`deltaX`/`deltaY` default
             // to 0); `back` / `forward` buttons are an error (no
@@ -5582,12 +5581,17 @@ impl Connection {
                     .and_then(Value::as_i64)
                     .map(|n| n as i32)
                     .unwrap_or(1);
-                let _ = params.get("modifiers");
+                // M235: CDP modifiers mask (1=Alt, 2=Ctrl,
+                // 4=Meta, 8=Shift) reaches the MouseEvent.
+                let modifiers = params
+                    .get("modifiers")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
                 let _ = params.get("force");
                 match self
                     .state
                     .actor
-                    .dispatch_mouse_event(target_id, kind, x, y, button, buttons, click_count)
+                    .dispatch_mouse_event(target_id, kind, x, y, button, buttons, click_count, modifiers)
                     .await
                 {
                     Some(()) => Ok((json!({}), vec![])),

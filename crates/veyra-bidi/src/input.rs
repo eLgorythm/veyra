@@ -811,6 +811,7 @@ enum EngineCall {
         button: i32,
         buttons: i32,
         click_count: i32,
+        modifiers: u32,
     },
     Touch {
         kind: TouchEventKind,
@@ -853,10 +854,11 @@ async fn exec_call(
             button,
             buttons,
             click_count,
+            modifiers,
         } => {
             state
                 .actor
-                .dispatch_mouse_event(target_id, kind, x, y, button, buttons, click_count)
+                .dispatch_mouse_event(target_id, kind, x, y, button, buttons, click_count, modifiers)
                 .await
         }
         EngineCall::Touch { kind, points } => {
@@ -922,6 +924,8 @@ fn compute_call(
     plan: &SourcePlan,
     action: &TickAction,
 ) -> Option<EngineCall> {
+    // M235: held keyboard modifiers ride pointer events too.
+    let held = input.modifiers();
     match action {
         TickAction::Pause { .. } => None,
         TickAction::KeyDown { mapping } => {
@@ -1005,6 +1009,7 @@ fn compute_call(
                     button: 0,
                     buttons: state.buttons as i32,
                     click_count: 0,
+                    modifiers: held,
                 })
             }
         }
@@ -1072,6 +1077,7 @@ fn compute_call(
                     button: *button as i32,
                     buttons: state.buttons as i32,
                     click_count: count,
+                    modifiers: held,
                 })
             }
         }
@@ -1104,6 +1110,7 @@ fn compute_call(
                     button: *button as i32,
                     buttons: state.buttons as i32,
                     click_count: count,
+                    modifiers: held,
                 })
             }
         }
@@ -1344,6 +1351,7 @@ pub async fn release_actions(
                             button: button as i32,
                             buttons: pointer.buttons as i32,
                             click_count: pointer.click_count,
+                            modifiers: 0,
                         });
                     }
                 }

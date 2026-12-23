@@ -1140,6 +1140,7 @@ pub enum EngineCommand {
         button: i32,
         buttons: i32,
         click_count: i32,
+        modifiers: u32,
         reply: oneshot::Sender<()>,
     },
     /// CDP `Input.dispatchTouchEvent` (M40): dispatch a
@@ -2848,6 +2849,7 @@ impl EngineActor {
         button: i32,
         buttons: i32,
         click_count: i32,
+        modifiers: u32,
     ) -> Option<()> {
         self.call(|reply| EngineCommand::DispatchMouseEvent {
             target_id,
@@ -2857,6 +2859,7 @@ impl EngineActor {
             button,
             buttons,
             click_count,
+            modifiers,
             reply,
         })
         .await
@@ -4533,6 +4536,7 @@ fn engine_thread_main(
                 button,
                 buttons,
                 click_count,
+                modifiers,
                 reply,
             } => {
                 // M184: target may be a child frame id (BiDi
@@ -4563,7 +4567,7 @@ fn engine_thread_main(
                         &interception_enabled,
                         target_id,
                     );
-                    engine.dispatch_mouse_event_in_frame(frame, kind, x, y, button, buttons, click_count);
+                    engine.dispatch_mouse_event_in_frame(frame, kind, x, y, button, buttons, click_count, modifiers);
                     engine.set_interception_hook(None);
                     engine.set_navigation_hook(None);
                     if let Some((url, loader_id)) =

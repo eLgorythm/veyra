@@ -83,13 +83,17 @@ fn websocket_present_and_shape() {
     // scope constructs one). The M82 expectation that it is
     // absent was correct then and is wrong now (M112
     // precedent: the test, not the engine, is corrected).
-    // `CloseEvent` is still absent (no constructor in Tier 1).
+    // M235: `CloseEvent` is a constructor now (event batch).
     assert!(eval_bool(&mut rt, "typeof MessageEvent === 'function'"));
     assert!(eval_bool(
         &mut rt,
         "new MessageEvent('message', {data: 'x'}).data === 'x'"
     ));
-    assert!(eval_bool(&mut rt, "typeof CloseEvent === 'undefined'"));
+    assert!(eval_bool(&mut rt, "typeof CloseEvent === 'function'"));
+    assert!(eval_bool(
+        &mut rt,
+        "new CloseEvent('close', {code: 1000}).code === 1000"
+    ));
     // M234: `alert` exists as an auto-dismiss dialog
     // (no dialog UI; confirm -> false, prompt -> null).
     assert!(eval_bool(&mut rt, "typeof alert === 'function'"));

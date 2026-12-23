@@ -267,3 +267,6 @@ toggleAttribute/insertAdjacent*/before/after/replaceChildren, document.cookie on
 
 ## Since M234
 navigator identity/language/hardware, sendBeacon, storage/permissions/locks, window globals/screen/dialogs, requestIdleCallback, EventTarget/Image/Audio/Option, DOMMatrix/DOMPoint, console batch, performance entries.
+
+## Since M235
+17 event constructors, MouseEvent modifiers/movement/offset/page, on* handlers 118.

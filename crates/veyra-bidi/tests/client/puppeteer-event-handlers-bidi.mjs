@@ -3,7 +3,7 @@
 // assertions as Gate 1 (cdp-event-handlers.mjs), driven over BiDi.
 //
 // Assertions:
-//   (1) for EVERY table name (94): `"onX" in window` /
+//   (1) for EVERY table name (118): `"onX" in window` /
 //       `in document` / `in element` is true; the getter is
 //       `null` initially (except `onpopstate`, which the
 //       fixture script assigns on every load);
@@ -30,7 +30,7 @@ import puppeteer from 'puppeteer-core';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const veyraBin = path.resolve(scriptDir, '..', '..', '..', '..', 'target', 'debug', 'veyra');
 
-// The 94 table names (M101), no `on` prefix — the same list
+// The 118 table names (M101), no `on` prefix — the same list
 // as `EVENT_HANDLER_NAMES` in bindings.rs.
 const NAMES = [
   'abort', 'auxclick', 'beforeinput', 'beforematch', 'beforetoggle', 'blur', 'cancel',
@@ -45,6 +45,12 @@ const NAMES = [
   'stalled', 'submit', 'suspend', 'timeupdate', 'toggle', 'volumechange', 'waiting',
   'webkitanimationend', 'webkitanimationiteration', 'webkitanimationstart',
   'webkittransitionend', 'wheel',
+  'pointerdown', 'pointerup', 'pointermove', 'pointerover', 'pointerout',
+  'pointerenter', 'pointerleave', 'pointercancel', 'gotpointercapture',
+  'lostpointercapture', 'touchstart', 'touchmove', 'touchend',
+  'touchcancel', 'animationstart', 'animationend', 'animationiteration',
+  'transitionstart', 'transitionend', 'transitionrun', 'transitioncancel',
+  'fullscreenchange', 'fullscreenerror', 'visibilitychange',
   'afterprint', 'beforeprint', 'beforeunload', 'hashchange', 'languagechange', 'message',
   'messageerror', 'offline', 'online', 'pagehide', 'pagereveal', 'pageshow', 'pageswap',
   'popstate', 'rejectionhandled', 'storage', 'unhandledrejection', 'unload',
@@ -165,7 +171,7 @@ const waitPop = async (page, step, timeoutMs = 15_000) => {
       }
       return { missingIn, nonNull, count: names.length };
     }, NAMES);
-    eq(sweep.count, 94, '1 table has 94 names');
+    eq(sweep.count, 118, '1 table has 118 names');
     eq(sweep.missingIn.length, 0, `1 in-operator sweep (missing: ${JSON.stringify(sweep.missingIn)})`);
     eq(sweep.nonNull.length, 0, `1 initial-null sweep (non-null: ${JSON.stringify(sweep.nonNull)})`);
     eq(

@@ -252,6 +252,22 @@ pub(crate) struct EventState {
     pub mouse_buttons: u32,
     pub mouse_detail: f64,
     pub mouse_related_target: Option<NodeRef>,
+    /// `MouseEvent` modifier / movement / offset / page state
+    /// (M235). `mouse_offset_*` / `mouse_page_*` are `None`
+    /// when the init dict did not carry them: the accessors
+    /// then derive offset from the dispatch target's border
+    /// box (layout hook) and page from client + document
+    /// scroll, falling back to the client coordinates.
+    pub mouse_ctrl: bool,
+    pub mouse_shift: bool,
+    pub mouse_alt: bool,
+    pub mouse_meta: bool,
+    pub mouse_movement_x: f64,
+    pub mouse_movement_y: f64,
+    pub mouse_offset_x: Option<f64>,
+    pub mouse_offset_y: Option<f64>,
+    pub mouse_page_x: Option<f64>,
+    pub mouse_page_y: Option<f64>,
     /// `KeyboardEvent` key / code / modifier state (M38). Only
     /// the `KeyboardEvent.prototype` accessors read these fields
     /// — a plain event's `key` stays `undefined`, as in Chrome.
@@ -380,6 +396,16 @@ impl EventState {
             mouse_buttons: 0,
             mouse_detail: 0.0,
             mouse_related_target: None,
+            mouse_ctrl: false,
+            mouse_shift: false,
+            mouse_alt: false,
+            mouse_meta: false,
+            mouse_movement_x: 0.0,
+            mouse_movement_y: 0.0,
+            mouse_offset_x: None,
+            mouse_offset_y: None,
+            mouse_page_x: None,
+            mouse_page_y: None,
             keyboard_key: String::new(),
             keyboard_code: String::new(),
             keyboard_key_code: 0,
@@ -1075,7 +1101,7 @@ pub(crate) fn value_to_node(value: &BoaValue) -> Option<NodeRef> {
 /// `ToNumber(undefined)` is `NaN`, not an error — so the
 /// `screenX` → `clientX` default never fired (caught by
 /// `mouse_event_screen_defaults_to_client`).
-fn init_number(obj: &JsObject, name: &str, ctx: &mut Context, default: f64) -> f64 {
+pub(crate) fn init_number(obj: &JsObject, name: &str, ctx: &mut Context, default: f64) -> f64 {
     match obj.get(JsString::from(name), ctx) {
         Ok(v) if !v.is_undefined() && !v.is_null() => v.to_number(ctx).unwrap_or(default),
         _ => default,
@@ -1314,7 +1340,7 @@ pub(crate) fn blur_focused(state: &Rc<RefCell<HostState>>, ctx: &mut Context) {
 
 /// A string member of an init dict (M38: `KeyboardEventInit`
 /// `key` / `code`). Absent / `undefined` / `null` → `default`.
-fn init_string(obj: &JsObject, name: &str, ctx: &mut Context, default: &str) -> String {
+pub(crate) fn init_string(obj: &JsObject, name: &str, ctx: &mut Context, default: &str) -> String {
     match obj.get(JsString::from(name), ctx) {
         Ok(v) if !v.is_undefined() && !v.is_null() => v
             .to_string(ctx)
@@ -1326,7 +1352,7 @@ fn init_string(obj: &JsObject, name: &str, ctx: &mut Context, default: &str) -> 
 
 /// A boolean member of an init dict (M38: `KeyboardEventInit`
 /// modifier flags). Absent → `false`.
-fn init_bool(obj: &JsObject, name: &str, ctx: &mut Context) -> bool {
+pub(crate) fn init_bool(obj: &JsObject, name: &str, ctx: &mut Context) -> bool {
     match obj.get(JsString::from(name), ctx) {
         Ok(v) => v.to_boolean(),
         Err(_) => false,
@@ -11145,6 +11171,11 @@ pub(crate) fn install_to_string_tags(
         "DOMRectReadOnly", "Event", "CustomEvent", "ProgressEvent",
         "ErrorEvent", "PageTransitionEvent", "PromiseRejectionEvent",
         "DOMException", "MouseEvent", "KeyboardEvent", "InputEvent",
+        "UIEvent", "PointerEvent", "WheelEvent", "FocusEvent", "DragEvent",
+        "ClipboardEvent", "CompositionEvent", "HashChangeEvent",
+        "PopStateEvent", "StorageEvent", "CloseEvent", "AnimationEvent",
+        "TransitionEvent", "BeforeUnloadEvent", "SubmitEvent",
+        "FormDataEvent", "ToggleEvent",
         "Touch", "TouchEvent", "MessageEvent", "URL", "URLSearchParams",
         "XMLSerializer", "MutationObserver", "IntersectionObserver",
         "ResizeObserver",
@@ -12151,6 +12182,89 @@ fn build_mouse_event_proto(
     // chain to `Event.prototype`, not `CustomEvent.prototype`.
     let get = mouse_num_getter(ctx, state, "get detail", |s| s.mouse_detail)?;
     define_accessor(&proto, "detail", Some(get), None, ctx)?;
+    // M235: modifiers / movement / offset / page / x / y.
+    for (name, pick) in [
+        ("ctrlKey", 0usize),
+        ("shiftKey", 1),
+        ("altKey", 2),
+        ("metaKey", 3),
+    ] {
+        let get = native_fn(ctx, &format!("get {name}"), 0, state, move |this, _args, _state, _ctx| {
+            let event_state = this_event_state(this)?;
+            let b = event_state.borrow();
+            Ok(js_bool(match pick {
+                0 => b.mouse_ctrl,
+                1 => b.mouse_shift,
+                2 => b.mouse_alt,
+                _ => b.mouse_meta,
+            }))
+        });
+        define_accessor(&proto, name, Some(get), None, ctx)?;
+    }
+    let get = mouse_num_getter(ctx, state, "get movementX", |s| s.mouse_movement_x)?;
+    define_accessor(&proto, "movementX", Some(get), None, ctx)?;
+    let get = mouse_num_getter(ctx, state, "get movementY", |s| s.mouse_movement_y)?;
+    define_accessor(&proto, "movementY", Some(get), None, ctx)?;
+    // `x` / `y` are aliases of clientX / clientY (spec).
+    let get = mouse_num_getter(ctx, state, "get x", |s| s.mouse_client_x)?;
+    define_accessor(&proto, "x", Some(get), None, ctx)?;
+    let get = mouse_num_getter(ctx, state, "get y", |s| s.mouse_client_y)?;
+    define_accessor(&proto, "y", Some(get), None, ctx)?;
+    for (name, is_x, is_offset) in [
+        ("offsetX", true, true),
+        ("offsetY", false, true),
+        ("pageX", true, false),
+        ("pageY", false, false),
+    ] {
+        let get = native_fn(ctx, &format!("get {name}"), 0, state, move |this, _args, state, _ctx| {
+            let event_state = this_event_state(this)?;
+            let (stored, client, target) = {
+                let b = event_state.borrow();
+                let stored = match (is_offset, is_x) {
+                    (true, true) => b.mouse_offset_x,
+                    (true, false) => b.mouse_offset_y,
+                    (false, true) => b.mouse_page_x,
+                    (false, false) => b.mouse_page_y,
+                };
+                let client = if is_x { b.mouse_client_x } else { b.mouse_client_y };
+                (stored, client, b.target.clone())
+            };
+            if let Some(v) = stored {
+                return Ok(BoaValue::from(v));
+            }
+            if is_offset {
+                // Relative to the target's border box (the
+                // padding edge differs by the border width —
+                // recorded remainder, same tier as clientWidth).
+                if let Some(target) = target {
+                    let hook = state.borrow().shared.borrow().layout_hook.clone();
+                    if let Some(hook) = hook {
+                        if let Some(rect) = hook(&target) {
+                            let origin = if is_x { rect.0 } else { rect.1 } as f64;
+                            return Ok(BoaValue::from(client - origin));
+                        }
+                    }
+                }
+                return Ok(BoaValue::from(client));
+            }
+            // page = client + document scroll.
+            let scroll = crate::scroll_bindings::document_scroll(state);
+            Ok(BoaValue::from(client + if is_x { scroll.0 } else { scroll.1 }))
+        });
+        define_accessor(&proto, name, Some(get), None, ctx)?;
+    }
+    set_method(&proto, ctx, state, "getModifierState", 1, |this, args, _state, ctx| {
+        let event_state = this_event_state(this)?;
+        let modifier = arg_string(args, 0, ctx)?;
+        let b = event_state.borrow();
+        Ok(js_bool(match modifier.as_str() {
+            "Alt" => b.mouse_alt,
+            "Control" => b.mouse_ctrl,
+            "Shift" => b.mouse_shift,
+            "Meta" => b.mouse_meta,
+            _ => false,
+        }))
+    });
     let get = native_fn(ctx, "get relatedTarget", 0, state, |this, _args, state, ctx| {
         let event_state = this_event_state(this)?;
         let result = match event_state.borrow().mouse_related_target.clone() {
@@ -12230,6 +12344,25 @@ fn build_mouse_event_constructor(
             event_state.mouse_detail = init_number(&opts, "detail", ctx, 0.0);
             if let Ok(related) = opts.get(JsString::from("relatedTarget"), ctx) {
                 event_state.mouse_related_target = value_to_node(&related);
+            }
+            // M235: modifiers / movement / offset / page.
+            event_state.mouse_ctrl = init_bool(&opts, "ctrlKey", ctx);
+            event_state.mouse_shift = init_bool(&opts, "shiftKey", ctx);
+            event_state.mouse_alt = init_bool(&opts, "altKey", ctx);
+            event_state.mouse_meta = init_bool(&opts, "metaKey", ctx);
+            event_state.mouse_movement_x = init_number(&opts, "movementX", ctx, 0.0);
+            event_state.mouse_movement_y = init_number(&opts, "movementY", ctx, 0.0);
+            for (name, slot) in [
+                ("offsetX", &mut event_state.mouse_offset_x),
+                ("offsetY", &mut event_state.mouse_offset_y),
+                ("pageX", &mut event_state.mouse_page_x),
+                ("pageY", &mut event_state.mouse_page_y),
+            ] {
+                if let Ok(v) = opts.get(JsString::from(name), ctx) {
+                    if !v.is_undefined() && !v.is_null() {
+                        *slot = v.to_number(ctx).ok();
+                    }
+                }
             }
         }
         let event_state = Rc::new(RefCell::new(event_state));
@@ -13781,6 +13914,17 @@ pub(crate) static EVENT_HANDLER_NAMES: &[&str] = &[
     "stalled", "submit", "suspend", "timeupdate", "toggle", "volumechange", "waiting",
     "webkitanimationend", "webkitanimationiteration", "webkitanimationstart",
     "webkittransitionend", "wheel",
+    // M235: pointer / touch / animation / transition /
+    // fullscreen / visibility handlers (GlobalEventHandlers
+    // in the current standard; `visibilitychange` is
+    // Document-only in spec — installed everywhere per the
+    // M101 deviation recorded above).
+    "pointerdown", "pointerup", "pointermove", "pointerover", "pointerout",
+    "pointerenter", "pointerleave", "pointercancel", "gotpointercapture",
+    "lostpointercapture", "touchstart", "touchmove", "touchend",
+    "touchcancel", "animationstart", "animationend", "animationiteration",
+    "transitionstart", "transitionend", "transitionrun", "transitioncancel",
+    "fullscreenchange", "fullscreenerror", "visibilitychange",
     // WindowEventHandlers (18).
     "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange", "message",
     "messageerror", "offline", "online", "pagehide", "pagereveal", "pageshow", "pageswap",
@@ -15386,6 +15530,12 @@ pub(crate) fn install_globals(
     // performance entries. Augments the navigator /
     // performance singletons installed above.
     crate::navigator_window_bindings::install_navigator_window(&global, ctx, state)?;
+
+    // M235: event constructor batch (UIEvent/Pointer/Wheel/
+    // Focus/Drag/Clipboard/Composition/HashChange/PopState/
+    // Storage/Close/Animation/Transition/BeforeUnload/
+    // Submit/FormData/Toggle).
+    crate::event_ctors::install_event_ctors(&global, ctx, state)?;
 
     // M194 (issue 109): Symbol.toStringTag on every host
     // prototype + singleton, once all constructors exist.

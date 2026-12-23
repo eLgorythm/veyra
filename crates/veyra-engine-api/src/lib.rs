@@ -825,6 +825,8 @@ pub struct Engine {
     /// M223: re-entrancy guard for the container-size feedback
     /// relayout (one extra style+layout pass, never a loop).
     container_feedback: bool,
+    /// M235: last host mouse position (movementX/Y delta).
+    last_mouse_pos: Option<(f64, f64)>,
     /// Owned HTTP client (real `HyperClient` with the `network`
     /// feature, `NullClient` without it or when client construction
     /// fails). Built once; every fetch blocks on its runtime.
@@ -1444,6 +1446,7 @@ impl Engine {
             compositor: None,
             compositor_dirty: false,
             container_feedback: false,
+            last_mouse_pos: None,
             http_client,
             resource_loaders: RefCell::new(HashMap::new()),
             loader_max_resources: 512,
@@ -6195,7 +6198,7 @@ impl Engine {
         buttons: i32,
         click_count: i32,
     ) {
-        self.dispatch_mouse_event_in_frame(None, kind, x, y, button, buttons, click_count);
+        self.dispatch_mouse_event_in_frame(None, kind, x, y, button, buttons, click_count, 0);
     }
 
     /// M184: mouse dispatch with an optional child-frame
@@ -6214,6 +6217,7 @@ impl Engine {
         button: i32,
         buttons: i32,
         click_count: i32,
+        modifiers: u32,
     ) {
         self.layout_before_js();
         let (target, frame, x, y) = match self.hit_in_frame(frame, x, y) {
@@ -6224,6 +6228,11 @@ impl Engine {
             MouseEventKind::Moved => 0,
             MouseEventKind::Pressed | MouseEventKind::Released => click_count.max(0),
         };
+        let (movement_x, movement_y) = match self.last_mouse_pos {
+            Some((lx, ly)) => (x - lx, y - ly),
+            None => (0.0, 0.0),
+        };
+        self.last_mouse_pos = Some((x, y));
         let init = MouseEventInit {
             bubbles: true,
             cancelable: true,
@@ -6235,6 +6244,9 @@ impl Engine {
             button,
             buttons: buttons.max(0) as u32,
             detail: detail as u32,
+            modifiers,
+            movement_x,
+            movement_y,
         };
         let dispatch = |engine: &mut Self, event_type: &str| {
             let init = init.clone();

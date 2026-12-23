@@ -383,6 +383,12 @@ pub struct MouseEventInit {
     pub button: i32,
     pub buttons: u32,
     pub detail: u32,
+    /// M235: CDP modifier mask (1=Alt, 2=Ctrl, 4=Meta,
+    /// 8=Shift) and movement delta from the previous host
+    /// mouse position.
+    pub modifiers: u32,
+    pub movement_x: f64,
+    pub movement_y: f64,
     pub bubbles: bool,
     pub cancelable: bool,
     pub composed: bool,
@@ -398,6 +404,9 @@ impl Default for MouseEventInit {
             button: 0,
             buttons: 0,
             detail: 0,
+            modifiers: 0,
+            movement_x: 0.0,
+            movement_y: 0.0,
             bubbles: true,
             cancelable: true,
             composed: true,
@@ -5664,6 +5673,12 @@ impl BoaRuntime {
         state.mouse_button = init.button;
         state.mouse_buttons = init.buttons;
         state.mouse_detail = init.detail as f64;
+        state.mouse_alt = init.modifiers & 1 != 0;
+        state.mouse_ctrl = init.modifiers & 2 != 0;
+        state.mouse_meta = init.modifiers & 4 != 0;
+        state.mouse_shift = init.modifiers & 8 != 0;
+        state.mouse_movement_x = init.movement_x;
+        state.mouse_movement_y = init.movement_y;
         let event_state = Rc::new(RefCell::new(state));
         let event_obj = wrap_event_with_proto(
             event_state.clone(),

@@ -80,6 +80,13 @@ fn current_offset(state: &Rc<RefCell<HostState>>, node: &NodeRef) -> (f32, f32) 
         .unwrap_or((0.0, 0.0))
 }
 
+/// The document scroll offset `(x, y)` (M235: `MouseEvent`
+/// pageX/pageY derivation).
+pub(crate) fn document_scroll(state: &Rc<RefCell<HostState>>) -> (f64, f64) {
+    let (x, y) = state.borrow().shared.borrow().scroll_maps.doc_offset.get();
+    (x as f64, y as f64)
+}
+
 /// The node's `ScrollInfo`, if it has one.
 fn scroll_info(state: &Rc<RefCell<HostState>>, node: &NodeRef) -> Option<ScrollInfo> {
     let ptr = Rc::as_ptr(node) as usize;
