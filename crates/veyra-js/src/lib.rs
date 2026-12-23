@@ -259,6 +259,14 @@ mod style_bindings;
 /// like `bindings`.
 #[cfg(feature = "js")]
 mod class_list_bindings;
+/// `HTMLElement.dataset` (M230): a live `DOMStringMap`-like
+/// object over `data-*` attributes (a `JsProxy` with six
+/// traps, M132 precedent). No `install_*` step — the
+/// `dataset` accessor is installed on the HTMLElement /
+/// SVGElement prototypes in `bindings.rs`, and the shared
+/// proto is created lazily on first access. Boa-only.
+#[cfg(feature = "js")]
+mod dataset_bindings;
 /// Live `NodeList` / `HTMLCollection` (M158): the DOM §4.2.10
 /// collections (a `JsProxy` with six traps, M132 precedent).
 /// No `install_*` step — the accessors are installed on the

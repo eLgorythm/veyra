@@ -3181,6 +3181,26 @@ fn build_html_element_proto(element_proto: &JsObject) -> Result<JsObject, JsErro
     ))
 }
 
+/// `HTMLElement.dataset` / `SVGElement.dataset` (M230): the
+/// live `DOMStringMap`-like proxy (one per element, cached
+/// in `__veyra_refs` — see `dataset_bindings::element_dataset`).
+/// Getter only: `dataset` is a readonly accessor in the IDL.
+/// Installed on the HTMLElement and SVGElement prototypes
+/// (both carry `dataset` in the standards), NOT on plain
+/// `Element`.
+fn install_dataset_accessor(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    let get = native_fn(ctx, "get dataset", 0, state, |this, _args, state, ctx| {
+        let node = this_node(this)?;
+        crate::dataset_bindings::element_dataset(state, &node, ctx)
+    });
+    define_accessor(proto, "dataset", Some(get), None, ctx)?;
+    Ok(())
+}
+
 /// One per-tag prototype (M54): chains to
 /// `HTMLElement.prototype` — except `video` / `audio`, which
 /// chain through the `HTMLMediaElement` prototype passed in
@@ -11086,6 +11106,7 @@ pub(crate) fn install_to_string_tags(
         ("__local_storage_proto", "Storage"),
         ("__session_storage_proto", "Storage"),
         ("__element_class_list_proto", "DOMTokenList"),
+        ("__element_dataset_proto", "DOMStringMap"),
         ("__element_style_proto", "CSSStyleDeclaration"),
         ("__url_proto", "URL"),
         ("__url_search_params_proto", "URLSearchParams"),
@@ -14184,6 +14205,15 @@ pub(crate) fn install_globals(
     );
     let svg_element_ctor =
         build_abstract_constructor(ctx, state, "SVGElement", &svg_element_proto)?;
+    // M230: `dataset` on HTMLElement + SVGElement protos,
+    // and the abstract `DOMStringMap` constructor wired to
+    // the shared dataset proto (`el.dataset instanceof
+    // DOMStringMap`).
+    install_dataset_accessor(&html_element_proto, ctx, state)?;
+    install_dataset_accessor(&svg_element_proto, ctx, state)?;
+    let dataset_proto = crate::dataset_bindings::dataset_proto(state, ctx);
+    let dom_string_map_ctor =
+        build_abstract_constructor(ctx, state, "DOMStringMap", &dataset_proto)?;
     let mut html_ctors: Vec<(String, JsFunction)> = Vec::new();
     // M147: the media proto FIRST — the video/audio protos
     // chain through it (`v instanceof HTMLMediaElement`), so
@@ -14752,6 +14782,9 @@ pub(crate) fn install_globals(
         .map_err(|e| boa_error_to_js(&e, None))?;
     global
         .set(js_string!("SVGElement"), svg_element_ctor, false, ctx)
+        .map_err(|e| boa_error_to_js(&e, None))?;
+    global
+        .set(js_string!("DOMStringMap"), dom_string_map_ctor, false, ctx)
         .map_err(|e| boa_error_to_js(&e, None))?;
     for (name, ctor) in html_ctors {
         global

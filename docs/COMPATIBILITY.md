@@ -252,3 +252,6 @@ showOpenFilePicker + FileSystemFileHandle + cancel event (save/dir pickers absen
 
 ## Since M229
 showSaveFilePicker/createWritable, showDirectoryPicker entries.
+
+## Since M230
+HTMLElement/SVGElement dataset live DOMStringMap.

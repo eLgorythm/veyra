@@ -1820,3 +1820,4 @@ sendiri.
 - M227 dialog completion DONE 2026-12-22 (gate READY).
 - M228 container completion DONE 2026-12-22 (gate READY).
 - M229 save/dir pickers DONE 2026-12-23 (gate READY).
+- M230 dataset/DOMStringMap DONE 2026-12-23 (gate READY).
