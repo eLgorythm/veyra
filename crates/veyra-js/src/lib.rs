@@ -274,6 +274,9 @@ mod media_query_bindings;
 /// input/select/option/button/img/anchor/details/template.
 #[cfg(feature = "js")]
 mod idl_reflect;
+/// Element/Node method batch + document.cookie (M233).
+#[cfg(feature = "js")]
+mod element_methods;
 /// Live `NodeList` / `HTMLCollection` (M158): the DOM §4.2.10
 /// collections (a `JsProxy` with six traps, M132 precedent).
 /// No `install_*` step — the accessors are installed on the
@@ -311,7 +314,7 @@ pub use import_map::ImportMap;
 pub use loader::{resolve_specifier, same_origin, ModuleFetchHook};
 pub use runtime::{
     AsyncFetchHook, AsyncFetchRequest, BoaRuntime, CallArgument, ConsoleEntry, ConsoleLevel,
-    FetchHook, WsCookieHook, FetchResult, HitTestHook,
+    FetchHook, WsCookieHook, DocumentCookieHook, FetchResult, HitTestHook,
     HistoryAction, ImageHook, ImageState, InputEventInit, JsError, JsObjectId, JsRuntime, JsValue,
     KeyEventKind, KeyboardEventInit, LayoutHook, MouseEventInit, ObjectProperty, ReadyState, SerializedValue,
     FrameEntry, FrameRegistry, ScrollHook, SelectedFile, StyleHook, SubmitAction, TouchEventInit, TouchPoint, AwaitedStart,

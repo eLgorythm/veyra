@@ -258,6 +258,14 @@ pub type HstsHook = Rc<dyn Fn(&str) -> bool>;
 /// WebSocket handshake: `(ws_url, document_url) -> Option<String>`.
 pub type WsCookieHook = Rc<dyn Fn(&str, Option<&str>) -> Option<String>>;
 
+/// M233: host hook for `document.cookie`:
+/// `(document_url, None)` reads the cookie string for that
+/// URL (non-HttpOnly, `""` when none); `(document_url,
+/// Some(value))` stores one cookie-string (the setter) and
+/// the return is ignored. Backed by the browser context's
+/// cookie jar in the engine.
+pub type DocumentCookieHook = Rc<dyn Fn(&str, Option<&str>) -> String>;
+
 pub type FetchHook = Rc<
     dyn Fn(
             &str,
@@ -1670,6 +1678,8 @@ pub struct SharedDocState {
     pub(crate) fetch_hook: Option<FetchHook>,
     /// M220 A200-M7: WebSocket handshake cookie hook.
     pub(crate) ws_cookie_hook: Option<WsCookieHook>,
+    /// M233: `document.cookie` host hook.
+    pub(crate) document_cookie_hook: Option<DocumentCookieHook>,
     /// M208 (A200-H11): async fetch/XHR hook
     /// (`BoaRuntime::set_async_fetch_hook`). `None` (or a
     /// `None` return per request) keeps the synchronous
@@ -2003,6 +2013,7 @@ impl Default for SharedDocState {
             mutation_generation: Rc::new(Cell::new(0)),
             fetch_hook: None,
             ws_cookie_hook: None,
+            document_cookie_hook: None,
             async_fetch_hook: None,
             keepalive_inflight_bytes: 0,
             module_fetch_hook: None,
@@ -3133,6 +3144,11 @@ impl BoaRuntime {
     /// Install the WebSocket cookie hook (M220 A200-M7).
     pub fn set_ws_cookie_hook(&mut self, hook: WsCookieHook) {
         self.state.borrow().shared.borrow_mut().ws_cookie_hook = Some(hook);
+    }
+
+    /// Install the `document.cookie` hook (M233).
+    pub fn set_document_cookie_hook(&mut self, hook: DocumentCookieHook) {
+        self.state.borrow().shared.borrow_mut().document_cookie_hook = Some(hook);
     }
 
     /// Install the async host hook for `fetch()` / XHR (M208

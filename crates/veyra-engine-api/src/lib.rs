@@ -2792,6 +2792,22 @@ impl Engine {
                     .cookie_header_for_ws(&ws_ctx_id, ws_url, doc_url)
             }));
         }
+        // M233: document.cookie over the same context jar.
+        {
+            let client = self.http_client.clone();
+            let cookie_ctx_id = ctx_id.clone();
+            runtime.set_document_cookie_hook(Rc::new(move |doc_url, set_value| {
+                match set_value {
+                    Some(value) => {
+                        client
+                            .borrow()
+                            .set_document_cookie(&cookie_ctx_id, doc_url, value);
+                        String::new()
+                    }
+                    None => client.borrow().document_cookie(&cookie_ctx_id, doc_url),
+                }
+            }));
+        }
         // M208 (A200-H11): the async fetch/XHR hook. Each
         // accepted request runs on its own thread over a
         // FORKED client (own tokio runtime + pool; cookie

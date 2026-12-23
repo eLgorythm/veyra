@@ -1080,6 +1080,14 @@ pub trait HttpClient: Send {
     /// Insert cookies into one context's jar by explicit fields
     /// (M42). Default: no-op.
     fn set_cookies_for_context(&mut self, _context: &str, _cookies: Vec<CookieInput>) {}
+    /// M233: `document.cookie` read for `url` in one
+    /// context (non-HttpOnly only). Default: empty.
+    fn document_cookie(&self, _context: &str, _url: &str) -> String {
+        String::new()
+    }
+    /// M233: `document.cookie` write of one cookie-string
+    /// for `url` in one context. Default: no-op.
+    fn set_document_cookie(&self, _context: &str, _url: &str, _value: &str) {}
     /// Empty one context's cookie jar (M42). Default: no-op.
     fn clear_cookies_for_context(&mut self, _context: &str) {}
     /// Delete cookies of one context matching ALL given filters
@@ -2805,6 +2813,22 @@ mod net {
             self.state.with_cookies(context, |j| {
                 j.header_for_ctx(&parsed, site_host.as_deref(), false, "GET")
             })
+        }
+
+        fn document_cookie(&self, context: &str, url: &str) -> String {
+            let Ok(parsed) = parse_http_url(url) else {
+                return String::new();
+            };
+            self.state
+                .with_cookies(context, |j| j.document_cookie(&parsed))
+        }
+
+        fn set_document_cookie(&self, context: &str, url: &str, value: &str) {
+            let Ok(parsed) = parse_http_url(url) else {
+                return;
+            };
+            self.state
+                .with_cookies(context, |j| j.store_document(value, &parsed));
         }
 
         fn set_cookies_for_context(&mut self, context: &str, cookies: Vec<CookieInput>) {

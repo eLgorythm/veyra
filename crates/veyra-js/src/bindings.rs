@@ -976,7 +976,7 @@ pub(crate) fn throw_dom_exception(
     }
 }
 
-fn dom_err(err: DomError) -> BoaError {
+pub(crate) fn dom_err(err: DomError) -> BoaError {
     type_error(format!("DOM operation failed: {err}"))
 }
 
@@ -1056,7 +1056,7 @@ pub(crate) fn js_bool(value: bool) -> BoaValue {
 /// A JS value as a DOM node, or `None` when it is not a node
 /// wrapper (M37: `MouseEventInit.relatedTarget` — a non-node
 /// value is ignored per spec, not an error).
-fn value_to_node(value: &BoaValue) -> Option<NodeRef> {
+pub(crate) fn value_to_node(value: &BoaValue) -> Option<NodeRef> {
     let obj = value.as_object()?;
     let data = obj.downcast_ref::<NodeData>()?;
     Some(data.node.clone())
@@ -2101,6 +2101,8 @@ pub(crate) fn install_parent_node_methods(
             Ok(BoaValue::undefined())
         });
     }
+    // M233: ParentNode.replaceChildren, same protos.
+    crate::element_methods::install_replace_children(proto, ctx, state);
 }
 
 fn build_node_proto(
@@ -2109,6 +2111,10 @@ fn build_node_proto(
 ) -> Result<JsObject, JsError> {
     let proto = JsObject::with_object_proto(ctx.intrinsics());
 
+    // M233: compareDocumentPosition/normalize/isEqualNode/
+    // isSameNode + ChildNode before/after/replaceWith.
+    crate::element_methods::install_node_methods(&proto, ctx, state);
+    crate::element_methods::install_child_node_methods(&proto, ctx, state);
     // M186: Node.cloneNode(deep) — attributes copied, listeners
     // and shadow root not cloned (veyra-dom clone_node).
     set_method(&proto, ctx, state, "cloneNode", 0, |this, args, state, ctx| {
@@ -5914,6 +5920,8 @@ fn build_element_proto(
 ) -> Result<JsObject, JsError> {
     let proto = JsObject::from_proto_and_data(Some(node_proto.clone()), ());
     install_parent_node_methods(&proto, ctx, state);
+    // M233: toggleAttribute/getAttributeNames/insertAdjacent*.
+    crate::element_methods::install_element_methods(&proto, ctx, state);
 
     set_method(&proto, ctx, state, "getAttribute", 1, |this, args, _state, ctx| {
         let node = this_node(this)?;
@@ -6678,6 +6686,8 @@ fn build_document_proto(
 ) -> Result<JsObject, JsError> {
     let proto = JsObject::from_proto_and_data(Some(node_proto.clone()), ());
     install_parent_node_methods(&proto, ctx, state);
+    // M233: document.cookie over the context jar.
+    crate::element_methods::install_document_cookie(&proto, ctx, state)?;
 
     // M179: `document.URL` / `documentURI` — per-document
     // (a contentDocument wrapper minted in the parent realm
@@ -11291,8 +11301,17 @@ fn build_node_constructor(
             ("DOCUMENT_TYPE_NODE", 10),
             ("DOCUMENT_FRAGMENT_NODE", 11),
             ("NOTATION_NODE", 12),
+            // M233: compareDocumentPosition bit constants,
+            // on the constructor and the prototype (spec).
+            ("DOCUMENT_POSITION_DISCONNECTED", 1),
+            ("DOCUMENT_POSITION_PRECEDING", 2),
+            ("DOCUMENT_POSITION_FOLLOWING", 4),
+            ("DOCUMENT_POSITION_CONTAINS", 8),
+            ("DOCUMENT_POSITION_CONTAINED_BY", 16),
+            ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32),
         ] {
             let _ = ctor_obj.set(js_string!(name), BoaValue::from(value), false, ctx);
+            let _ = node_proto.set(js_string!(name), BoaValue::from(value), false, ctx);
         }
     }
     Ok(ctor)

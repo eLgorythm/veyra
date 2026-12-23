@@ -99,7 +99,18 @@ impl Cookie {
             return false;
         }
         if self.secure && url.scheme != "https" {
-            return false;
+            // Potentially trustworthy loopback hosts receive
+            // Secure cookies over http (Chrome parity; M233
+            // document.cookie on http://127.0.0.1).
+            let host = url.host.to_ascii_lowercase();
+            let trustworthy = host == "localhost"
+                || host.ends_with(".localhost")
+                || host.starts_with("127.")
+                || host == "::1"
+                || host == "[::1]";
+            if !trustworthy {
+                return false;
+            }
         }
         let host = url.host.to_ascii_lowercase();
         if self.host_only {
@@ -263,6 +274,36 @@ impl CookieJar {
         let Some(cookie) = parse_set_cookie(set_cookie, request_url) else {
             return;
         };
+        self.store_parsed(cookie);
+    }
+
+    /// M233: `document.cookie` setter — same cookie-string
+    /// parsing as `Set-Cookie`, except an `HttpOnly`
+    /// attribute is ignored (script cannot create an
+    /// HttpOnly cookie).
+    pub fn store_document(&mut self, cookie_string: &str, request_url: &VeyraUrl) {
+        let Some(mut cookie) = parse_set_cookie(cookie_string, request_url) else {
+            return;
+        };
+        cookie.http_only = false;
+        self.store_parsed(cookie);
+    }
+
+    /// M233: `document.cookie` getter — the non-HttpOnly
+    /// cookies matching `url`, `name=value` joined with
+    /// `"; "`, empty string when none. Attributes are
+    /// never included.
+    pub fn document_cookie(&self, url: &VeyraUrl) -> String {
+        let now = SystemTime::now();
+        self.cookies
+            .iter()
+            .filter(|c| !c.http_only && c.matches(url, now))
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    fn store_parsed(&mut self, cookie: Cookie) {
         // Expired on arrival: remove any existing cookie of the same
         // name/domain/path instead of storing it.
         if cookie.is_expired(SystemTime::now()) {

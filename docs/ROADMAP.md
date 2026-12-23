@@ -1823,3 +1823,4 @@ sendiri.
 - M230 dataset/DOMStringMap DONE 2026-12-23 (gate READY).
 - M231 IDB lifecycle DONE 2026-12-23 (gate READY).
 - M232 flush/matchMedia/IDL DONE 2026-12-23 (gate READY).
+- M233 Element methods + cookie DONE 2026-12-23 (gate READY).

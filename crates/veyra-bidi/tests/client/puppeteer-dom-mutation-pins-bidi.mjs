@@ -46,8 +46,8 @@ try {
       const got = await page.evaluate(expr).catch((e) => 'driver-threw:' + e.message);
       record(name, { ok: got === want, detail: 'got=' + JSON.stringify(got) + ' want=' + JSON.stringify(want) });
     };
-    await ev("1 PIN replaceChildren absen", "(() => String(typeof document.createElement('div').replaceChildren))()", "undefined");
-    await ev("2 PIN before/after absen", "(() => { const el = document.createElement('div'); return [typeof el.before, typeof el.after].join('|'); })()", "undefined|undefined");
+    await ev("1 replaceChildren ada (M233)", "(() => String(typeof document.createElement('div').replaceChildren))()", "function");
+    await ev("2 before/after ada (M233)", "(() => { const el = document.createElement('div'); return [typeof el.before, typeof el.after].join('|'); })()", "function|function");
     await ev("3 PIN cloneNode options-object truthy = deep", "(() => { const o = document.createElement('div'); o.innerHTML = '<span>a</span>'; return o.cloneNode({ deep: true }).innerHTML; })()", "<span>a</span>");
     await ev("4 PIN dirty value form tidak ikut ter-clone", "(() => { const i = document.createElement('input'); i.value = 'dirty'; return JSON.stringify(i.cloneNode(true).value); })()", "\"\"");
     await ev("5 PIN dirty checked tidak ikut ter-clone", "(() => { const i = document.createElement('input'); i.type = 'checkbox'; i.checked = true; return String(i.cloneNode(true).checked); })()", "false");

@@ -261,3 +261,6 @@ IDB versionchange/blocked/close, error/abort bubbling.
 
 ## Since M232
 Synchronous layout flush, matchMedia, IDL reflection batch, offset*.
+
+## Since M233
+toggleAttribute/insertAdjacent*/before/after/replaceChildren, document.cookie on context jar.
