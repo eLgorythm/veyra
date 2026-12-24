@@ -1341,6 +1341,7 @@ pub(crate) fn sync_inline_handler(
                         capture: false,
                         once: false,
                         passive: false,
+                        abort_signal: None,
                     });
                 new_ref = Some(ref_id);
             }
@@ -1408,6 +1409,7 @@ fn sync_window_inline_handler(
                         capture: false,
                         once: false,
                         passive: false,
+                        abort_signal: None,
                     });
                 new_ref = Some(ref_id);
             }

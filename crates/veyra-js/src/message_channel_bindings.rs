@@ -449,6 +449,7 @@ fn set_port_on_handler(
                 capture: false,
                 once: false,
                 passive: false,
+                abort_signal: None,
             });
         borrowed.on_handlers.insert("message".to_string(), ref_id);
     }
@@ -526,7 +527,10 @@ fn build_port_proto(
             if JsFunction::from_object(callback.clone()).is_none() {
                 return Ok(BoaValue::undefined());
             }
-            let (capture, once, passive) = parse_listener_options(args.get(2), ctx)?;
+            let (capture, once, passive, abort_signal) = parse_listener_options(args.get(2), ctx)?;
+            if abort_signal.as_ref().is_some_and(|s| s.borrow().aborted) {
+                return Ok(BoaValue::undefined());
+            }
             let existing: Vec<ListenerEntry> = listeners
                 .borrow()
                 .listeners
@@ -558,6 +562,7 @@ fn build_port_proto(
                     capture,
                     once,
                     passive,
+                    abort_signal,
                 });
             Ok(BoaValue::undefined())
         },
@@ -575,7 +580,7 @@ fn build_port_proto(
             let Some(callback) = args.get(1).and_then(|v| v.as_object()) else {
                 return Ok(BoaValue::undefined());
             };
-            let (capture, _once, _passive) = parse_listener_options(args.get(2), ctx)?;
+            let (capture, _once, _passive, _abort_signal) = parse_listener_options(args.get(2), ctx)?;
             let candidates: Vec<ListenerEntry> = listeners
                 .borrow()
                 .listeners

@@ -110,6 +110,7 @@ fn et_add_listener(
     capture: bool,
     once: bool,
     passive: bool,
+    abort_signal: Option<Rc<RefCell<crate::runtime::AbortSignalState>>>,
     ctx: &mut Context,
 ) {
     let existing: Vec<ListenerEntry> = listeners
@@ -137,7 +138,7 @@ fn et_add_listener(
         .listeners
         .entry(event_type.to_string())
         .or_default()
-        .push(ListenerEntry { ref_id, capture, once, passive });
+        .push(ListenerEntry { ref_id, capture, once, passive, abort_signal });
 }
 
 fn et_remove_listener(
@@ -197,8 +198,11 @@ fn event_target_proto(ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> Resu
         let Some(callback) = args.get(1).and_then(|v| v.as_object()) else {
             return Ok(BoaValue::undefined());
         };
-        let (capture, once, passive) = parse_listener_options(args.get(2), ctx)?;
-        et_add_listener(state, &listeners, &event_type, &callback, capture, once, passive, ctx);
+        let (capture, once, passive, abort_signal) = parse_listener_options(args.get(2), ctx)?;
+        if abort_signal.as_ref().is_some_and(|s| s.borrow().aborted) {
+            return Ok(BoaValue::undefined());
+        }
+        et_add_listener(state, &listeners, &event_type, &callback, capture, once, passive, abort_signal, ctx);
         Ok(BoaValue::undefined())
     });
     set_method(&proto, ctx, state, "removeEventListener", 2, |this, args, state, ctx| {
@@ -207,7 +211,7 @@ fn event_target_proto(ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> Resu
         let Some(callback) = args.get(1).and_then(|v| v.as_object()) else {
             return Ok(BoaValue::undefined());
         };
-        let (capture, _once, _passive) = parse_listener_options(args.get(2), ctx)?;
+        let (capture, _once, _passive, _abort_signal) = parse_listener_options(args.get(2), ctx)?;
         et_remove_listener(state, &listeners, &event_type, &callback, capture, ctx);
         Ok(BoaValue::undefined())
     });

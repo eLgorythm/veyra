@@ -276,3 +276,6 @@ Live Range tracking (5 mutation hooks), Selection single-range, CharacterData/sp
 
 ## Since M237
 Constraint validation: ValidityState, checkValidity/reportValidity, invalid events, novalidate honored.
+
+## Since M238
+AbortSignal.timeout/any/abort, reason/throwIfAborted, addEventListener {signal} honored.

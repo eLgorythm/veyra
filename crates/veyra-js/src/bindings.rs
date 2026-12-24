@@ -1570,6 +1570,16 @@ pub(crate) fn call_listener_callback(
     this: &BoaValue,
     args: &[BoaValue],
 ) -> Result<BoaValue, (JsError, Option<BoaValue>)> {
+    // M238: a `{signal}` listener whose signal aborted is
+    // removed — never invoked (covers every dispatch path;
+    // node/window entries are also purged eagerly on abort).
+    if entry
+        .abort_signal
+        .as_ref()
+        .is_some_and(|signal| signal.borrow().aborted)
+    {
+        return Ok(BoaValue::undefined());
+    }
     if entry.passive {
         event_state.borrow_mut().passive_depth += 1;
     }
@@ -2104,12 +2114,20 @@ pub(crate) fn elements_by_classes(node: &NodeRef, classes: &[&str]) -> Vec<NodeR
 pub(crate) fn parse_listener_options(
     arg: Option<&BoaValue>,
     ctx: &mut Context,
-) -> Result<(bool, bool, bool), BoaError> {
+) -> Result<
+    (
+        bool,
+        bool,
+        bool,
+        Option<Rc<RefCell<crate::runtime::AbortSignalState>>>,
+    ),
+    BoaError,
+> {
     let Some(arg) = arg else {
-        return Ok((false, false, false));
+        return Ok((false, false, false, None));
     };
     if let Some(b) = arg.as_boolean() {
-        return Ok((b, false, false));
+        return Ok((b, false, false, None));
     }
     if let Some(obj) = arg.as_object() {
         let mut get = |name: &str| {
@@ -2117,9 +2135,24 @@ pub(crate) fn parse_listener_options(
                 .map(|v| v.to_boolean())
                 .unwrap_or(false)
         };
-        return Ok((get("capture"), get("once"), get("passive")));
+        let (capture, once, passive) = (get("capture"), get("once"), get("passive"));
+        // M238: `{signal}` — WebIDL `AbortSignal?`; a present
+        // non-signal value is a TypeError, null/undefined none.
+        let signal = match obj.get(JsString::from("signal"), ctx) {
+            Ok(v) if v.is_undefined() || v.is_null() => None,
+            Ok(v) => match crate::abort_bindings::signal_state_of(&v) {
+                Some(state) => Some(state),
+                None => {
+                    return Err(type_error(
+                        "addEventListener options.signal is not an AbortSignal",
+                    ))
+                }
+            },
+            Err(_) => None,
+        };
+        return Ok((capture, once, passive, signal));
     }
-    Ok((false, false, false))
+    Ok((false, false, false, None))
 }
 
 // ---------------------------------------------------------------------------
@@ -2408,7 +2441,10 @@ fn build_node_proto(
             if JsFunction::from_object(callback.clone()).is_none() {
                 return Ok(BoaValue::undefined());
             }
-            let (capture, once, passive) = parse_listener_options(args.get(2), ctx)?;
+            let (capture, once, passive, abort_signal) = parse_listener_options(args.get(2), ctx)?;
+            if abort_signal.as_ref().is_some_and(|s| s.borrow().aborted) {
+                return Ok(BoaValue::undefined());
+            }
             let ref_id = next_ref_id(state);
             store_in_refs(
                 state,
@@ -2427,6 +2463,7 @@ fn build_node_proto(
                     capture,
                     once,
                     passive,
+                    abort_signal,
                 });
             Ok(BoaValue::undefined())
         },
@@ -2443,7 +2480,7 @@ fn build_node_proto(
             let Some(callback) = args.get(1).and_then(|v| v.as_object()) else {
                 return Ok(BoaValue::undefined());
             };
-            let (capture, _once, _passive) = parse_listener_options(args.get(2), ctx)?;
+            let (capture, _once, _passive, _abort_signal) = parse_listener_options(args.get(2), ctx)?;
             let ptr = Rc::as_ptr(&node) as *const () as usize;
             // Snapshot the candidates first (no state borrow held
             // while comparing identities through `__veyra_refs`).
@@ -2547,6 +2584,7 @@ fn build_node_proto(
                     capture: false,
                     once: false,
                     passive: false,
+                    abort_signal: None,
                 });
             Ok(BoaValue::from(true))
         },
@@ -14295,6 +14333,7 @@ fn install_window_event_handlers(
                             capture: false,
                             once: false,
                             passive: false,
+                            abort_signal: None,
                         });
                     state
                         .borrow_mut()
@@ -14526,6 +14565,7 @@ fn install_event_handler_accessor(
                                 capture: false,
                                 once: false,
                                 passive: false,
+                                abort_signal: None,
                             });
                         state
                             .borrow_mut()
@@ -14567,6 +14607,7 @@ fn install_event_handler_accessor(
                             capture: false,
                             once: false,
                             passive: false,
+                            abort_signal: None,
                         });
                     state.borrow_mut().node_on_handlers.insert(key, ref_id);
                 }
@@ -15515,7 +15556,10 @@ pub(crate) fn install_globals(
             if JsFunction::from_object(callback.clone()).is_none() {
                 return Ok(BoaValue::undefined());
             }
-            let (capture, once, passive) = parse_listener_options(args.get(2), ctx)?;
+            let (capture, once, passive, abort_signal) = parse_listener_options(args.get(2), ctx)?;
+            if abort_signal.as_ref().is_some_and(|s| s.borrow().aborted) {
+                return Ok(BoaValue::undefined());
+            }
             // Deduplicate: same listener + type + capture already
             // registered (spec). The stored callbacks are compared
             // by object identity through `__veyra_refs`.
@@ -15555,6 +15599,7 @@ pub(crate) fn install_globals(
                     capture,
                     once,
                     passive,
+                    abort_signal,
                 });
             Ok(BoaValue::undefined())
         },
@@ -15570,7 +15615,7 @@ pub(crate) fn install_globals(
             let Some(callback) = args.get(1).and_then(|v| v.as_object()) else {
                 return Ok(BoaValue::undefined());
             };
-            let (capture, _once, _passive) = parse_listener_options(args.get(2), ctx)?;
+            let (capture, _once, _passive, _abort_signal) = parse_listener_options(args.get(2), ctx)?;
             // Snapshot the candidates first (no state borrow held
             // while comparing identities through `__veyra_refs`).
             let candidates: Vec<ListenerEntry> = state

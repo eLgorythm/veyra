@@ -1,4 +1,5 @@
-//! `AbortController` / `AbortSignal` (M83).
+//! `AbortController` / `AbortSignal` (M83; M238 statics +
+//! `{signal}` listener removal).
 //!
 //! Design (plan §2.4): per-signal state in
 //! `AbortSignalState { id, aborted, listeners, on_handlers }`
@@ -27,7 +28,6 @@
 //! synchronous fetch.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use boa_engine::{
@@ -37,24 +37,16 @@ use boa_engine::object::{builtins::JsFunction, FunctionObjectBuilder, ObjectInit
 use boa_engine::JsData;
 use boa_gc::{custom_trace, Finalize, Trace};
 
+use boa_engine::symbol::JsSymbol;
+
 use crate::bindings::{
     build_abstract_constructor, call_listener_callback, construct_dom_exception,
-    define_accessor, delete_from_refs, get_from_refs, js_bool, native_fn,
+    define_accessor, delete_from_refs, get_from_refs, js_bool, native_fn, native_fn_id,
     next_ref_id, parse_listener_options, set_method, store_in_refs, this_event_state,
     throw_dom_exception, type_error, wrap_event, EventState,
 };
-use crate::runtime::{boa_error_to_js, HostState, JsError, ListenerEntry};
-
-/// Mutable state of one `AbortSignal`. Plain Rust data only
-/// (the reason value lives in `__veyra_refs`), so the empty
-/// `Trace` impl is sound.
-#[derive(Debug, Default)]
-pub(crate) struct AbortSignalState {
-    pub id: u64,
-    pub aborted: bool,
-    pub listeners: HashMap<String, Vec<ListenerEntry>>,
-    pub on_handlers: HashMap<String, u64>,
-}
+use crate::runtime::{boa_error_to_js, HostState, JsError, ListenerEntry, Timer, TimerKind};
+pub(crate) use crate::runtime::AbortSignalState;
 
 /// JS projection of an `AbortSignal`.
 #[derive(Debug)]
@@ -198,6 +190,10 @@ pub(crate) fn fresh_signal(
         BoaValue::from(signal_obj.clone()),
         ctx,
     );
+    state
+        .borrow_mut()
+        .abort_signals
+        .insert(id, signal_state.clone());
     Ok((signal_obj, signal_state))
 }
 
@@ -212,6 +208,62 @@ pub(crate) fn fresh_signal(
 /// the CALLER's event object (used by `dispatchEvent` — the
 /// XHR pattern); the plain form creates a fresh `Event` (used
 /// by `abort()`).
+/// The DOM "signal abort" algorithm (M238 central form):
+/// set reason + aborted, purge `{signal}` listeners from the
+/// node/window maps, fire `abort`, then abort `any()`
+/// dependents with the same reason. Later calls are no-ops.
+pub(crate) fn abort_signal(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    signal: &Rc<RefCell<AbortSignalState>>,
+    reason: BoaValue,
+) {
+    let (id, dependents) = {
+        let mut borrowed = signal.borrow_mut();
+        if borrowed.aborted {
+            return;
+        }
+        borrowed.aborted = true;
+        (borrowed.id, std::mem::take(&mut borrowed.dependents))
+    };
+    store_in_refs(state, &format!("__abort_reason_{id}"), reason.clone(), ctx);
+    // Purge tagged listeners eagerly (dispatch also skips
+    // them, covering the per-object listener maps).
+    let mut purged: Vec<u64> = Vec::new();
+    {
+        let mut borrowed = state.borrow_mut();
+        let mut purge = |entries: &mut Vec<ListenerEntry>| {
+            entries.retain(|entry| {
+                let dead = entry
+                    .abort_signal
+                    .as_ref()
+                    .is_some_and(|s| s.borrow().id == id);
+                if dead {
+                    purged.push(entry.ref_id);
+                }
+                !dead
+            });
+        };
+        for entries in borrowed.listeners.values_mut() {
+            purge(entries);
+        }
+        for entries in borrowed.window_listeners.values_mut() {
+            purge(entries);
+        }
+    }
+    for ref_id in purged {
+        delete_from_refs(state, &format!("__cb_{ref_id}"), ctx);
+    }
+    if let Some(signal_obj) =
+        get_from_refs(state, &format!("__abort_signal_{id}"), ctx).and_then(|v| v.as_object())
+    {
+        dispatch_signal_event(ctx, state, &signal_obj, signal, "abort");
+    }
+    for dependent in dependents {
+        abort_signal(ctx, state, &dependent, reason.clone());
+    }
+}
+
 fn dispatch_signal_event_state(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
@@ -332,6 +384,7 @@ fn set_signal_on_handler(
             capture: false,
             once: false,
             passive: false,
+            abort_signal: None,
         });
 }
 
@@ -372,7 +425,10 @@ fn build_signal_proto(
             if JsFunction::from_object(callback.clone()).is_none() {
                 return Ok(BoaValue::undefined());
             }
-            let (capture, once, passive) = parse_listener_options(args.get(2), ctx)?;
+            let (capture, once, passive, abort_signal) = parse_listener_options(args.get(2), ctx)?;
+            if abort_signal.as_ref().is_some_and(|s| s.borrow().aborted) {
+                return Ok(BoaValue::undefined());
+            }
             let existing: Vec<ListenerEntry> = signal
                 .borrow()
                 .listeners
@@ -409,6 +465,7 @@ fn build_signal_proto(
                     capture,
                     once,
                     passive,
+                    abort_signal,
                 });
             Ok(BoaValue::undefined())
         },
@@ -426,7 +483,7 @@ fn build_signal_proto(
             let Some(callback) = args.get(1).and_then(|v| v.as_object()) else {
                 return Ok(BoaValue::undefined());
             };
-            let (capture, _once, _passive) = parse_listener_options(args.get(2), ctx)?;
+            let (capture, _once, _passive, _abort_signal) = parse_listener_options(args.get(2), ctx)?;
             let candidates: Vec<ListenerEntry> = signal
                 .borrow()
                 .listeners
@@ -548,23 +605,11 @@ fn build_controller_constructor(
 
     set_method(&proto, ctx, state, "abort", 1, |this, args, state, ctx| {
         let signal = this_controller(this)?;
-        if signal.borrow().aborted {
-            // Later `abort()` calls are no-ops (spec).
-            return Ok(BoaValue::undefined());
-        }
         let reason = match args.first() {
             Some(v) if !v.is_undefined() => v.clone(),
             _ => abort_error(ctx)?,
         };
-        let id = signal.borrow().id;
-        store_in_refs(state, &format!("__abort_reason_{id}"), reason, ctx);
-        signal.borrow_mut().aborted = true;
-        let Some(signal_obj) =
-            get_from_refs(state, &format!("__abort_signal_{id}"), ctx).and_then(|v| v.as_object())
-        else {
-            return Err(type_error("AbortSignal object not found"));
-        };
-        dispatch_signal_event(ctx, state, &signal_obj, &signal, "abort");
+        abort_signal(ctx, state, &signal, reason);
         Ok(BoaValue::undefined())
     });
 
@@ -577,23 +622,7 @@ fn build_controller_constructor(
     define_accessor(&proto, "signal", Some(get), None, ctx)?;
 
     let native = crate::bindings::make_native(state, |_this, _args, state, ctx| {
-        let id = next_ref_id(state);
-        let signal_state = Rc::new(RefCell::new(AbortSignalState {
-            id,
-            ..Default::default()
-        }));
-        // The default reason (an `AbortError`) is stored at
-        // construction, so `signal.reason` is stable before
-        // abort too.
-        let reason = abort_error(ctx)?;
-        store_in_refs(state, &format!("__abort_reason_{id}"), reason, ctx);
-        let signal_obj = make_signal_object(signal_state.clone(), ctx, state)?;
-        store_in_refs(
-            state,
-            &format!("__abort_signal_{id}"),
-            BoaValue::from(signal_obj),
-            ctx,
-        );
+        let (_signal_obj, signal_state) = fresh_signal(ctx, state)?;
         let Some(proto) = get_from_refs(state, "__abort_controller_proto", ctx)
             .and_then(|v| v.as_object())
         else {
@@ -636,8 +665,119 @@ pub(crate) fn install_abort_controller(
     );
     // `AbortSignal` is an abstract constructor (`new
     // AbortSignal()` throws — spec); instances come from
-    // `AbortController` only. The statics are Tier 2.
+    // `AbortController` or the M238 statics.
     let signal_ctor = build_abstract_constructor(ctx, state, "AbortSignal", &signal_proto)?;
+    if let Some(ctor_obj) = BoaValue::from(signal_ctor.clone()).as_object() {
+        set_method(&ctor_obj, ctx, state, "abort", 1, |_this, args, state, ctx| {
+            let (obj, signal) = fresh_signal(ctx, state)?;
+            let reason = match args.first() {
+                Some(v) if !v.is_undefined() => v.clone(),
+                _ => signal_reason(ctx, state, &signal),
+            };
+            abort_signal(ctx, state, &signal, reason);
+            Ok(BoaValue::from(obj))
+        });
+        set_method(&ctor_obj, ctx, state, "timeout", 1, |_this, args, state, ctx| {
+            let ms = match args.first() {
+                Some(v) => v.to_number(ctx)?,
+                None => return Err(type_error("AbortSignal.timeout requires milliseconds")),
+            };
+            // Same clamp as setTimeout (24 h); NaN/negative -> 0.
+            // Spec WebIDL unsigned-long-long wrap is not modeled.
+            let delay = std::time::Duration::from_millis(
+                if ms.is_nan() { 0.0 } else { ms }.clamp(0.0, 86_400_000.0) as u64,
+            );
+            let (obj, signal) = fresh_signal(ctx, state)?;
+            let signal_id = signal.borrow().id;
+            // Plain-u64 capture only (make_native invariant);
+            // the state is looked up in the registry at fire.
+            let callback = native_fn_id(
+                ctx,
+                "",
+                0,
+                state,
+                signal_id,
+                |_this, _args, state, signal_id, ctx| {
+                    let signal = state.borrow().abort_signals.get(&signal_id).cloned();
+                    if let Some(signal) = signal {
+                        let reason = construct_dom_exception(
+                            ctx,
+                            "TimeoutError",
+                            "The operation timed out",
+                        )?;
+                        abort_signal(ctx, state, &signal, reason);
+                    }
+                    Ok(BoaValue::undefined())
+                },
+            );
+            let ref_id = next_ref_id(state);
+            store_in_refs(state, &format!("__cb_{ref_id}"), BoaValue::from(callback), ctx);
+            let mut borrowed = state.borrow_mut();
+            let timer_id = borrowed.next_timer_id;
+            borrowed.next_timer_id += 1;
+            let due = borrowed.now + delay;
+            borrowed.timers.insert(
+                timer_id,
+                Timer {
+                    kind: TimerKind::Timeout,
+                    due,
+                    interval: delay,
+                    ref_id,
+                },
+            );
+            Ok(BoaValue::from(obj))
+        });
+        set_method(&ctor_obj, ctx, state, "any", 1, |_this, args, state, ctx| {
+            let Some(iterable) = args.first().and_then(|v| v.as_object()) else {
+                return Err(type_error("AbortSignal.any requires an iterable of AbortSignals"));
+            };
+            let iterator_fn = iterable
+                .get(JsSymbol::iterator(), ctx)?
+                .as_object()
+                .and_then(JsFunction::from_object)
+                .ok_or_else(|| type_error("AbortSignal.any requires an iterable of AbortSignals"))?;
+            let iterator = iterator_fn
+                .call(&BoaValue::from(iterable), &[], ctx)?
+                .as_object()
+                .ok_or_else(|| type_error("AbortSignal.any iterator is not an object"))?;
+            let next_fn = iterator
+                .get(js_string!("next"), ctx)?
+                .as_object()
+                .and_then(JsFunction::from_object)
+                .ok_or_else(|| type_error("AbortSignal.any iterator has no next()"))?;
+            let mut sources: Vec<Rc<RefCell<AbortSignalState>>> = Vec::new();
+            for _ in 0..10_000 {
+                let step = next_fn
+                    .call(&BoaValue::from(iterator.clone()), &[], ctx)?
+                    .as_object()
+                    .ok_or_else(|| type_error("AbortSignal.any iterator result is not an object"))?;
+                if step.get(js_string!("done"), ctx)?.to_boolean() {
+                    break;
+                }
+                let value = step.get(js_string!("value"), ctx)?;
+                match signal_state_of(&value) {
+                    Some(source) => sources.push(source),
+                    None => {
+                        return Err(type_error(
+                            "AbortSignal.any requires an iterable of AbortSignals",
+                        ))
+                    }
+                }
+            }
+            let (obj, signal) = fresh_signal(ctx, state)?;
+            // Already-aborted source (first in iteration order)
+            // aborts the dependent immediately with its reason.
+            if let Some(source) = sources.iter().find(|s| s.borrow().aborted) {
+                let reason = signal_reason(ctx, state, source);
+                abort_signal(ctx, state, &signal, reason);
+                return Ok(BoaValue::from(obj));
+            }
+            for source in &sources {
+                source.borrow_mut().dependents.push(signal.clone());
+            }
+            Ok(BoaValue::from(obj))
+        });
+    }
     ctx.global_object()
         .set(js_string!("AbortSignal"), signal_ctor, false, ctx)
         .map_err(|e| boa_error_to_js(&e, None))?;

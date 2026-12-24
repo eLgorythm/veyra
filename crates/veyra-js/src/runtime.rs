@@ -723,6 +723,22 @@ pub(crate) struct InlineHandlerState {
 /// Registration order is preserved in the `Vec`; the capture flag
 /// lives on the entry so the target phase can run listeners in
 /// registration order regardless of it.
+/// Mutable state of one `AbortSignal` (M83, moved here M238 so
+/// `ListenerEntry` can tag `{signal}` listeners in stub builds
+/// too). Plain Rust data only — the abort reason JS value lives
+/// in `__veyra_refs`, never here.
+#[cfg_attr(not(feature = "js"), allow(dead_code))]
+#[derive(Debug, Default)]
+pub(crate) struct AbortSignalState {
+    pub id: u64,
+    pub aborted: bool,
+    pub listeners: HashMap<String, Vec<ListenerEntry>>,
+    pub on_handlers: HashMap<String, u64>,
+    /// M238: `AbortSignal.any()` dependents aborted (same
+    /// reason) when this signal aborts.
+    pub dependents: Vec<Rc<RefCell<AbortSignalState>>>,
+}
+
 #[cfg_attr(not(feature = "js"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct ListenerEntry {
@@ -737,6 +753,10 @@ pub(crate) struct ListenerEntry {
     /// deliberate, not a leftover.
     #[allow(dead_code)]
     pub passive: bool,
+    /// M238: `{signal}` option — the listener is removed when
+    /// this signal aborts (skip at dispatch + purge of the
+    /// node/window maps on abort).
+    pub abort_signal: Option<Rc<RefCell<AbortSignalState>>>,
 }
 
 /// Editable value state of one `<input>` / `<textarea>` (M38),
@@ -2251,6 +2271,9 @@ pub(crate) struct HostState {
     /// registration order. Window is not a node, so it cannot use
     /// the (node pointer, type) key of `listeners`.
     pub window_listeners: HashMap<String, Vec<ListenerEntry>>,
+    /// M238: signal id → state, for `AbortSignal.timeout()`
+    /// timer callbacks (plain u64 capture) and abort purge.
+    pub abort_signals: HashMap<u64, Rc<RefCell<AbortSignalState>>>,
     /// `window.on*` handler ref ids (M57, generalized M101):
     /// event type → ref id of the current handler in
     /// `__veyra_refs`. The setter replaces the old entry in
@@ -2499,6 +2522,7 @@ impl HostState {
             wrapper_cache: HashMap::new(),
             listeners: HashMap::new(),
             window_listeners: HashMap::new(),
+            abort_signals: HashMap::new(),
             window_on_handlers: HashMap::new(),
             node_on_handlers: HashMap::new(),
             node_inline_handlers: HashMap::new(),

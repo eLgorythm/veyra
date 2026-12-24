@@ -87,6 +87,7 @@ fn add_listener(
     capture: bool,
     once: bool,
     passive: bool,
+    abort_signal: Option<Rc<RefCell<crate::runtime::AbortSignalState>>>,
     ctx: &mut Context,
 ) {
     let existing: Vec<ListenerEntry> = listeners
@@ -114,7 +115,7 @@ fn add_listener(
         .listeners
         .entry(event_type.to_string())
         .or_default()
-        .push(ListenerEntry { ref_id, capture, once, passive });
+        .push(ListenerEntry { ref_id, capture, once, passive, abort_signal });
 }
 
 fn remove_listener(
@@ -313,7 +314,7 @@ fn mql_proto(ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> Result<JsObje
                     .listeners
                     .entry("change".to_string())
                     .or_default()
-                    .push(ListenerEntry { ref_id, capture: false, once: false, passive: false });
+                    .push(ListenerEntry { ref_id, capture: false, once: false, passive: false, abort_signal: None });
                 listeners.borrow_mut().on_handlers.insert("change".to_string(), ref_id);
             }
         }
@@ -330,8 +331,11 @@ fn mql_proto(ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> Result<JsObje
         if JsFunction::from_object(callback.clone()).is_none() {
             return Ok(BoaValue::undefined());
         }
-        let (capture, once, passive) = parse_listener_options(args.get(2), ctx)?;
-        add_listener(state, &listeners, &event_type, &callback, capture, once, passive, ctx);
+        let (capture, once, passive, abort_signal) = parse_listener_options(args.get(2), ctx)?;
+        if abort_signal.as_ref().is_some_and(|s| s.borrow().aborted) {
+            return Ok(BoaValue::undefined());
+        }
+        add_listener(state, &listeners, &event_type, &callback, capture, once, passive, abort_signal, ctx);
         Ok(BoaValue::undefined())
     });
     set_method(&proto, ctx, state, "removeEventListener", 2, |this, args, state, ctx| {
@@ -340,7 +344,7 @@ fn mql_proto(ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> Result<JsObje
         let Some(callback) = args.get(1).and_then(|v| v.as_object()) else {
             return Ok(BoaValue::undefined());
         };
-        let (capture, _once, _passive) = parse_listener_options(args.get(2), ctx)?;
+        let (capture, _once, _passive, _abort_signal) = parse_listener_options(args.get(2), ctx)?;
         remove_listener(state, &listeners, &event_type, &callback, capture, ctx);
         Ok(BoaValue::undefined())
     });
@@ -353,7 +357,7 @@ fn mql_proto(ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> Result<JsObje
         if JsFunction::from_object(callback.clone()).is_none() {
             return Ok(BoaValue::undefined());
         }
-        add_listener(state, &listeners, "change", &callback, false, false, false, ctx);
+        add_listener(state, &listeners, "change", &callback, false, false, false, None, ctx);
         Ok(BoaValue::undefined())
     });
     set_method(&proto, ctx, state, "removeListener", 1, |this, args, state, ctx| {
