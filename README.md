@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M235 (2026-12-24).**
+> **Development status: work in progress, milestone M236 (2026-12-24).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -122,10 +122,10 @@ Compatibility numbers below are test results with provenance, not browser
 compatibility percentages. Test coverage, pass rates, spec compliance, and
 real-world site compatibility are different measurements.
 
-- Capability matrix: **221 tracked / 136 verified** (M235).
+- Capability matrix: **221 tracked / 136 verified** (M236).
 - JS compatibility suite: **149 + 149 + 6** checks green on CDP and BiDi
-  paths (M235).
-- Regression suite: **421/422** scripts (M235; two modern-site probes time
+  paths (M236).
+- Regression suite: **422/424** scripts (M236; two modern-site probes time
   out on Wikipedia — recorded, not hidden).
 - WPT html5lib tree-construction: **1344/1692 (79.4%)** at last measurement.
 - Unit/integration battery: **2099 / 2121 / 2099** (default / real-text /
@@ -188,6 +188,7 @@ raw protocol checks, and the JS compatibility suite.
 | M233 | 2026-12-23 | Element methods batch, document.cookie |
 | M234 | 2026-12-23 | navigator + window globals, console, performance |
 | M235 | 2026-12-24 | event constructors, MouseEvent modifiers |
+| M236 | 2026-12-24 | Selection/Range Tier 1: live-range tracking |
 
 ## Project Structure
 

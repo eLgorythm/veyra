@@ -5,6 +5,7 @@
 
 pub mod document;
 pub mod event;
+pub mod live_range;
 pub mod names;
 pub mod node;
 pub mod serialize;

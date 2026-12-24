@@ -256,16 +256,19 @@ fn selection_add_range_round_trip() {
 #[test]
 #[cfg(feature = "js")]
 fn selection_add_range_copies_boundaries() {
+    // M236: spec behaviour — addRange stores the caller's
+    // range itself (no copy); mutating it moves the
+    // selection, and getRangeAt identity is stable. (This
+    // test previously pinned the copying deviation.)
     let mut engine = Engine::new(Config::default());
     goto_data(&mut engine, PARA_HTML);
     assert!(eval_bool(
         &mut engine,
-        "(() => { const r = document.createRange(); r.selectNodeContents(document.getElementById('p')); window.getSelection().addRange(r); r.collapse(false); return window.getSelection().toString() === 'Hello world'; })()"
+        "(() => { const r = document.createRange(); r.selectNodeContents(document.getElementById('p')); window.getSelection().addRange(r); const identity = window.getSelection().getRangeAt(0) === r; r.collapse(false); return identity && window.getSelection().toString() === ''; })()"
     ));
-    // `getRangeAt` returns a FRESH Range each call.
     assert!(eval_bool(
         &mut engine,
-        "window.getSelection().getRangeAt(0) !== window.getSelection().getRangeAt(0)"
+        "window.getSelection().getRangeAt(0) === window.getSelection().getRangeAt(0)"
     ));
 }
 
@@ -622,10 +625,10 @@ fn select_node_doctype_throws() {
         &mut engine,
         "document.createRange().selectNode(document.firstChild)"
     )
-    .starts_with("threw:TypeError:"));
+    .starts_with("threw:DOMException:"));
     assert!(throws(
         &mut engine,
         "document.createRange().selectNodeContents(document.firstChild)"
     )
-    .starts_with("threw:TypeError:"));
+    .starts_with("threw:DOMException:"));
 }

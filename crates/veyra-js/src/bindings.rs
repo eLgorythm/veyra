@@ -1187,6 +1187,7 @@ pub(crate) fn ensure_input_state(
         selection_start: value.chars().count(),
         selection_end: value.chars().count(),
         anchor: value.chars().count(),
+        selection_direction: "none".to_string(),
         value_at_focus: value,
         // M66: checkedness defaults from the `checked`
         // attribute (meaningful only for checkbox/radio — see
@@ -1842,12 +1843,14 @@ fn wrap_node_list(
 // Shared helpers for the DOM bindings
 // ---------------------------------------------------------------------------
 
-/// Replace all children of `node` with nothing. (Direct field
-/// manipulation: the DOM tree ops have no "remove all" primitive.)
+/// Replace all children of `node` with nothing. M236: goes
+/// through `remove_child` so live-range pre-remove hooks run
+/// (innerHTML/textContent/innerText all funnel here); the
+/// caller still records ONE merged mutation record.
 fn clear_children(node: &NodeRef) {
-    let old = std::mem::take(&mut node.borrow_mut().children);
-    for child in old {
-        child.borrow_mut().parent = None;
+    let children = node.borrow().children.clone();
+    for child in children {
+        let _ = remove_child(node, &child);
     }
 }
 
@@ -1863,6 +1866,12 @@ fn set_text_content(
     ctx: &mut Context,
 ) {
     if matches!(node.borrow().kind, NodeKind::Document) {
+        return;
+    }
+    // M236: character-data textContent sets the data itself
+    // (spec) through the replace-data path.
+    if matches!(node.borrow().kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
+        set_character_data(node, value, state, ctx);
         return;
     }
     let old_children = node.borrow().children.clone();
@@ -1959,6 +1968,13 @@ fn set_character_data(
         return;
     };
     if old != value {
+        // M236 replace-data live-range step (whole-value).
+        veyra_dom::live_range::on_replace_data(
+            node,
+            0,
+            veyra_dom::live_range::utf16_len(&old),
+            veyra_dom::live_range::utf16_len(value),
+        );
         if let NodeKind::Text(data) | NodeKind::Comment(data) = &mut node.borrow_mut().kind {
             *data = value.to_string();
         }
@@ -1971,6 +1987,64 @@ fn set_character_data(
                 old_value: Some(old),
             },
         );
+    }
+}
+
+
+/// M236 CharacterData core: replace `count` UTF-16 units at
+/// `offset` with `data` (DOM "replace data"): hook first,
+/// then write, then one characterData record. Offset past
+/// the end is `IndexSizeError`; count clamps.
+fn replace_data_range(
+    node: &NodeRef,
+    offset: usize,
+    count: usize,
+    data: &str,
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+) -> Result<(), BoaError> {
+    let old = match &node.borrow().kind {
+        NodeKind::Text(d) | NodeKind::Comment(d) => d.clone(),
+        _ => return Err(type_error("CharacterData method on a non-character-data node")),
+    };
+    let len = veyra_dom::live_range::utf16_len(&old);
+    if offset > len {
+        return Err(throw_dom_exception(ctx, "IndexSizeError", "offset out of range"));
+    }
+    let count = count.min(len - offset);
+    let new_value = format!(
+        "{}{}{}",
+        veyra_dom::live_range::slice_utf16(&old, 0, offset),
+        data,
+        veyra_dom::live_range::slice_utf16(&old, offset + count, usize::MAX)
+    );
+    veyra_dom::live_range::on_replace_data(
+        node,
+        offset,
+        count,
+        veyra_dom::live_range::utf16_len(data),
+    );
+    if let NodeKind::Text(d) | NodeKind::Comment(d) = &mut node.borrow_mut().kind {
+        *d = new_value;
+    }
+    mark_mutated(state);
+    record_dom_mutation(
+        state,
+        ctx,
+        MutationEvent::CharacterData {
+            target: node.clone(),
+            old_value: Some(old),
+        },
+    );
+    Ok(())
+}
+
+fn char_data_arg_offset(args: &[BoaValue], i: usize) -> usize {
+    let v = args.get(i).and_then(|v| v.as_number()).unwrap_or(0.0);
+    if v.is_nan() || v < 0.0 {
+        if v < 0.0 { usize::MAX } else { 0 }
+    } else {
+        v as usize
     }
 }
 
@@ -2892,6 +2966,122 @@ fn build_node_proto(
     });
     define_accessor(&proto, "nodeValue", Some(get), Some(set), ctx)?;
 
+    // M236 CharacterData methods (were absent): length,
+    // substringData/appendData/insertData/deleteData/
+    // replaceData on text+comment, splitText on text. All
+    // offsets UTF-16; mutations run the replace-data /
+    // split live-range hooks.
+    let get = native_fn(ctx, "get length", 0, state, |this, _args, _state, _ctx| {
+        let node = this_node(this)?;
+        let borrowed = node.borrow();
+        match &borrowed.kind {
+            NodeKind::Text(data) | NodeKind::Comment(data) => {
+                Ok(BoaValue::from(veyra_dom::live_range::utf16_len(data) as f64))
+            }
+            _ => Ok(BoaValue::undefined()),
+        }
+    });
+    define_accessor(&proto, "length", Some(get), None, ctx)?;
+    set_method(&proto, ctx, state, "substringData", 2, |this, args, _state, ctx| {
+        let node = this_node(this)?;
+        let data = match &node.borrow().kind {
+            NodeKind::Text(d) | NodeKind::Comment(d) => d.clone(),
+            _ => return Err(type_error("substringData on a non-character-data node")),
+        };
+        let offset = char_data_arg_offset(args, 0);
+        if offset > veyra_dom::live_range::utf16_len(&data) {
+            return Err(throw_dom_exception(ctx, "IndexSizeError", "offset out of range"));
+        }
+        let count = char_data_arg_offset(args, 1);
+        Ok(js_str(&veyra_dom::live_range::slice_utf16(
+            &data,
+            offset,
+            offset.saturating_add(count),
+        )))
+    });
+    set_method(&proto, ctx, state, "appendData", 1, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let data = arg_string(args, 0, ctx)?;
+        let len = match &node.borrow().kind {
+            NodeKind::Text(d) | NodeKind::Comment(d) => veyra_dom::live_range::utf16_len(d),
+            _ => return Err(type_error("appendData on a non-character-data node")),
+        };
+        replace_data_range(&node, len, 0, &data, state, ctx)?;
+        Ok(BoaValue::undefined())
+    });
+    set_method(&proto, ctx, state, "insertData", 2, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let offset = char_data_arg_offset(args, 0);
+        let data = arg_string(args, 1, ctx)?;
+        replace_data_range(&node, offset, 0, &data, state, ctx)?;
+        Ok(BoaValue::undefined())
+    });
+    set_method(&proto, ctx, state, "deleteData", 2, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let offset = char_data_arg_offset(args, 0);
+        let count = char_data_arg_offset(args, 1);
+        replace_data_range(&node, offset, count, "", state, ctx)?;
+        Ok(BoaValue::undefined())
+    });
+    set_method(&proto, ctx, state, "replaceData", 3, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let offset = char_data_arg_offset(args, 0);
+        let count = char_data_arg_offset(args, 1);
+        let data = arg_string(args, 2, ctx)?;
+        replace_data_range(&node, offset, count, &data, state, ctx)?;
+        Ok(BoaValue::undefined())
+    });
+    set_method(&proto, ctx, state, "splitText", 1, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let data = match &node.borrow().kind {
+            NodeKind::Text(d) => d.clone(),
+            _ => return Err(type_error("splitText on a non-text node")),
+        };
+        let offset = char_data_arg_offset(args, 0);
+        let len = veyra_dom::live_range::utf16_len(&data);
+        if offset > len {
+            return Err(throw_dom_exception(ctx, "IndexSizeError", "offset out of range"));
+        }
+        let tail = veyra_dom::live_range::slice_utf16(&data, offset, usize::MAX);
+        let head = veyra_dom::live_range::slice_utf16(&data, 0, offset);
+        let new_node = Node::text(&tail);
+        // Split hook first (parent boundary at index+1 shifts
+        // once), tail insertion suppressed so it does not
+        // shift again.
+        veyra_dom::live_range::on_split(&node, offset, &new_node);
+        if let NodeKind::Text(d) = &mut node.borrow_mut().kind {
+            *d = head;
+        }
+        if let Some(parent) = parent_node(&node) {
+            let next = next_sibling(&node);
+            {
+                let _guard = veyra_dom::live_range::suppress();
+                let _ = insert_before(&parent, new_node.clone(), next.as_ref());
+            }
+            record_dom_mutation(
+                state,
+                ctx,
+                MutationEvent::ChildList {
+                    target: parent,
+                    added: vec![new_node.clone()],
+                    removed: Vec::new(),
+                    previous_sibling: Some(node.clone()),
+                    next_sibling: next,
+                },
+            );
+        }
+        mark_mutated(state);
+        record_dom_mutation(
+            state,
+            ctx,
+            MutationEvent::CharacterData {
+                target: node.clone(),
+                old_value: Some(data),
+            },
+        );
+        Ok(BoaValue::from(wrap_node(&new_node, ctx, state)))
+    });
+
     // Traversal accessors (M29): first/last child, siblings,
     // owner document. All return `null` at the edges, and wrapper
     // identity is preserved through `wrap_node` (`firstChild ===
@@ -3162,6 +3352,7 @@ const HTML_ELEMENT_TABLE: &[(&str, &[&str])] = &[
     ("HTMLTemplateElement", &["template"]),
     ("HTMLDivElement", &["div"]),
     ("HTMLFormElement", &["form"]),
+    ("HTMLFieldSetElement", &["fieldset"]),
     ("HTMLHeadingElement", &["h1", "h2", "h3", "h4", "h5", "h6"]),
     ("HTMLHeadElement", &["head"]),
     ("HTMLHtmlElement", &["html"]),
@@ -3276,7 +3467,12 @@ fn build_html_tag_proto(
             crate::idl_reflect::install_form_owner(&proto, ctx, state)?;
             // M154: `.labels` (a hidden input reads `undefined` —
             // the getter guards on the type, plan §3.1 shape (b)).
-            install_labels_accessor(&proto, ctx, state)?
+            install_labels_accessor(&proto, ctx, state)?;
+            // M237: constraint validation members.
+            crate::validation::install_validation_members(&proto, ctx, state)?;
+            if ctor == "HTMLInputElement" {
+                crate::validation::install_form_no_validate(&proto, ctx, state)?;
+            }
         }
         "HTMLImageElement" => {
             install_image_members(&proto, ctx, state)?;
@@ -3317,11 +3513,19 @@ fn build_html_tag_proto(
             crate::idl_reflect::install_select_reflect(&proto, ctx, state)?;
             crate::idl_reflect::install_form_owner(&proto, ctx, state)?;
             // M154: `.labels`.
-            install_labels_accessor(&proto, ctx, state)?
+            install_labels_accessor(&proto, ctx, state)?;
+            crate::validation::install_validation_members(&proto, ctx, state)?;
         }
         "HTMLButtonElement" => {
             crate::idl_reflect::install_button_reflect(&proto, ctx, state)?;
-            install_labels_accessor(&proto, ctx, state)?
+            install_labels_accessor(&proto, ctx, state)?;
+            crate::validation::install_validation_members(&proto, ctx, state)?;
+            crate::validation::install_form_no_validate(&proto, ctx, state)?;
+        }
+        "HTMLFieldSetElement" => {
+            crate::validation::install_validation_members(&proto, ctx, state)?;
+            crate::validation::install_fieldset_members(&proto, ctx, state)?;
+            crate::idl_reflect::install_form_owner(&proto, ctx, state)?;
         }
         "HTMLMeterElement" => {
             // M159: the six `double` IDL attributes.
@@ -3331,7 +3535,9 @@ fn build_html_tag_proto(
         "HTMLOutputElement" => {
             // M159: `value` / `defaultValue` / `type`.
             install_output_members(&proto, ctx, state)?;
-            install_labels_accessor(&proto, ctx, state)?
+            install_labels_accessor(&proto, ctx, state)?;
+            crate::validation::install_validation_members(&proto, ctx, state)?;
+            crate::idl_reflect::install_form_owner(&proto, ctx, state)?;
         }
         "HTMLProgressElement" => {
             // M159: `value` / `max` / `position`.
@@ -3670,6 +3876,25 @@ fn install_link_members(
     Ok(())
 }
 
+/// M236: InputState positions are char indices internally;
+/// the JS surface is UTF-16 code units (HTML Standard).
+/// Mid-surrogate UTF-16 offsets round DOWN to the astral
+/// char's start (documented deviation — Chrome allows a
+/// caret between surrogates).
+pub(crate) fn char_to_utf16(value: &str, char_index: usize) -> usize {
+    value.chars().take(char_index).map(|c| c.len_utf16()).sum()
+}
+pub(crate) fn utf16_to_char(value: &str, utf16_index: usize) -> usize {
+    let mut units = 0;
+    for (i, c) in value.chars().enumerate() {
+        if units + c.len_utf16() > utf16_index {
+            return i;
+        }
+        units += c.len_utf16();
+    }
+    value.chars().count()
+}
+
 /// Install the input value model on an `<input>` / `<textarea>` prototype (M54).
 /// Moved verbatim out of the shared `element_proto` (M38 code): the accessors
 /// still guard with `is_input_or_textarea` (harmless — the protos only ever
@@ -3700,7 +3925,9 @@ fn install_input_members(
         s.selection_start = 0;
         s.selection_end = len;
         s.anchor = 0;
+        s.selection_direction = "forward".to_string();
         set_input_state(&node, state, s);
+        crate::selection::queue_selectionchange(state);
         Ok(BoaValue::undefined())
     });
     set_method(
@@ -3717,22 +3944,35 @@ fn install_input_members(
                 ));
             }
             let mut s = ensure_input_state(&node, state);
-            let len = s.value.chars().count();
-            let clamp = |v: f64| -> usize {
-                if v.is_nan() {
+            // M236: arguments are UTF-16 units.
+            let conv = |v: f64| -> usize {
+                if v.is_nan() || v < 0.0 {
                     0
                 } else {
-                    (v as usize).min(len)
+                    utf16_to_char(&s.value, v as usize)
                 }
             };
-            let start = clamp(args.first().and_then(|v| v.as_number()).unwrap_or(0.0));
-            let end = clamp(args.get(1).and_then(|v| v.as_number()).unwrap_or(0.0));
+            let start = conv(args.first().and_then(|v| v.as_number()).unwrap_or(0.0));
+            let end = conv(args.get(1).and_then(|v| v.as_number()).unwrap_or(0.0));
             // Spec: start > end → both collapse to end.
             let (start, end) = if start > end { (end, end) } else { (start, end) };
             s.selection_start = start;
             s.selection_end = end;
-            s.anchor = end;
+            // Direction: "backward" anchors at end (focus at
+            // start); anything else anchors at start.
+            let direction = args
+                .get(2)
+                .and_then(|v| v.as_string())
+                .map(|v| v.to_std_string_escaped())
+                .unwrap_or_default();
+            s.anchor = if direction == "backward" { end } else { start };
+            s.selection_direction = match direction.as_str() {
+                "backward" => "backward".to_string(),
+                "forward" => "forward".to_string(),
+                _ => "none".to_string(),
+            };
             set_input_state(&node, state, s);
+            crate::selection::queue_selectionchange(state);
             Ok(BoaValue::undefined())
         },
     );
@@ -4021,9 +4261,8 @@ fn install_input_members(
         if !is_input_or_textarea(&node) {
             return Ok(BoaValue::undefined());
         }
-        Ok(BoaValue::from(
-            ensure_input_state(&node, state).selection_start as f64,
-        ))
+        let s = ensure_input_state(&node, state);
+        Ok(BoaValue::from(char_to_utf16(&s.value, s.selection_start) as f64))
     });
     let set = native_fn(ctx, "set selectionStart", 1, state, |this, args, state, _ctx| {
         let node = this_node(this)?;
@@ -4031,8 +4270,8 @@ fn install_input_members(
             return Ok(BoaValue::undefined());
         }
         let mut s = ensure_input_state(&node, state);
-        let len = s.value.chars().count();
-        let v = (args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as usize).min(len);
+        let raw = args.first().and_then(|v| v.as_number()).unwrap_or(0.0);
+        let v = if raw.is_nan() || raw < 0.0 { 0 } else { utf16_to_char(&s.value, raw as usize) };
         s.selection_start = v;
         // Spec: start > end → both collapse to the new start.
         if s.selection_start > s.selection_end {
@@ -4040,6 +4279,7 @@ fn install_input_members(
         }
         s.anchor = s.selection_end;
         set_input_state(&node, state, s);
+        crate::selection::queue_selectionchange(state);
         Ok(BoaValue::undefined())
     });
     define_accessor(&proto, "selectionStart", Some(get), Some(set), ctx)?;
@@ -4049,9 +4289,8 @@ fn install_input_members(
         if !is_input_or_textarea(&node) {
             return Ok(BoaValue::undefined());
         }
-        Ok(BoaValue::from(
-            ensure_input_state(&node, state).selection_end as f64,
-        ))
+        let s = ensure_input_state(&node, state);
+        Ok(BoaValue::from(char_to_utf16(&s.value, s.selection_end) as f64))
     });
     let set = native_fn(ctx, "set selectionEnd", 1, state, |this, args, state, _ctx| {
         let node = this_node(this)?;
@@ -4059,8 +4298,8 @@ fn install_input_members(
             return Ok(BoaValue::undefined());
         }
         let mut s = ensure_input_state(&node, state);
-        let len = s.value.chars().count();
-        let v = (args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as usize).min(len);
+        let raw = args.first().and_then(|v| v.as_number()).unwrap_or(0.0);
+        let v = if raw.is_nan() || raw < 0.0 { 0 } else { utf16_to_char(&s.value, raw as usize) };
         s.selection_end = v;
         // Spec: end < start → both collapse to the new end.
         if s.selection_end < s.selection_start {
@@ -4068,9 +4307,44 @@ fn install_input_members(
         }
         s.anchor = s.selection_end;
         set_input_state(&node, state, s);
+        crate::selection::queue_selectionchange(state);
         Ok(BoaValue::undefined())
     });
     define_accessor(&proto, "selectionEnd", Some(get), Some(set), ctx)?;
+
+    // M236 `selectionDirection` (HTML Standard).
+    let get = native_fn(ctx, "get selectionDirection", 0, state, |this, _args, state, _ctx| {
+        let node = this_node(this)?;
+        if !is_input_or_textarea(&node) {
+            return Ok(BoaValue::undefined());
+        }
+        Ok(js_str(&ensure_input_state(&node, state).selection_direction))
+    });
+    let set = native_fn(ctx, "set selectionDirection", 1, state, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        if !is_input_or_textarea(&node) {
+            return Ok(BoaValue::undefined());
+        }
+        let value = arg_string(args, 0, ctx)?;
+        let mut s = ensure_input_state(&node, state);
+        match value.as_str() {
+            "backward" => {
+                s.selection_direction = value;
+                s.anchor = s.selection_end;
+            }
+            "forward" => {
+                s.selection_direction = value;
+                s.anchor = s.selection_start;
+            }
+            "none" => {
+                s.selection_direction = value;
+            }
+            _ => {}
+        }
+        set_input_state(&node, state, s);
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(&proto, "selectionDirection", Some(get), Some(set), ctx)?;
 
     // M162: `input.name` / `input.placeholder` — `[Reflect]`
     // (WHATWG `input.html` §4.10.5): getter = the attribute
@@ -4311,6 +4585,9 @@ fn install_form_members(
         ))
     });
     define_accessor(proto, "length", Some(get), None, ctx)?;
+
+    // M237: form checkValidity/reportValidity/noValidate.
+    crate::validation::install_form_validation_members(proto, ctx, state)?;
 
     Ok(())
 }
@@ -15060,6 +15337,11 @@ pub(crate) fn install_globals(
         .map_err(|e| boa_error_to_js(&e, None))?;
     global
         .set(js_string!("DOMStringMap"), dom_string_map_ctor, false, ctx)
+        .map_err(|e| boa_error_to_js(&e, None))?;
+    // M237: `ValidityState` abstract constructor.
+    let validity_state_ctor = crate::validation::validity_state_ctor(ctx, state)?;
+    global
+        .set(js_string!("ValidityState"), validity_state_ctor, false, ctx)
         .map_err(|e| boa_error_to_js(&e, None))?;
     for (name, ctor) in html_ctors {
         global

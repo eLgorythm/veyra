@@ -449,10 +449,13 @@ pub(crate) fn install_option_reflect(
     let set = native_fn(ctx, "set text", 1, state, |this, args, state, ctx| {
         let node = this_node(this)?;
         let value = arg_string(args, 0, ctx)?;
-        node.borrow_mut().children.clear();
+        // M236: through the primitives for live-range hooks.
+        let children = node.borrow().children.clone();
+        for child in children {
+            let _ = veyra_dom::remove_child(&node, &child);
+        }
         let text = veyra_dom::Node::text(&value);
-        node.borrow_mut().children.push(text.clone());
-        text.borrow_mut().parent = Some(Rc::downgrade(&node));
+        let _ = veyra_dom::append_child(&node, text);
         mark_mutated(state);
         Ok(BoaValue::undefined())
     });
@@ -596,10 +599,13 @@ pub(crate) fn install_anchor_url_parts(
     let set = native_fn(ctx, "set text", 1, state, |this, args, state, ctx| {
         let node = this_node(this)?;
         let value = arg_string(args, 0, ctx)?;
-        node.borrow_mut().children.clear();
+        // M236: through the primitives for live-range hooks.
+        let children = node.borrow().children.clone();
+        for child in children {
+            let _ = veyra_dom::remove_child(&node, &child);
+        }
         let text = veyra_dom::Node::text(&value);
-        node.borrow_mut().children.push(text.clone());
-        text.borrow_mut().parent = Some(Rc::downgrade(&node));
+        let _ = veyra_dom::append_child(&node, text);
         mark_mutated(state);
         Ok(BoaValue::undefined())
     });
@@ -638,8 +644,7 @@ pub(crate) fn install_template_reflect(
         let fragment = veyra_dom::Node::document_fragment();
         for child in node.borrow().children.clone() {
             let clone = veyra_dom::clone_node(&child, true);
-            fragment.borrow_mut().children.push(clone.clone());
-            clone.borrow_mut().parent = Some(Rc::downgrade(&fragment));
+            let _ = veyra_dom::append_child(&fragment, clone);
         }
         let wrapped = wrap_node(&fragment, ctx, state);
         crate::bindings::store_in_refs(state, &key, BoaValue::from(wrapped.clone()), ctx);

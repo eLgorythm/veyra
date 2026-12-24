@@ -270,3 +270,6 @@ navigator identity/language/hardware, sendBeacon, storage/permissions/locks, win
 
 ## Since M235
 17 event constructors, MouseEvent modifiers/movement/offset/page, on* handlers 118.
+
+## Since M236
+Live Range tracking (5 mutation hooks), Selection single-range, CharacterData/splitText, text-control selection UTF-16.

@@ -771,6 +771,18 @@ fn is_ancestor(possible_ancestor: &NodeRef, node: &NodeRef) -> bool {
 /// Detach `child` from its current parent, if any.
 pub fn detach(child: &NodeRef) {
     if let Some(parent) = parent_node(child) {
+        // M236: pre-remove live-range step (move = remove +
+        // insert; boundaries inside the moved subtree relocate
+        // to the removal point per DOM "remove", then the
+        // insert step shifts parent boundaries).
+        if let Some(index) = parent
+            .borrow()
+            .children
+            .iter()
+            .position(|c| Rc::ptr_eq(c, child))
+        {
+            crate::live_range::on_pre_remove(&parent, index, child);
+        }
         let mut parent = parent.borrow_mut();
         parent.children.retain(|c| !Rc::ptr_eq(c, child));
     }
@@ -825,6 +837,7 @@ pub fn append_child(parent: &NodeRef, child: NodeRef) -> Result<(), DomError> {
     }
     detach(&child);
     child.borrow_mut().parent = Some(Rc::downgrade(parent));
+    crate::live_range::on_insert(parent, parent.borrow().children.len(), 1);
     parent.borrow_mut().children.push(child);
     Ok(())
 }
@@ -875,6 +888,7 @@ pub fn insert_before(
         .iter()
         .position(|c| Rc::ptr_eq(c, reference))
         .unwrap_or(index.min(parent.borrow().children.len()));
+    crate::live_range::on_insert(parent, index, 1);
     parent.borrow_mut().children.insert(index, child);
     Ok(())
 }
@@ -887,6 +901,7 @@ pub fn remove_child(parent: &NodeRef, child: &NodeRef) -> Result<NodeRef, DomErr
         .iter()
         .position(|c| Rc::ptr_eq(c, child))
         .ok_or(DomError::NotAChild)?;
+    crate::live_range::on_pre_remove(parent, index, child);
     let removed = parent.borrow_mut().children.remove(index);
     removed.borrow_mut().parent = None;
     Ok(removed)

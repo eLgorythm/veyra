@@ -788,6 +788,9 @@ pub(crate) struct InputState {
     pub selection_start: usize,
     pub selection_end: usize,
     pub anchor: usize,
+    /// M236: `selectionDirection` ("none"/"forward"/
+    /// "backward", HTML Standard text-control selection).
+    pub selection_direction: String,
     pub value_at_focus: String,
     /// Selected files (M195): only meaningful for
     /// `type=file`; every other type reads `files === null`
@@ -939,6 +942,11 @@ fn extend_to(state: &mut InputState, focus: usize) {
     let focus = focus.min(state.value.chars().count());
     state.selection_start = state.anchor.min(focus);
     state.selection_end = state.anchor.max(focus);
+    state.selection_direction = if focus < state.anchor {
+        "backward".to_string()
+    } else {
+        "forward".to_string()
+    };
 }
 
 /// Char index of the start of `caret`'s line.
@@ -1662,6 +1670,10 @@ pub struct SharedDocState {
     /// `OutputState`, lazily created on first access
     /// (bindings.rs `ensure_output_state`).
     pub(crate) output_state: HashMap<usize, OutputState>,
+    /// M237: custom validity messages (`setCustomValidity`),
+    /// node pointer → message (absent = ""). Shared across
+    /// the tab's realms like `input_state`.
+    pub(crate) custom_validity: HashMap<usize, String>,
     /// Clipboard store (M147): the per-browser-context
     /// in-memory text, installed by the engine
     /// (`BoaRuntime::set_clipboard_store`) into every fresh
@@ -1822,9 +1834,13 @@ pub struct SharedDocState {
     /// M204 H13: document selection shared across realms
     /// (utility world selectText must be visible to main).
     #[cfg(feature = "js")]
-    pub(crate) selection: Rc<RefCell<Option<crate::range::RangeState>>>,
+    pub(crate) selection: Rc<RefCell<Option<veyra_dom::live_range::LiveRangeRef>>>,
     #[cfg(feature = "js")]
     pub(crate) selection_backward: Rc<Cell<bool>>,
+    /// M236: coalesced `selectionchange` queued (drained as a
+    /// task in `tick`, document realm).
+    #[cfg(feature = "js")]
+    pub(crate) selectionchange_pending: Rc<Cell<bool>>,
     /// Deferred worker lifecycle actions (M120): `new
     /// Worker()` / `worker.terminate()` / the worker scope's
     /// `close()` append here; `Engine::after_js_for` drains
@@ -2028,6 +2044,7 @@ impl Default for SharedDocState {
             input_state: Rc::new(RefCell::new(HashMap::new())),
             media_state: HashMap::new(),
             output_state: HashMap::new(),
+            custom_validity: HashMap::new(),
             clipboard: None,
             mutated: false,
             mutation_generation: Rc::new(Cell::new(0)),
@@ -2062,6 +2079,8 @@ impl Default for SharedDocState {
             selection: Rc::new(RefCell::new(None)),
             #[cfg(feature = "js")]
             selection_backward: Rc::new(Cell::new(false)),
+            #[cfg(feature = "js")]
+            selectionchange_pending: Rc::new(Cell::new(false)),
             worker_actions: RefCell::new(Vec::new()),
             worker_inbound: RefCell::new(HashMap::new()),
             worker_outbound: RefCell::new(Vec::new()),
@@ -2309,10 +2328,19 @@ pub(crate) struct HostState {
     /// M204 H13: shared with every realm of the document
     /// (cloned from SharedDocState at construction).
     #[cfg(feature = "js")]
-    pub selection: Rc<RefCell<Option<crate::range::RangeState>>>,
+    pub selection: Rc<RefCell<Option<veyra_dom::live_range::LiveRangeRef>>>,
     /// M189: selection direction (anchor after focus).
     #[cfg(feature = "js")]
     pub selection_backward: Rc<Cell<bool>>,
+    /// M236: shared coalesced-selectionchange flag.
+    #[cfg(feature = "js")]
+    pub selectionchange_pending: Rc<Cell<bool>>,
+    /// M236: per-realm JS object identity cache for the
+    /// selection range (`getRangeAt(0) === getRangeAt(0)`,
+    /// and `===` the range passed to `addRange` in this
+    /// realm): (state ptr, object).
+    #[cfg(feature = "js")]
+    pub selection_range_cache: Option<(usize, JsObject)>,
     pub max_script_bytes: usize,
     /// The `__veyra_refs` root object (a property of the global
     /// object, hence GC-reachable). `None` before `install_globals`
@@ -2443,9 +2471,13 @@ impl HostState {
     /// handle, so the two share the document and nothing else.
     pub(crate) fn new(shared: Rc<RefCell<SharedDocState>>) -> Self {
         #[cfg(feature = "js")]
-        let (selection, selection_backward) = {
+        let (selection, selection_backward, selectionchange_pending) = {
             let sh = shared.borrow();
-            (sh.selection.clone(), sh.selection_backward.clone())
+            (
+                sh.selection.clone(),
+                sh.selection_backward.clone(),
+                sh.selectionchange_pending.clone(),
+            )
         };
         HostState {
             shared,
@@ -2489,6 +2521,10 @@ impl HostState {
             selection,
             #[cfg(feature = "js")]
             selection_backward,
+            #[cfg(feature = "js")]
+            selectionchange_pending,
+            #[cfg(feature = "js")]
+            selection_range_cache: None,
             max_script_bytes: DEFAULT_MAX_SCRIPT_BYTES,
             #[cfg(feature = "js")]
             refs: None,
@@ -5185,6 +5221,28 @@ impl BoaRuntime {
         for node in pending_close {
             crate::events::dispatch_js_event(&mut self.context, &self.state, &node, "close", false, false);
         }
+        // M236: coalesced selectionchange task. A hook moving
+        // the selection range (mutation) also queues it via
+        // the range's `changed` flag.
+        if self.state.borrow().is_document_realm {
+            let (pending, root) = {
+                let state = self.state.borrow();
+                let mut pending = state.selectionchange_pending.replace(false);
+                if let Some(range) = state.selection.borrow().as_ref() {
+                    if range.borrow().changed {
+                        range.borrow_mut().changed = false;
+                        pending = true;
+                    }
+                }
+                let root = state.shared.borrow().document_root.clone();
+                (pending, root)
+            };
+            if pending {
+                crate::events::dispatch_js_event(
+                    &mut self.context, &self.state, &root, "selectionchange", true, false,
+                );
+            }
+        }
         // Snapshot the due timers first: callbacks may add, clear
         // or reschedule timers.
         let mut due: Vec<(u64, Timer)> = self
@@ -6119,6 +6177,295 @@ impl BoaRuntime {
         }
     }
 
+
+    /// M236: contenteditable host of the focused element
+    /// (nearest ancestor-or-self with contenteditable !=
+    /// "false"; a "false" island stops the walk).
+    fn contenteditable_host(&self) -> Option<NodeRef> {
+        let mut current = self.state.borrow().shared.borrow().active_element.clone()?;
+        loop {
+            let value = current
+                .borrow()
+                .get_attribute("contenteditable")
+                .map(|v| v.to_string());
+            if let Some(value) = value {
+                if value.eq_ignore_ascii_case("false") {
+                    return None;
+                }
+                return Some(current);
+            }
+            current = veyra_dom::parent_node(&current)?;
+        }
+    }
+
+    /// M236 select-all (Ctrl/Cmd+A): selectstart (cancelable,
+    /// bubbles) on the target, then select the input value /
+    /// contenteditable host children / body children.
+    fn select_all(&mut self, target: &NodeRef) {
+        use crate::bindings::{ensure_input_state, set_input_state};
+        let not_prevented = crate::events::dispatch_js_event(
+            &mut self.context, &self.state, target, "selectstart", true, true,
+        );
+        if !not_prevented {
+            return;
+        }
+        if let Some(editable) = self.editable_target() {
+            let mut state = ensure_input_state(&editable, &self.state);
+            state.selection_start = 0;
+            state.selection_end = state.value.chars().count();
+            state.anchor = 0;
+            state.selection_direction = "forward".to_string();
+            set_input_state(&editable, &self.state, state);
+            crate::selection::queue_selectionchange(&self.state);
+            return;
+        }
+        let host = self.contenteditable_host().unwrap_or_else(|| target.clone());
+        let len = veyra_dom::live_range::boundary_length(&host);
+        crate::selection::set_selection(
+            &self.state,
+            Some(veyra_dom::live_range::new_live_range(host.clone(), 0, host, len)),
+            false,
+        );
+    }
+
+    /// M236 contenteditable caret positions: (text node,
+    /// UTF-16 offset) at every char boundary in the host, in
+    /// document order. Empty host: one (host, 0) position.
+    fn caret_positions(host: &NodeRef) -> Vec<(NodeRef, usize)> {
+        let mut positions = Vec::new();
+        for node in veyra_dom::descendants_inclusive(host) {
+            if let veyra_dom::NodeKind::Text(data) = &node.borrow().kind {
+                let mut offset = 0;
+                positions.push((node.clone(), 0));
+                for c in data.chars() {
+                    offset += c.len_utf16();
+                    positions.push((node.clone(), offset));
+                }
+            }
+        }
+        if positions.is_empty() {
+            positions.push((host.clone(), 0));
+        }
+        positions
+    }
+
+    /// M236: move/extend the contenteditable caret by one
+    /// char position (ArrowLeft/Right/Home/End basics).
+    fn contenteditable_caret(&mut self, host: &NodeRef, key: &str, shift: bool) {
+        let positions = Self::caret_positions(host);
+        let current = crate::selection::current_range(&self.state);
+        let backward = self.state.borrow().selection_backward.get();
+        let (anchor, focus) = match &current {
+            Some(range) => {
+                let r = range.borrow();
+                if backward {
+                    ((r.end.clone(), r.end_offset), (r.start.clone(), r.start_offset))
+                } else {
+                    ((r.start.clone(), r.start_offset), (r.end.clone(), r.end_offset))
+                }
+            }
+            None => (positions[0].clone(), positions[0].clone()),
+        };
+        let focus_index = positions
+            .iter()
+            .position(|(n, o)| Rc::ptr_eq(n, &focus.0) && *o == focus.1)
+            .unwrap_or(0);
+        let collapsed = anchor.1 == focus.1 && Rc::ptr_eq(&anchor.0, &focus.0);
+        let new_focus = match key {
+            "ArrowLeft" => {
+                if shift {
+                    positions[focus_index.saturating_sub(1)].clone()
+                } else if !collapsed {
+                    // Collapse to the selection start.
+                    let r = current.as_ref().unwrap().borrow();
+                    (r.start.clone(), r.start_offset)
+                } else {
+                    positions[focus_index.saturating_sub(1)].clone()
+                }
+            }
+            "ArrowRight" => {
+                if shift {
+                    positions[(focus_index + 1).min(positions.len() - 1)].clone()
+                } else if !collapsed {
+                    let r = current.as_ref().unwrap().borrow();
+                    (r.end.clone(), r.end_offset)
+                } else {
+                    positions[(focus_index + 1).min(positions.len() - 1)].clone()
+                }
+            }
+            "Home" => positions[0].clone(),
+            "End" => positions[positions.len() - 1].clone(),
+            _ => return,
+        };
+        if shift {
+            let new_backward = crate::range::compare_points(
+                &anchor.0, anchor.1, &new_focus.0, new_focus.1,
+            ) > 0;
+            let range = if new_backward {
+                veyra_dom::live_range::new_live_range(
+                    new_focus.0, new_focus.1, anchor.0, anchor.1,
+                )
+            } else {
+                veyra_dom::live_range::new_live_range(
+                    anchor.0, anchor.1, new_focus.0, new_focus.1,
+                )
+            };
+            crate::selection::set_selection(&self.state, Some(range), new_backward);
+        } else {
+            crate::selection::set_selection(
+                &self.state,
+                Some(veyra_dom::live_range::new_live_range(
+                    new_focus.0.clone(), new_focus.1, new_focus.0, new_focus.1,
+                )),
+                false,
+            );
+        }
+    }
+
+    /// M236: insert text at the contenteditable caret
+    /// (replacing the selection), beforeinput/input on host.
+    fn contenteditable_insert(&mut self, host: &NodeRef, text: &str, input_type: &str) {
+        let prevented = !self.dispatch_input_event(
+            host,
+            "beforeinput",
+            InputEventInit {
+                cancelable: true,
+                data: if input_type == "insertText" {
+                    Some(text.to_string())
+                } else {
+                    None
+                },
+                input_type: input_type.to_string(),
+                ..InputEventInit::default()
+            },
+        );
+        if prevented {
+            return;
+        }
+        // Delete the current selection contents first.
+        if let Some(range) = crate::selection::current_range(&self.state) {
+            let collapsed = {
+                let r = range.borrow();
+                Rc::ptr_eq(&r.start, &r.end) && r.start_offset == r.end_offset
+            };
+            if !collapsed {
+                crate::selection::delete_range_contents(&mut self.context, &self.state, &range);
+            }
+        }
+        let caret = crate::selection::current_range(&self.state)
+            .map(|range| {
+                let r = range.borrow();
+                (r.start.clone(), r.start_offset)
+            })
+            .unwrap_or_else(|| (host.clone(), 0));
+        let (node, offset) = caret;
+        let new_offset = offset + veyra_dom::live_range::utf16_len(text);
+        if matches!(node.borrow().kind, veyra_dom::NodeKind::Text(_)) {
+            veyra_dom::live_range::on_replace_data(
+                &node,
+                offset,
+                0,
+                veyra_dom::live_range::utf16_len(text),
+            );
+            if let veyra_dom::NodeKind::Text(data) = &mut node.borrow_mut().kind {
+                let head = veyra_dom::live_range::slice_utf16(data, 0, offset);
+                let tail = veyra_dom::live_range::slice_utf16(data, offset, usize::MAX);
+                *data = format!("{head}{text}{tail}");
+            }
+            crate::selection::set_selection(
+                &self.state,
+                Some(veyra_dom::live_range::new_live_range(
+                    node.clone(), new_offset, node, new_offset,
+                )),
+                false,
+            );
+        } else {
+            // Caret on an element boundary: insert a text node.
+            let text_node = veyra_dom::Node::text(text);
+            let reference = node.borrow().children.get(offset).cloned();
+            let _ = veyra_dom::insert_before(&node, text_node.clone(), reference.as_ref());
+            let len = veyra_dom::live_range::utf16_len(text);
+            crate::selection::set_selection(
+                &self.state,
+                Some(veyra_dom::live_range::new_live_range(
+                    text_node.clone(), len, text_node, len,
+                )),
+                false,
+            );
+        }
+        crate::bindings::mark_mutated(&self.state);
+        self.dispatch_input_event(
+            host,
+            "input",
+            InputEventInit {
+                data: if input_type == "insertText" {
+                    Some(text.to_string())
+                } else {
+                    None
+                },
+                input_type: input_type.to_string(),
+                ..InputEventInit::default()
+            },
+        );
+    }
+
+    /// M236: Backspace/Delete in contenteditable.
+    fn contenteditable_delete(&mut self, host: &NodeRef, backward: bool) {
+        let input_type = if backward {
+            "deleteContentBackward"
+        } else {
+            "deleteContentForward"
+        };
+        let prevented = !self.dispatch_input_event(
+            host,
+            "beforeinput",
+            InputEventInit {
+                cancelable: true,
+                input_type: input_type.to_string(),
+                ..InputEventInit::default()
+            },
+        );
+        if prevented {
+            return;
+        }
+        if let Some(range) = crate::selection::current_range(&self.state) {
+            let collapsed = {
+                let r = range.borrow();
+                Rc::ptr_eq(&r.start, &r.end) && r.start_offset == r.end_offset
+            };
+            if collapsed {
+                // Extend one char in the delete direction.
+                self.contenteditable_caret(
+                    host,
+                    if backward { "ArrowLeft" } else { "ArrowRight" },
+                    true,
+                );
+            }
+            if let Some(range) = crate::selection::current_range(&self.state) {
+                let still_collapsed = {
+                    let r = range.borrow();
+                    Rc::ptr_eq(&r.start, &r.end) && r.start_offset == r.end_offset
+                };
+                if !still_collapsed {
+                    crate::selection::delete_range_contents(
+                        &mut self.context,
+                        &self.state,
+                        &range,
+                    );
+                    crate::bindings::mark_mutated(&self.state);
+                    self.dispatch_input_event(
+                        host,
+                        "input",
+                        InputEventInit {
+                            input_type: input_type.to_string(),
+                            ..InputEventInit::default()
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     /// The key-event target: the focused element (any kind), or
     /// `<body>` when nothing is focused (the document root when
     /// there is no body).
@@ -6294,6 +6641,12 @@ impl BoaRuntime {
             }
             return;
         }
+        // M236: Ctrl/Cmd+A select-all (input value,
+        // contenteditable host, or body) with selectstart.
+        if (base.ctrl || base.meta) && !base.alt && key.eq_ignore_ascii_case("a") {
+            self.select_all(&target);
+            return;
+        }
         let editable = self.editable_target();
         let is_textarea = editable
             .as_ref()
@@ -6310,6 +6663,9 @@ impl BoaRuntime {
             press.char_code = 13;
             let press_prevented = !self.dispatch_keyboard_event(&target, "keypress", press);
             let Some(editable) = editable else {
+                if let Some(host) = self.contenteditable_host() {
+                    self.contenteditable_insert(&host, "\n", "insertLineBreak");
+                }
                 return;
             };
             if !is_textarea {
@@ -6345,6 +6701,9 @@ impl BoaRuntime {
         }
         if key == "Backspace" || key == "Delete" {
             let Some(editable) = editable else {
+                if let Some(host) = self.contenteditable_host() {
+                    self.contenteditable_delete(&host, key == "Backspace");
+                }
                 return;
             };
             let input_type = if key == "Backspace" {
@@ -6385,11 +6744,15 @@ impl BoaRuntime {
             "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End"
         ) {
             let Some(editable) = editable else {
+                if let Some(host) = self.contenteditable_host() {
+                    self.contenteditable_caret(&host, key, base.shift);
+                }
                 return;
             };
             let mut state = ensure_input_state(&editable, &self.state);
             move_caret(&mut state, key, base.shift, is_textarea);
             set_input_state(&editable, &self.state, state);
+            crate::selection::queue_selectionchange(&self.state);
             return;
         }
         if !text.is_empty() {
@@ -6401,6 +6764,11 @@ impl BoaRuntime {
             press.char_code = text.chars().next().map(|c| c as i32).unwrap_or(0);
             self.dispatch_keyboard_event(&target, "keypress", press);
             let Some(editable) = editable else {
+                if let Some(host) = self.contenteditable_host() {
+                    if !base.ctrl && !base.meta {
+                        self.contenteditable_insert(&host, text, "insertText");
+                    }
+                }
                 return;
             };
             let prevented = !self.dispatch_input_event(

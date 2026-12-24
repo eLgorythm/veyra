@@ -330,11 +330,44 @@ fn normalize_run(
             ctx,
             MutationEvent::CharacterData {
                 target: first.clone(),
-                old_value: Some(old_first),
+                old_value: Some(old_first.clone()),
             },
         );
     }
     if !removed.is_empty() {
+        // M236 normalize live-range step: boundaries in merged
+        // nodes move into the surviving first node at their
+        // cumulative UTF-16 offset (empty merge: all removed,
+        // boundaries land on the parent at the run index).
+        {
+            let mut cumulative = 0usize;
+            let mut removed_with_offsets: Vec<(NodeRef, usize)> = Vec::new();
+            for node in &run {
+                // The first node's data already holds the
+                // merged text here — its contribution is the
+                // OLD length.
+                let len = if Rc::ptr_eq(node, &first) {
+                    veyra_dom::live_range::utf16_len(&old_first)
+                } else {
+                    match &node.borrow().kind {
+                        NodeKind::Text(data) => veyra_dom::live_range::utf16_len(data),
+                        _ => 0,
+                    }
+                };
+                if removed.iter().any(|r| Rc::ptr_eq(r, node)) {
+                    removed_with_offsets.push((node.clone(), cumulative));
+                }
+                cumulative += len;
+            }
+            let empty_at = if removed.iter().any(|r| Rc::ptr_eq(r, &first)) { Some(start) } else { None };
+            veyra_dom::live_range::on_normalize(
+                parent,
+                &first,
+                start,
+                &removed_with_offsets,
+                empty_at,
+            );
+        }
         let prev = previous_sibling(&removed[0]);
         let next = next_sibling(removed.last().expect("non-empty"));
         {
@@ -539,12 +572,9 @@ pub(crate) fn install_replace_children(
                 }
             }
             let old_children = parent.borrow().children.clone();
-            {
-                let mut borrowed = parent.borrow_mut();
-                borrowed.children.clear();
-            }
+            // M236: through remove_child for live-range hooks.
             for child in &old_children {
-                child.borrow_mut().parent = None;
+                let _ = veyra_dom::remove_child(&parent, child);
             }
             let mut added = Vec::new();
             for node in &nodes {

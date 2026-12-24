@@ -380,10 +380,11 @@ fn range_boundaries() {
         &mut rt,
         "(() => { const t = document.getElementById('para').firstChild; const r = document.createRange(); r.setStart(t, 0); r.setEnd(t, 4); return r.commonAncestorContainer === document.getElementById('para'); })()"
     ));
-    // Offsets clamp to the node length (no throw).
+    // M236: offsets past the node length throw
+    // IndexSizeError (spec; previously clamped).
     assert!(eval_bool(
         &mut rt,
-        "(() => { const t = document.getElementById('para').firstChild; const r = document.createRange(); r.setStart(t, 99); return r.startOffset === 8; })()"
+        "(() => { const t = document.getElementById('para').firstChild; const r = document.createRange(); let name = ''; try { r.setStart(t, 99); } catch (e) { name = e.name; } return name === 'IndexSizeError'; })()"
     ));
     // `new Range()` starts at the document root too.
     assert!(eval_bool(

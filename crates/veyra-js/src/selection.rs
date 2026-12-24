@@ -1,53 +1,146 @@
 //! `window.getSelection()` / `document.getSelection()` +
-//! `Selection` (M58).
+//! `Selection` (M58, completed M236 Tier 1).
 //!
-//! The selection is a SINGLE range per window/document —
-//! `window` and `document` return the SAME singleton object
-//! (created at runtime setup, stored in `__veyra_refs` as
-//! `__selection`), and the current range lives as one
-//! `Option<RangeState>` in `HostState` (`HostState::selection`).
-//! `Selection` is NOT constructible (`new Selection()` throws
-//! `TypeError` — the abstract-constructor shape).
+//! Single-range selection (multi-range never — research
+//! 2026-12-24). The stored range is a live-range state
+//! (`veyra_dom::live_range::LiveRangeRef`) shared across
+//! realms; `addRange` stores the caller's range ITSELF (no
+//! clone — script mutations of it move the selection, per
+//! spec) and silently aborts when a range is already present
+//! or the range's root is not this document. `getRangeAt(0)`
+//! returns the same JS object every call (per-realm identity
+//! cache; `===` the `addRange` argument in that realm).
+//! Anchor/focus derive from range + direction flag.
 //!
-//! `addRange` COPIES the passed range's boundaries (a fresh
-//! `RangeState` clone) — it does NOT alias the caller's `Range`
-//! object, so mutating that range afterwards does not move the
-//! selection. `getRangeAt` likewise returns a FRESH `Range`
-//! object each call. `toString()` reuses `range_text` (the same
-//! text gathering as `Range.toString()` — no third text walker;
-//! whitespace is NOT collapsed, unlike Chrome — documented
-//! approximation).
+//! `selectionchange`: coalesced queued task (flag in shared
+//! state, drained in `tick`); queued by every selection
+//! mutation, by boundary setters on the selection range
+//! (identity check in `range::note_range_changed`), and by
+//! mutation hooks moving it (`changed` flag). `selectstart`
+//! is fired by the keyboard select-all path (cancelable,
+//! bubbles) — mouse-drag selection does not exist yet.
 //!
-//! A range whose document differs from this document cannot
-//! occur: one document per tab (the M54 single-document fact),
-//! so `addRange` takes any `Range` from this runtime.
+//! Shadow DOM (M180 trees, M236 decision): `anchorNode` /
+//! `focusNode` (+offsets) are MASKED — a boundary inside a
+//! shadow tree retargets to the host (start: host index in
+//! its parent, end: index+1). `getRangeAt` returns the real
+//! stored range unmasked (identity with `addRange` wins);
+//! `getComposedRanges` is the honest remainder (Tier 2).
 //!
-//! Members: `rangeCount`, `anchorNode` / `anchorOffset` /
-//! `focusNode` / `focusOffset` / `isCollapsed`, `getRangeAt(i)`
-//! (out-of-range index throws a named `TypeError` — the M51
-//! convention; Veyra has no `DOMException`), `addRange(range)`,
-//! `removeAllRanges()`, `collapse(node, offset)`,
-//! `selectAllChildren(node)` (Tier 2), `toString()`.
+//! Members: `rangeCount`, `anchorNode/Offset`,
+//! `focusNode/Offset`, `isCollapsed`, `type`, `direction`,
+//! `getRangeAt`, `addRange`, `removeRange`,
+//! `removeAllRanges`, `collapse`, `collapseToStart/End`,
+//! `extend`, `setBaseAndExtent`, `selectAllChildren`,
+//! `deleteFromDocument`, `containsNode`, `toString`
+//! (whitespace NOT collapsed — documented approximation).
+//! Out (Tier 2): `modify`, `getComposedRanges`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use boa_engine::{Context, JsError as BoaError, JsObject, JsValue as BoaValue};
 use boa_engine::JsData;
 use boa_gc::{custom_trace, Finalize, Trace};
 
+use veyra_dom::live_range::{new_live_range, LiveRangeRef};
+use veyra_dom::{parent_node, NodeKind, NodeRef};
+
 use crate::bindings::{
-    arg_node, define_accessor, get_from_refs, js_str, native_fn, set_method,
-    throw_dom_exception, type_error,
+    arg_node, define_accessor, get_from_refs, js_bool, js_str, native_fn, set_method,
+    throw_dom_exception, type_error, wrap_node,
 };
 use crate::range::{
-    clamp_offset, compare_points, node_length, range_text, range_with_state, this_range,
-    RangeState,
+    boundary_offset, compare_points, node_length, range_text, range_with_state, this_range,
 };
 use crate::runtime::{HostState, JsError};
 
-/// `this` must be the `Selection` singleton (a marker check —
-/// the object carries no data of its own; the range lives in
-/// `HostState`).
+/// Queue the coalesced `selectionchange` task.
+pub(crate) fn queue_selectionchange(state: &Rc<RefCell<HostState>>) {
+    state.borrow().selectionchange_pending.set(true);
+}
+
+/// Current selection range state, if any.
+pub(crate) fn current_range(state: &Rc<RefCell<HostState>>) -> Option<LiveRangeRef> {
+    state.borrow().selection.borrow().clone()
+}
+
+/// Replace the selection range (None clears), set direction,
+/// drop the identity cache, queue selectionchange. The one
+/// choke point every Selection mutation goes through.
+pub(crate) fn set_selection(
+    state: &Rc<RefCell<HostState>>,
+    range: Option<LiveRangeRef>,
+    backward: bool,
+) {
+    {
+        let borrowed = state.borrow();
+        *borrowed.selection.borrow_mut() = range;
+        borrowed.selection_backward.set(backward);
+    }
+    state.borrow_mut().selection_range_cache = None;
+    queue_selectionchange(state);
+}
+
+/// Delete a range's contents through the Range method path
+/// (one code path for partial-text handling); collapses the
+/// range to its start. Used by deleteFromDocument and the
+/// contenteditable editing keys.
+pub(crate) fn delete_range_contents(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    range: &LiveRangeRef,
+) {
+    if let Ok(object) = range_with_state(range.clone(), ctx, state) {
+        if let Ok(delete) = object.get(boa_engine::js_string!("deleteContents"), ctx) {
+            if let Some(function) = delete.as_callable() {
+                let _ = function.call(&BoaValue::from(object), &[], ctx);
+            }
+        }
+    }
+    queue_selectionchange(state);
+}
+
+fn root_of(node: &NodeRef) -> NodeRef {
+    veyra_dom::root_of(node, true)
+}
+
+/// Mask a boundary for anchor/focus exposure: crossing a
+/// shadow root retargets to the host.
+fn masked_boundary(node: &NodeRef, offset: usize, is_end: bool) -> (NodeRef, usize) {
+    let mut current = node.clone();
+    let mut offset = offset;
+    loop {
+        // Find shadow root ancestor (or self).
+        let mut walk = Some(current.clone());
+        let mut shadow = None;
+        while let Some(candidate) = walk {
+            if matches!(candidate.borrow().kind, NodeKind::ShadowRoot { .. }) {
+                shadow = Some(candidate);
+                break;
+            }
+            walk = parent_node(&candidate);
+        }
+        let Some(shadow) = shadow else {
+            return (current, offset);
+        };
+        let Some(host) = veyra_dom::shadow_host(&shadow) else {
+            return (current, offset);
+        };
+        let index = parent_node(&host)
+            .and_then(|parent| {
+                parent
+                    .borrow()
+                    .children
+                    .iter()
+                    .position(|c| Rc::ptr_eq(c, &host))
+            })
+            .unwrap_or(0);
+        offset = index + if is_end { 1 } else { 0 };
+        current = host;
+    }
+}
+
 fn this_selection(this: &BoaValue) -> Result<(), BoaError> {
     let Some(obj) = this.as_object() else {
         return Err(type_error("method called on a non-Selection object"));
@@ -58,11 +151,9 @@ fn this_selection(this: &BoaValue) -> Result<(), BoaError> {
     Ok(())
 }
 
-/// The `Selection` singleton object (created at runtime setup,
-/// stored in `__veyra_refs` as `__selection`).
 pub(crate) fn selection_instance(
     ctx: &mut Context,
-    state: &Rc<std::cell::RefCell<HostState>>,
+    state: &Rc<RefCell<HostState>>,
 ) -> Result<JsObject, BoaError> {
     match get_from_refs(state, "__selection", ctx).and_then(|v| v.as_object()) {
         Some(obj) => Ok(obj),
@@ -70,7 +161,6 @@ pub(crate) fn selection_instance(
     }
 }
 
-/// Marker data for the singleton — no fields, no GC pointers.
 #[derive(Debug)]
 pub(crate) struct SelectionData;
 
@@ -82,16 +172,14 @@ impl Finalize for SelectionData {}
 
 impl JsData for SelectionData {}
 
-/// `Selection.prototype`: the accessors + methods.
 pub(crate) fn build_selection_proto(
     ctx: &mut Context,
-    state: &Rc<std::cell::RefCell<HostState>>,
+    state: &Rc<RefCell<HostState>>,
 ) -> Result<JsObject, JsError> {
     let proto = JsObject::with_object_proto(ctx.intrinsics());
 
-    // `rangeCount`: 0 (no selection) or 1.
     let get = native_fn(ctx, "rangeCount", 0, state, |_this, _args, state, _ctx| {
-        Ok(BoaValue::from(if state.borrow().selection.borrow().is_some() {
+        Ok(BoaValue::from(if current_range(state).is_some() {
             1.0
         } else {
             0.0
@@ -99,229 +187,332 @@ pub(crate) fn build_selection_proto(
     });
     define_accessor(&proto, "rangeCount", Some(get), None, ctx)?;
 
-    // `anchorNode` / `anchorOffset` / `focusNode` /
-    // `focusOffset`: the range's start / end (a single-range
-    // selection has no separate focus — anchor and focus are the
-    // same range's start and end). Empty: `null` / 0.
+    // anchor = range start (end when backward); focus = other.
     let get = native_fn(ctx, "anchorNode", 0, state, |_this, _args, state, ctx| {
-        match state.borrow().selection.borrow().as_ref() {
-            Some(range) => Ok(BoaValue::from(crate::bindings::wrap_node(
-                if state.borrow().selection_backward.get() { &range.end } else { &range.start },
-                ctx,
-                state,
-            ))),
+        match current_range(state) {
+            Some(range) => {
+                let backward = state.borrow().selection_backward.get();
+                let (node, offset) = {
+                    let r = range.borrow();
+                    if backward {
+                        (r.end.clone(), r.end_offset)
+                    } else {
+                        (r.start.clone(), r.start_offset)
+                    }
+                };
+                let (node, _) = masked_boundary(&node, offset, backward);
+                Ok(BoaValue::from(wrap_node(&node, ctx, state)))
+            }
             None => Ok(BoaValue::null()),
         }
     });
     define_accessor(&proto, "anchorNode", Some(get), None, ctx)?;
     let get = native_fn(ctx, "anchorOffset", 0, state, |_this, _args, state, _ctx| {
+        let backward = state.borrow().selection_backward.get();
         Ok(BoaValue::from(
-            state
-                .borrow()
-                .selection
-                .borrow()
-                .as_ref()
-                .map(|r| if state.borrow().selection_backward.get() { r.end_offset } else { r.start_offset } as f64)
-                .unwrap_or(0.0),
+            current_range(state)
+                .map(|r| {
+                    let r = r.borrow();
+                    let (node, offset) = if backward {
+                        (r.end.clone(), r.end_offset)
+                    } else {
+                        (r.start.clone(), r.start_offset)
+                    };
+                    masked_boundary(&node, offset, backward).1
+                })
+                .unwrap_or(0) as f64,
         ))
     });
     define_accessor(&proto, "anchorOffset", Some(get), None, ctx)?;
     let get = native_fn(ctx, "focusNode", 0, state, |_this, _args, state, ctx| {
-        match state.borrow().selection.borrow().as_ref() {
-            Some(range) => Ok(BoaValue::from(crate::bindings::wrap_node(
-                if state.borrow().selection_backward.get() { &range.start } else { &range.end },
-                ctx,
-                state,
-            ))),
+        match current_range(state) {
+            Some(range) => {
+                let backward = state.borrow().selection_backward.get();
+                let (node, offset) = {
+                    let r = range.borrow();
+                    if backward {
+                        (r.start.clone(), r.start_offset)
+                    } else {
+                        (r.end.clone(), r.end_offset)
+                    }
+                };
+                let (node, _) = masked_boundary(&node, offset, !backward);
+                Ok(BoaValue::from(wrap_node(&node, ctx, state)))
+            }
             None => Ok(BoaValue::null()),
         }
     });
     define_accessor(&proto, "focusNode", Some(get), None, ctx)?;
     let get = native_fn(ctx, "focusOffset", 0, state, |_this, _args, state, _ctx| {
+        let backward = state.borrow().selection_backward.get();
         Ok(BoaValue::from(
-            state
-                .borrow()
-                .selection
-                .borrow()
-                .as_ref()
-                .map(|r| if state.borrow().selection_backward.get() { r.start_offset } else { r.end_offset } as f64)
-                .unwrap_or(0.0),
+            current_range(state)
+                .map(|r| {
+                    let r = r.borrow();
+                    let (node, offset) = if backward {
+                        (r.start.clone(), r.start_offset)
+                    } else {
+                        (r.end.clone(), r.end_offset)
+                    };
+                    masked_boundary(&node, offset, !backward).1
+                })
+                .unwrap_or(0) as f64,
         ))
     });
     define_accessor(&proto, "focusOffset", Some(get), None, ctx)?;
 
-    // `isCollapsed`: no selection, or start == end with equal
-    // offsets.
     let get = native_fn(ctx, "isCollapsed", 0, state, |_this, _args, state, _ctx| {
-        let collapsed = match state.borrow().selection.borrow().as_ref() {
+        let collapsed = match current_range(state) {
             None => true,
             Some(range) => {
-                std::rc::Rc::ptr_eq(&range.start, &range.end)
-                    && range.start_offset == range.end_offset
+                let r = range.borrow();
+                Rc::ptr_eq(&r.start, &r.end) && r.start_offset == r.end_offset
             }
         };
-        Ok(BoaValue::from(collapsed))
+        Ok(js_bool(collapsed))
     });
     define_accessor(&proto, "isCollapsed", Some(get), None, ctx)?;
 
-    // `getRangeAt(i)`: only index 0 exists (single-range
-    // selection); anything else throws an IndexSizeError DOMException (M175).
+    let get = native_fn(ctx, "type", 0, state, |_this, _args, state, _ctx| {
+        let kind = match current_range(state) {
+            None => "None",
+            Some(range) => {
+                let r = range.borrow();
+                if Rc::ptr_eq(&r.start, &r.end) && r.start_offset == r.end_offset {
+                    "Caret"
+                } else {
+                    "Range"
+                }
+            }
+        };
+        Ok(js_str(kind))
+    });
+    define_accessor(&proto, "type", Some(get), None, ctx)?;
+
+    let get = native_fn(ctx, "direction", 0, state, |_this, _args, state, _ctx| {
+        let direction = if current_range(state).is_none() {
+            "none"
+        } else if state.borrow().selection_backward.get() {
+            "backward"
+        } else {
+            "forward"
+        };
+        Ok(js_str(direction))
+    });
+    define_accessor(&proto, "direction", Some(get), None, ctx)?;
+
     set_method(&proto, ctx, state, "getRangeAt", 1, |this, args, state, ctx| {
         this_selection(this)?;
         let index = args.first().and_then(|v| v.as_number()).unwrap_or(0.0);
-        if index != 0.0 {
-            return Err(throw_dom_exception(
-                ctx,
-                "IndexSizeError",
-                "getRangeAt() index out of range",
-            ));
-        }
-        let Some(range) = state.borrow().selection.borrow().clone() else {
-            return Err(throw_dom_exception(
-                ctx,
-                "IndexSizeError",
-                "getRangeAt() index out of range",
-            ));
+        let Some(range) = current_range(state) else {
+            return Err(throw_dom_exception(ctx, "IndexSizeError", "getRangeAt() index out of range"));
         };
-        Ok(BoaValue::from(range_with_state(range, ctx, state)?))
+        if index != 0.0 {
+            return Err(throw_dom_exception(ctx, "IndexSizeError", "getRangeAt() index out of range"));
+        }
+        let ptr = Rc::as_ptr(&range) as usize;
+        if let Some((cached_ptr, object)) = &state.borrow().selection_range_cache {
+            if *cached_ptr == ptr {
+                return Ok(BoaValue::from(object.clone()));
+            }
+        }
+        let object = range_with_state(range, ctx, state)?;
+        state.borrow_mut().selection_range_cache = Some((ptr, object.clone()));
+        Ok(BoaValue::from(object))
     });
 
-    // `addRange(range)`: COPY the boundaries — never alias the
-    // caller's `Range` object.
+    // addRange: store the caller's range itself; silent abort
+    // when occupied or foreign-root (spec).
     set_method(&proto, ctx, state, "addRange", 1, |this, args, state, _ctx| {
         this_selection(this)?;
         let Some(arg) = args.first() else {
             return Err(type_error("addRange() requires a Range argument"));
         };
         let range = this_range(arg)?;
-        let snapshot = range.borrow().clone();
-        *state.borrow().selection.borrow_mut() = Some(snapshot);
-        state.borrow().selection_backward.set(false);
+        if current_range(state).is_some() {
+            return Ok(BoaValue::undefined());
+        }
+        let document_root = state.borrow().shared.borrow().document_root.clone();
+        if !Rc::ptr_eq(&root_of(&range.borrow().start), &document_root) {
+            return Ok(BoaValue::undefined());
+        }
+        let object = arg.as_object();
+        set_selection(state, Some(range.clone()), false);
+        if let Some(object) = object {
+            state.borrow_mut().selection_range_cache =
+                Some((Rc::as_ptr(&range) as usize, object));
+        }
         Ok(BoaValue::undefined())
     });
 
-    // `removeAllRanges()`.
-    set_method(
-        &proto,
-        ctx,
-        state,
-        "removeAllRanges",
-        0,
-        |this, _args, state, _ctx| {
-            this_selection(this)?;
-            *state.borrow().selection.borrow_mut() = None;
-            state.borrow().selection_backward.set(false);
-            Ok(BoaValue::undefined())
-        },
-    );
+    set_method(&proto, ctx, state, "removeRange", 1, |this, args, state, _ctx| {
+        this_selection(this)?;
+        let Some(arg) = args.first() else {
+            return Err(type_error("removeRange() requires a Range argument"));
+        };
+        let range = this_range(arg)?;
+        if let Some(current) = current_range(state) {
+            if Rc::ptr_eq(&current, &range) {
+                set_selection(state, None, false);
+            }
+        }
+        Ok(BoaValue::undefined())
+    });
 
-    // `collapse(node, offset)`: a collapsed range at the given
-    // boundary (offset clamped to the node's length, the Range
-    // rule).
-    set_method(&proto, ctx, state, "collapse", 2, |this, args, state, _ctx| {
+    set_method(&proto, ctx, state, "removeAllRanges", 0, |this, _args, state, _ctx| {
+        this_selection(this)?;
+        if current_range(state).is_some() {
+            set_selection(state, None, false);
+        }
+        Ok(BoaValue::undefined())
+    });
+
+    // collapse(node, offset); collapse(null) empties (spec).
+    set_method(&proto, ctx, state, "collapse", 1, |this, args, state, ctx| {
+        this_selection(this)?;
+        match args.first() {
+            None => {
+                set_selection(state, None, false);
+                Ok(BoaValue::undefined())
+            }
+            Some(v) if v.is_null() || v.is_undefined() => {
+                set_selection(state, None, false);
+                Ok(BoaValue::undefined())
+            }
+            Some(_) => {
+                let node = arg_node(args, 0)?;
+                let offset = boundary_offset(args, 1, &node, ctx)?;
+                set_selection(
+                    state,
+                    Some(new_live_range(node.clone(), offset, node, offset)),
+                    false,
+                );
+                Ok(BoaValue::undefined())
+            }
+        }
+    });
+
+    set_method(&proto, ctx, state, "collapseToStart", 0, |this, _args, state, ctx| {
+        this_selection(this)?;
+        let Some(range) = current_range(state) else {
+            return Err(throw_dom_exception(ctx, "InvalidStateError", "collapseToStart() with no selection"));
+        };
+        let (node, offset) = {
+            let r = range.borrow();
+            (r.start.clone(), r.start_offset)
+        };
+        set_selection(state, Some(new_live_range(node.clone(), offset, node, offset)), false);
+        Ok(BoaValue::undefined())
+    });
+    set_method(&proto, ctx, state, "collapseToEnd", 0, |this, _args, state, ctx| {
+        this_selection(this)?;
+        let Some(range) = current_range(state) else {
+            return Err(throw_dom_exception(ctx, "InvalidStateError", "collapseToEnd() with no selection"));
+        };
+        let (node, offset) = {
+            let r = range.borrow();
+            (r.end.clone(), r.end_offset)
+        };
+        set_selection(state, Some(new_live_range(node.clone(), offset, node, offset)), false);
+        Ok(BoaValue::undefined())
+    });
+
+    // extend(node, offset): move the focus, anchor stays.
+    set_method(&proto, ctx, state, "extend", 2, |this, args, state, ctx| {
+        this_selection(this)?;
+        let Some(range) = current_range(state) else {
+            return Err(throw_dom_exception(ctx, "InvalidStateError", "extend() with no selection"));
+        };
+        let node = arg_node(args, 0)?;
+        let offset = boundary_offset(args, 1, &node, ctx)?;
+        let backward = state.borrow().selection_backward.get();
+        let (anchor, anchor_offset) = {
+            let r = range.borrow();
+            if backward {
+                (r.end.clone(), r.end_offset)
+            } else {
+                (r.start.clone(), r.start_offset)
+            }
+        };
+        let new_backward = compare_points(&anchor, anchor_offset, &node, offset) > 0;
+        let new_range = if new_backward {
+            new_live_range(node, offset, anchor, anchor_offset)
+        } else {
+            new_live_range(anchor, anchor_offset, node, offset)
+        };
+        set_selection(state, Some(new_range), new_backward);
+        Ok(BoaValue::undefined())
+    });
+
+    set_method(&proto, ctx, state, "selectAllChildren", 1, |this, args, state, ctx| {
         this_selection(this)?;
         let node = arg_node(args, 0)?;
-        let offset = clamp_offset(args, 1, &node);
-        *state.borrow().selection.borrow_mut() = Some(RangeState {
-            start: node.clone(),
-            start_offset: offset,
-            end: node,
-            end_offset: offset,
-        });
-        state.borrow().selection_backward.set(false);
+        if matches!(node.borrow().kind, NodeKind::DocumentType { .. }) {
+            return Err(throw_dom_exception(ctx, "InvalidNodeTypeError", "selectAllChildren() node is a DocumentType"));
+        }
+        let len = node_length(&node);
+        set_selection(state, Some(new_live_range(node.clone(), 0, node, len)), false);
         Ok(BoaValue::undefined())
     });
 
-    // `selectAllChildren(node)` (Tier 2): the range covering
-    // the whole node.
-    set_method(
-        &proto,
-        ctx,
-        state,
-        "selectAllChildren",
-        1,
-        |this, args, state, _ctx| {
-            this_selection(this)?;
-            let node = arg_node(args, 0)?;
-            let len = node_length(&node);
-            *state.borrow().selection.borrow_mut() = Some(RangeState {
-                start: node.clone(),
-                start_offset: 0,
-                end: node,
-                end_offset: len,
-            });
-            Ok(BoaValue::undefined())
-        },
-    );
+    set_method(&proto, ctx, state, "setBaseAndExtent", 4, |this, args, state, ctx| {
+        this_selection(this)?;
+        let anchor = arg_node(args, 0)?;
+        let focus = arg_node(args, 2)?;
+        let anchor_offset = boundary_offset(args, 1, &anchor, ctx)?;
+        let focus_offset = boundary_offset(args, 3, &focus, ctx)?;
+        let backward = compare_points(&anchor, anchor_offset, &focus, focus_offset) > 0;
+        let range = if backward {
+            new_live_range(focus, focus_offset, anchor, anchor_offset)
+        } else {
+            new_live_range(anchor, anchor_offset, focus, focus_offset)
+        };
+        set_selection(state, Some(range), backward);
+        Ok(BoaValue::undefined())
+    });
 
+    set_method(&proto, ctx, state, "deleteFromDocument", 0, |this, _args, state, ctx| {
+        this_selection(this)?;
+        if let Some(range) = current_range(state) {
+            delete_range_contents(ctx, state, &range);
+            crate::bindings::mark_mutated(state);
+        }
+        Ok(BoaValue::undefined())
+    });
 
-    // `setBaseAndExtent(anchorNode, anchorOffset, focusNode,
-    // focusOffset)` (M189): direction preserved — anchor/focus
-    // accessors report the given ends even when backward.
-    set_method(
-        &proto,
-        ctx,
-        state,
-        "setBaseAndExtent",
-        4,
-        |this, args, state, ctx| {
-            this_selection(this)?;
-            let anchor = arg_node(args, 0)?;
-            let focus = arg_node(args, 2)?;
-            for node in [&anchor, &focus] {
-                if matches!(node.borrow().kind, veyra_dom::NodeKind::DocumentType { .. }) {
-                    return Err(throw_dom_exception(
-                        ctx,
-                        "InvalidNodeTypeError",
-                        "setBaseAndExtent() node is a DocumentType",
-                    ));
-                }
-            }
-            let anchor_offset = args.get(1).and_then(|v| v.as_number()).unwrap_or(0.0);
-            let focus_offset = args.get(3).and_then(|v| v.as_number()).unwrap_or(0.0);
-            if anchor_offset < 0.0
-                || anchor_offset as usize > node_length(&anchor)
-                || focus_offset < 0.0
-                || focus_offset as usize > node_length(&focus)
-            {
-                return Err(throw_dom_exception(
-                    ctx,
-                    "IndexSizeError",
-                    "setBaseAndExtent() offset out of range",
-                ));
-            }
-            let (anchor_offset, focus_offset) =
-                (anchor_offset as usize, focus_offset as usize);
-            let backward =
-                compare_points(&anchor, anchor_offset, &focus, focus_offset) > 0;
-            let range = if backward {
-                RangeState {
-                    start: focus,
-                    start_offset: focus_offset,
-                    end: anchor,
-                    end_offset: anchor_offset,
-                }
-            } else {
-                RangeState {
-                    start: anchor,
-                    start_offset: anchor_offset,
-                    end: focus,
-                    end_offset: focus_offset,
-                }
-            };
-            *state.borrow().selection.borrow_mut() = Some(range);
-            state.borrow().selection_backward.set(backward);
-            Ok(BoaValue::undefined())
-        },
-    );
+    set_method(&proto, ctx, state, "containsNode", 2, |this, args, state, _ctx| {
+        this_selection(this)?;
+        let node = arg_node(args, 0)?;
+        let allow_partial = args.get(1).and_then(|v| v.as_boolean()).unwrap_or(false);
+        let Some(range) = current_range(state) else {
+            return Ok(js_bool(false));
+        };
+        let Some(parent) = parent_node(&node) else {
+            return Ok(js_bool(false));
+        };
+        let Some(index) = parent
+            .borrow()
+            .children
+            .iter()
+            .position(|c| Rc::ptr_eq(c, &node))
+        else {
+            return Ok(js_bool(false));
+        };
+        let r = range.borrow();
+        let contained = if allow_partial {
+            compare_points(&r.start, r.start_offset, &parent, index + 1) < 0
+                && compare_points(&r.end, r.end_offset, &parent, index) > 0
+        } else {
+            compare_points(&r.start, r.start_offset, &parent, index) <= 0
+                && compare_points(&r.end, r.end_offset, &parent, index + 1) >= 0
+        };
+        Ok(js_bool(contained))
+    });
 
-    // `toString()`: the selected text (same gathering as
-    // `Range.toString()`; whitespace NOT collapsed — Chrome
-    // uses rendered text, this is the documented approximation).
     set_method(&proto, ctx, state, "toString", 0, |this, _args, state, _ctx| {
         this_selection(this)?;
-        let text = match state.borrow().selection.borrow().as_ref() {
-            Some(range) => range_text(range),
+        let text = match current_range(state) {
+            Some(range) => range_text(&range.borrow()),
             None => String::new(),
         };
         Ok(js_str(&text))

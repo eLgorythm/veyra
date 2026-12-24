@@ -25,11 +25,20 @@
 //!
 //! Mutation methods (M189): `deleteContents`,
 //! `extractContents`, `cloneContents`, `insertNode`,
-//! `surroundContents` per the DOM Standard (partial-node
-//! splitting, contained/partially-contained children,
-//! surround validity). Live-range boundary updates for OTHER
-//! ranges are not tracked (ranges are independent boundary
-//! pairs; only the operated range collapses/expands per spec).
+//! `surroundContents` per the DOM Standard.
+//!
+//! M236: ranges are LIVE — state is
+//! `veyra_dom::live_range::LiveRangeState`, registered in the
+//! dom registry; the central mutation primitives
+//! (append/insert/remove/detach) plus replace-data / split /
+//! normalize hooks adjust every boundary per the DOM
+//! Standard. Character-data offsets are UTF-16 code units
+//! (was: char indices — astral text now measures like JS).
+//! Setters throw spec exceptions (`IndexSizeError` past the
+//! container length, `InvalidNodeTypeError` for doctype /
+//! parentless setStartBefore) instead of clamping. Queries:
+//! `compareBoundaryPoints`, `intersectsNode`,
+//! `isPointInRange`, `comparePoint`, `detach` (no-op).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -44,6 +53,10 @@ use boa_engine::object::{
 use boa_engine::JsData;
 use boa_gc::{custom_trace, Finalize, Trace};
 
+use veyra_dom::live_range::{
+    boundary_length, new_live_range, on_replace_data, on_split, slice_utf16, suppress,
+    LiveRangeRef, LiveRangeState,
+};
 use veyra_dom::{
     append_child, clone_node, insert_before, parent_node, remove_child, text_content, Node,
     NodeKind, NodeRef,
@@ -56,26 +69,15 @@ use crate::bindings::{
 use crate::domrect::new_dom_rect;
 use crate::runtime::{HostState, JsError};
 
-/// Mutable state of one `Range` object, shared between the JS
-/// object (`RangeData`) and the Rust methods — the `EventState`
-/// pattern (`Rc<RefCell<…>>`, so methods can move the
-/// boundaries). Holds only `NodeRef`s and offsets, so the empty
-/// `Trace` impl is sound. `Clone` (M58): `Selection.addRange`
-/// / `getRangeAt` copy the boundaries instead of aliasing the
-/// caller's `Range` object.
-#[derive(Debug, Clone)]
-pub(crate) struct RangeState {
-    pub start: NodeRef,
-    pub start_offset: usize,
-    pub end: NodeRef,
-    pub end_offset: usize,
-}
+/// M236: range state IS the dom live-range state (registered
+/// for boundary adjustment). Alias kept for call-site churn.
+pub(crate) type RangeState = LiveRangeState;
 
 /// JS projection of a `Range`. Holds only the shared `RangeState`
 /// (plain Rust data, no GC-managed pointer).
 #[derive(Debug)]
 pub(crate) struct RangeData {
-    pub state: Rc<RefCell<RangeState>>,
+    pub state: LiveRangeRef,
 }
 
 unsafe impl Trace for RangeData {
@@ -87,7 +89,7 @@ impl Finalize for RangeData {}
 impl JsData for RangeData {}
 
 /// `this` must be a `Range` object.
-pub(crate) fn this_range(this: &BoaValue) -> Result<Rc<RefCell<RangeState>>, BoaError> {
+pub(crate) fn this_range(this: &BoaValue) -> Result<LiveRangeRef, BoaError> {
     let Some(obj) = this.as_object() else {
         return Err(type_error("method called on a non-Range object"));
     };
@@ -105,23 +107,14 @@ pub(crate) fn new_range(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
 ) -> Result<JsObject, BoaError> {
-    range_with_state(
-        RangeState {
-            start: root.clone(),
-            start_offset: 0,
-            end: root.clone(),
-            end_offset: 0,
-        },
-        ctx,
-        state,
-    )
+    range_with_state(new_live_range(root.clone(), 0, root.clone(), 0), ctx, state)
 }
 
-/// Build a fresh `Range` object with the given boundaries (M58:
-/// `Selection.getRangeAt` returns a copy, never the stored
-/// range itself).
+/// Wrap an EXISTING live-range state in a `Range` object
+/// (M236: `Selection.getRangeAt` returns the stored range
+/// itself — identity; the caller caches the JS object).
 pub(crate) fn range_with_state(
-    range_state: RangeState,
+    range_state: LiveRangeRef,
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
 ) -> Result<JsObject, BoaError> {
@@ -129,28 +122,68 @@ pub(crate) fn range_with_state(
         Some(proto) => proto,
         None => return Err(type_error("Range prototype not installed")),
     };
-    let data = RangeData {
-        state: Rc::new(RefCell::new(range_state)),
-    };
+    let data = RangeData { state: range_state };
     Ok(ObjectInitializer::with_native_data_and_proto(data, proto, ctx).build())
 }
 
-/// Length of a boundary container: characters of a text /
-/// comment node, child count of an element / document, 0 for
-/// anything else. Offsets are CHAR indices (the M38 convention
-/// — for BMP text that equals JS's UTF-16 units). `pub(crate)`
-/// (M58): `Selection.collapse` / `selectAllChildren` clamp /
-/// measure the same way.
-pub(crate) fn node_length(node: &NodeRef) -> usize {
-    match &node.borrow().kind {
-        NodeKind::Text(data) | NodeKind::Comment(data) => data.chars().count(),
-        NodeKind::Element(_) | NodeKind::Document => node.borrow().children.len(),
-        _ => 0,
+/// If `range` is the document selection's range, queue a
+/// coalesced `selectionchange` (weak back-reference: identity
+/// comparison against the selection's state, no back-pointer
+/// stored in the range).
+pub(crate) fn note_range_changed(state: &Rc<RefCell<HostState>>, range: &LiveRangeRef) {
+    let selected = state.borrow().selection.borrow().clone();
+    if let Some(selected) = selected.as_ref() {
+        if Rc::ptr_eq(selected, range) {
+            crate::selection::queue_selectionchange(state);
+        }
     }
+}
+
+/// Length of a boundary container (M236: UTF-16 units for
+/// character data, child count otherwise).
+pub(crate) fn node_length(node: &NodeRef) -> usize {
+    boundary_length(node)
 }
 
 /// Index of `node` among its parent's children, or `None` when
 /// it has no parent.
+/// Spec boundary offset: WebIDL unsigned long (NaN → 0,
+/// negative wraps huge), past container length →
+/// `IndexSizeError`; doctype container →
+/// `InvalidNodeTypeError`.
+pub(crate) fn boundary_offset(
+    args: &[BoaValue],
+    i: usize,
+    container: &NodeRef,
+    ctx: &mut Context,
+) -> Result<usize, BoaError> {
+    if matches!(container.borrow().kind, NodeKind::DocumentType { .. }) {
+        return Err(throw_dom_exception(
+            ctx,
+            "InvalidNodeTypeError",
+            "boundary point node is a DocumentType",
+        ));
+    }
+    let v = args.get(i).and_then(|v| v.as_number()).unwrap_or(0.0);
+    let offset = if v.is_nan() || v < 0.0 {
+        if v < 0.0 {
+            usize::MAX
+        } else {
+            0
+        }
+    } else {
+        v as usize
+    };
+    if offset > node_length(container) {
+        return Err(throw_dom_exception(
+            ctx,
+            "IndexSizeError",
+            "boundary offset out of range",
+        ));
+    }
+    Ok(offset)
+}
+
 fn child_index(node: &NodeRef) -> Option<usize> {
     let parent = parent_node(node)?;
     let index = parent
@@ -259,11 +292,9 @@ fn common_ancestor(a: &NodeRef, b: &NodeRef) -> Option<NodeRef> {
     None
 }
 
-/// Clamp an offset argument to a container's length (Veyra's
-/// convention elsewhere is clamping, not `IndexSizeError` —
-/// see `setSelectionRange`, M38). Missing / non-numeric → 0,
-/// NaN → 0, negatives saturate to 0 via the `as usize` cast.
-/// `pub(crate)` (M58): `Selection.collapse` clamps the same way.
+/// Clamp an offset argument (text-control convention).
+/// Range/Selection boundary setters use `boundary_offset`
+/// (spec exceptions) instead.
 pub(crate) fn clamp_offset(args: &[BoaValue], i: usize, container: &NodeRef) -> usize {
     let len = node_length(container);
     let v = args.get(i).and_then(|v| v.as_number()).unwrap_or(0.0);
@@ -360,24 +391,21 @@ fn collect_text(
     }
     match &node.borrow().kind {
         NodeKind::Text(data) => {
-            let chars: Vec<char> = data.chars().collect();
             if !*started {
                 if Rc::ptr_eq(node, &range.start) {
                     *started = true;
                     if Rc::ptr_eq(node, &range.end) {
-                        let end = range.end_offset.min(chars.len());
-                        out.extend(chars[range.start_offset.min(end)..end].iter());
+                        out.push_str(&slice_utf16(data, range.start_offset, range.end_offset));
                         *finished = true;
                     } else {
-                        out.extend(chars[range.start_offset.min(chars.len())..].iter());
+                        out.push_str(&slice_utf16(data, range.start_offset, usize::MAX));
                     }
                 }
             } else if Rc::ptr_eq(node, &range.end) {
-                let end = range.end_offset.min(chars.len());
-                out.extend(chars[..end].iter());
+                out.push_str(&slice_utf16(data, 0, range.end_offset));
                 *finished = true;
             } else {
-                out.extend(chars.iter());
+                out.push_str(data);
             }
         }
         NodeKind::Element(_) | NodeKind::Document => {
@@ -457,10 +485,7 @@ fn set_char_data(node: &NodeRef, data: String) {
 }
 
 fn slice_chars(s: &str, from: usize, to: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let from = from.min(chars.len());
-    let to = to.min(chars.len()).max(from);
-    chars[from..to].iter().collect()
+    slice_utf16(s, from, to)
 }
 
 /// Node fully contained in range: start at-or-before the node,
@@ -523,6 +548,9 @@ fn contents(range: &RangeState, mode: ContentsMode) -> NodeRef {
                 let _ = append_child(&fragment, clone);
             }
             if mode != ContentsMode::Clone {
+                // M236 replace-data hook: other live ranges in
+                // the deleted span collapse to its start.
+                on_replace_data(first, range.start_offset, to - range.start_offset, 0);
                 let kept = if same_partial {
                     format!(
                         "{}{}",
@@ -545,6 +573,7 @@ fn contents(range: &RangeState, mode: ContentsMode) -> NodeRef {
                 start_offset: range.start_offset,
                 end: sub_end.0,
                 end_offset: sub_end.1,
+                changed: false,
             };
             let inner = contents(&sub, mode);
             if mode != ContentsMode::Delete {
@@ -562,6 +591,8 @@ fn contents(range: &RangeState, mode: ContentsMode) -> NodeRef {
                 let _ = append_child(&fragment, clone_node(&child, true));
             }
             ContentsMode::Extract => {
+                // Move, not remove: ranges inside follow.
+                let _guard = suppress();
                 let _ = append_child(&fragment, child);
             }
             ContentsMode::Delete => {
@@ -581,6 +612,7 @@ fn contents(range: &RangeState, mode: ContentsMode) -> NodeRef {
                     let _ = append_child(&fragment, clone);
                 }
                 if mode != ContentsMode::Clone {
+                    on_replace_data(last, 0, range.end_offset, 0);
                     let kept = slice_chars(&char_data(last), range.end_offset, usize::MAX);
                     set_char_data(last, kept);
                 }
@@ -590,6 +622,7 @@ fn contents(range: &RangeState, mode: ContentsMode) -> NodeRef {
                     start_offset: 0,
                     end: range.end.clone(),
                     end_offset: range.end_offset,
+                    changed: false,
                 };
                 let inner = contents(&sub, mode);
                 if mode != ContentsMode::Delete {
@@ -640,8 +673,14 @@ fn insert_node_at(range: &mut RangeState, node: NodeRef) -> Result<(), String> {
         set_char_data(&new_node, tail);
         let next = child_index(&range.start)
             .and_then(|i| parent.borrow().children.get(i + 1).cloned());
-        insert_before(&parent, new_node.clone(), next.as_ref())
-            .map_err(|_| "HierarchyRequestError".to_string())?;
+        // M236 split hook adjusts other ranges; the tail
+        // insertion itself must not re-shift parent boundaries.
+        on_split(&range.start.clone(), range.start_offset, &new_node);
+        {
+            let _guard = suppress();
+            insert_before(&parent, new_node.clone(), next.as_ref())
+                .map_err(|_| "HierarchyRequestError".to_string())?;
+        }
         (parent, Some(new_node))
     } else {
         let reference = range
@@ -690,10 +729,10 @@ pub(crate) fn build_range_proto(
     // Boundary setters. Setting a boundary past the other one
     // pulls the other along (spec: the range collapses to the
     // new point) — `compare_points` decides the order.
-    set_method(&proto, ctx, state, "setStart", 2, |this, args, _state, _ctx| {
+    set_method(&proto, ctx, state, "setStart", 2, |this, args, state, ctx| {
         let range = this_range(this)?;
         let node = arg_node(args, 0)?;
-        let offset = clamp_offset(args, 1, &node);
+        let offset = boundary_offset(args, 1, &node, ctx)?;
         let mut r = range.borrow_mut();
         r.start = node.clone();
         r.start_offset = offset;
@@ -701,12 +740,14 @@ pub(crate) fn build_range_proto(
             r.end = r.start.clone();
             r.end_offset = r.start_offset;
         }
+        drop(r);
+        note_range_changed(state, &range);
         Ok(BoaValue::undefined())
     });
-    set_method(&proto, ctx, state, "setEnd", 2, |this, args, _state, _ctx| {
+    set_method(&proto, ctx, state, "setEnd", 2, |this, args, state, ctx| {
         let range = this_range(this)?;
         let node = arg_node(args, 0)?;
-        let offset = clamp_offset(args, 1, &node);
+        let offset = boundary_offset(args, 1, &node, ctx)?;
         let mut r = range.borrow_mut();
         r.end = node.clone();
         r.end_offset = offset;
@@ -714,6 +755,8 @@ pub(crate) fn build_range_proto(
             r.start = r.end.clone();
             r.start_offset = r.end_offset;
         }
+        drop(r);
+        note_range_changed(state, &range);
         Ok(BoaValue::undefined())
     });
 
@@ -727,11 +770,11 @@ pub(crate) fn build_range_proto(
         state,
         "setStartBefore",
         1,
-        |this, args, _state, _ctx| {
+        |this, args, state, ctx| {
             let range = this_range(this)?;
             let node = arg_node(args, 0)?;
             let Some(parent) = parent_node(&node) else {
-                return Err(type_error("setStartBefore() requires a node with a parent"));
+                return Err(throw_dom_exception(ctx, "InvalidNodeTypeError", "setStartBefore() requires a node with a parent"));
             };
             let Some(index) = child_index(&node) else {
                 return Err(type_error("setStartBefore() requires a node with a parent"));
@@ -752,14 +795,14 @@ pub(crate) fn build_range_proto(
         state,
         "setStartAfter",
         1,
-        |this, args, _state, _ctx| {
+        |this, args, state, ctx| {
             let range = this_range(this)?;
             let node = arg_node(args, 0)?;
             let Some(parent) = parent_node(&node) else {
-                return Err(type_error("setStartAfter() requires a node with a parent"));
+                return Err(throw_dom_exception(ctx, "InvalidNodeTypeError", "setStartAfter() requires a node with a parent"));
             };
             let Some(index) = child_index(&node) else {
-                return Err(type_error("setStartAfter() requires a node with a parent"));
+                return Err(throw_dom_exception(ctx, "InvalidNodeTypeError", "setStartAfter() requires a node with a parent"));
             };
             let mut r = range.borrow_mut();
             r.start = parent;
@@ -777,14 +820,14 @@ pub(crate) fn build_range_proto(
         state,
         "setEndBefore",
         1,
-        |this, args, _state, _ctx| {
+        |this, args, state, ctx| {
             let range = this_range(this)?;
             let node = arg_node(args, 0)?;
             let Some(parent) = parent_node(&node) else {
-                return Err(type_error("setEndBefore() requires a node with a parent"));
+                return Err(throw_dom_exception(ctx, "InvalidNodeTypeError", "setEndBefore() requires a node with a parent"));
             };
             let Some(index) = child_index(&node) else {
-                return Err(type_error("setEndBefore() requires a node with a parent"));
+                return Err(throw_dom_exception(ctx, "InvalidNodeTypeError", "setEndBefore() requires a node with a parent"));
             };
             let mut r = range.borrow_mut();
             r.end = parent;
@@ -802,14 +845,14 @@ pub(crate) fn build_range_proto(
         state,
         "setEndAfter",
         1,
-        |this, args, _state, _ctx| {
+        |this, args, state, ctx| {
             let range = this_range(this)?;
             let node = arg_node(args, 0)?;
             let Some(parent) = parent_node(&node) else {
-                return Err(type_error("setEndAfter() requires a node with a parent"));
+                return Err(throw_dom_exception(ctx, "InvalidNodeTypeError", "setEndAfter() requires a node with a parent"));
             };
             let Some(index) = child_index(&node) else {
-                return Err(type_error("setEndAfter() requires a node with a parent"));
+                return Err(throw_dom_exception(ctx, "InvalidNodeTypeError", "setEndAfter() requires a node with a parent"));
             };
             let mut r = range.borrow_mut();
             r.end = parent;
@@ -822,7 +865,7 @@ pub(crate) fn build_range_proto(
         },
     );
 
-    set_method(&proto, ctx, state, "selectNode", 1, |this, args, _state, _ctx| {
+    set_method(&proto, ctx, state, "selectNode", 1, |this, args, state, ctx| {
         let range = this_range(this)?;
         let node = arg_node(args, 0)?;
         // M58: a DocumentType node cannot be selected (the spec
@@ -830,21 +873,25 @@ pub(crate) fn build_range_proto(
         // `DOMException`, so the named `TypeError` convention
         // applies).
         if matches!(node.borrow().kind, NodeKind::DocumentType { .. }) {
-            return Err(type_error(
+            return Err(throw_dom_exception(
+                ctx,
+                "InvalidNodeTypeError",
                 "selectNode() cannot be called on a DocumentType node",
             ));
         }
         let Some(parent) = parent_node(&node) else {
-            return Err(type_error("selectNode() requires a node with a parent"));
+            return Err(throw_dom_exception(ctx, "InvalidNodeTypeError", "selectNode() requires a node with a parent"));
         };
         let Some(index) = child_index(&node) else {
-            return Err(type_error("selectNode() requires a node with a parent"));
+            return Err(throw_dom_exception(ctx, "InvalidNodeTypeError", "selectNode() requires a node with a parent"));
         };
         let mut r = range.borrow_mut();
         r.start = parent.clone();
         r.start_offset = index;
         r.end = parent;
         r.end_offset = index + 1;
+        drop(r);
+        note_range_changed(state, &range);
         Ok(BoaValue::undefined())
     });
     set_method(
@@ -853,12 +900,14 @@ pub(crate) fn build_range_proto(
         state,
         "selectNodeContents",
         1,
-        |this, args, _state, _ctx| {
+        |this, args, state, ctx| {
             let range = this_range(this)?;
             let node = arg_node(args, 0)?;
             // M58: same DocumentType guard as `selectNode`.
             if matches!(node.borrow().kind, NodeKind::DocumentType { .. }) {
-                return Err(type_error(
+                return Err(throw_dom_exception(
+                    ctx,
+                    "InvalidNodeTypeError",
                     "selectNodeContents() cannot be called on a DocumentType node",
                 ));
             }
@@ -871,7 +920,7 @@ pub(crate) fn build_range_proto(
             Ok(BoaValue::undefined())
         },
     );
-    set_method(&proto, ctx, state, "collapse", 0, |this, args, _state, _ctx| {
+    set_method(&proto, ctx, state, "collapse", 0, |this, args, state, _ctx| {
         let range = this_range(this)?;
         let to_start = args.first().and_then(|v| v.as_boolean()).unwrap_or(false);
         let mut r = range.borrow_mut();
@@ -882,12 +931,20 @@ pub(crate) fn build_range_proto(
             r.start = r.end.clone();
             r.start_offset = r.end_offset;
         }
+        drop(r);
+        note_range_changed(state, &range);
         Ok(BoaValue::undefined())
     });
     set_method(&proto, ctx, state, "cloneRange", 0, |this, _args, state, ctx| {
         let range = this_range(this)?;
         let snapshot = range.borrow().clone();
-        Ok(BoaValue::from(range_with_state(snapshot, ctx, state)?))
+        let cloned = new_live_range(
+            snapshot.start,
+            snapshot.start_offset,
+            snapshot.end,
+            snapshot.end_offset,
+        );
+        Ok(BoaValue::from(range_with_state(cloned, ctx, state)?))
     });
 
 
@@ -972,6 +1029,77 @@ pub(crate) fn build_range_proto(
         }
         drop(r);
         mark_mutated(state);
+        Ok(BoaValue::undefined())
+    });
+
+    // -- M236 queries --
+    set_method(&proto, ctx, state, "compareBoundaryPoints", 2, |this, args, _state, ctx| {
+        let range = this_range(this)?;
+        let how = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as i32;
+        let other = this_range(args.get(1).unwrap_or(&BoaValue::undefined()))?;
+        let (a, b) = (range.borrow(), other.borrow());
+        // Different roots -> WrongDocumentError (spec).
+        let root_of = |n: &NodeRef| {
+            let mut cur = n.clone();
+            while let Some(parent) = parent_node(&cur) { cur = parent; }
+            cur
+        };
+        if !Rc::ptr_eq(&root_of(&a.start), &root_of(&b.start)) {
+            return Err(throw_dom_exception(ctx, "WrongDocumentError", "ranges are in different documents"));
+        }
+        let result = match how {
+            0 => compare_points(&a.start, a.start_offset, &b.start, b.start_offset),
+            1 => compare_points(&a.end, a.end_offset, &b.start, b.start_offset),
+            2 => compare_points(&a.end, a.end_offset, &b.end, b.end_offset),
+            3 => compare_points(&a.start, a.start_offset, &b.end, b.end_offset),
+            _ => return Err(throw_dom_exception(ctx, "NotSupportedError", "compareBoundaryPoints() how value not supported")),
+        };
+        Ok(BoaValue::from(result as f64))
+    });
+    set_method(&proto, ctx, state, "comparePoint", 2, |this, args, _state, ctx| {
+        let range = this_range(this)?;
+        let node = arg_node(args, 0)?;
+        let offset = boundary_offset(args, 1, &node, ctx)?;
+        let r = range.borrow();
+        let root_of = |n: &NodeRef| { let mut cur = n.clone(); while let Some(parent) = parent_node(&cur) { cur = parent; } cur };
+        if !Rc::ptr_eq(&root_of(&r.start), &root_of(&node)) {
+            return Err(throw_dom_exception(ctx, "WrongDocumentError", "point is in a different document"));
+        }
+        if compare_points(&node, offset, &r.start, r.start_offset) < 0 {
+            return Ok(BoaValue::from(-1.0));
+        }
+        if compare_points(&node, offset, &r.end, r.end_offset) > 0 {
+            return Ok(BoaValue::from(1.0));
+        }
+        Ok(BoaValue::from(0.0))
+    });
+    set_method(&proto, ctx, state, "isPointInRange", 2, |this, args, _state, ctx| {
+        let range = this_range(this)?;
+        let node = arg_node(args, 0)?;
+        let offset = boundary_offset(args, 1, &node, ctx)?;
+        let r = range.borrow();
+        Ok(js_bool(
+            compare_points(&node, offset, &r.start, r.start_offset) >= 0
+                && compare_points(&node, offset, &r.end, r.end_offset) <= 0,
+        ))
+    });
+    set_method(&proto, ctx, state, "intersectsNode", 1, |this, args, _state, _ctx| {
+        let range = this_range(this)?;
+        let node = arg_node(args, 0)?;
+        let Some(parent) = parent_node(&node) else {
+            return Ok(js_bool(false));
+        };
+        let Some(index) = child_index(&node) else {
+            return Ok(js_bool(false));
+        };
+        let r = range.borrow();
+        Ok(js_bool(
+            compare_points(&r.start, r.start_offset, &parent, index + 1) < 0
+                && compare_points(&r.end, r.end_offset, &parent, index) > 0,
+        ))
+    });
+    set_method(&proto, ctx, state, "detach", 0, |this, _args, _state, _ctx| {
+        let _ = this_range(this)?;
         Ok(BoaValue::undefined())
     });
 
@@ -1074,6 +1202,14 @@ pub(crate) fn build_range_proto(
         },
     );
     define_accessor(&proto, "commonAncestorContainer", Some(get), None, ctx)?;
+    for (name, value) in [
+        ("START_TO_START", 0.0),
+        ("START_TO_END", 1.0),
+        ("END_TO_END", 2.0),
+        ("END_TO_START", 3.0),
+    ] {
+        let _ = proto.set(js_string!(name), BoaValue::from(value), false, ctx);
+    }
 
     Ok(proto)
 }
@@ -1100,6 +1236,14 @@ pub(crate) fn build_range_constructor(
         .constructor(true)
         .build();
     if let Some(ctor_obj) = BoaValue::from(ctor.clone()).as_object() {
+        for (name, value) in [
+            ("START_TO_START", 0.0),
+            ("START_TO_END", 1.0),
+            ("END_TO_END", 2.0),
+            ("END_TO_START", 3.0),
+        ] {
+            let _ = ctor_obj.set(js_string!(name), BoaValue::from(value), false, ctx);
+        }
         let _ = ctor_obj.set(js_string!("prototype"), range_proto.clone(), false, ctx);
         let _ = range_proto.set(js_string!("constructor"), ctor.clone(), false, ctx);
     }
