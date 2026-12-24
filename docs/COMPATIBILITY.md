@@ -279,3 +279,6 @@ Constraint validation: ValidityState, checkValidity/reportValidity, invalid even
 
 ## Since M238
 AbortSignal.timeout/any/abort, reason/throwIfAborted, addEventListener {signal} honored.
+
+## Since M239
+CSSOM Tier 1 live model replaces the M223 snapshot: styleSheets/cssRules SameObject live, insertRule/deleteRule with ED error order, constructable CSSStyleSheet + replace/replaceSync (@import dropped), adoptedStyleSheets ObservableArray on Document/ShadowRoot with sharing propagation and cascade order after same-root style/link, MediaList, consistent declaration. Remainders: grouping nested declarations, conditionText mutation, @keyframes/@page absent from cssRules, author-spelling serialization, full-recollect invalidation, named access absent.

@@ -6,6 +6,7 @@
 //! selectors into an AST and computes specificity.
 
 pub mod calc;
+pub mod cssom;
 pub mod error;
 pub mod media;
 pub mod parser;

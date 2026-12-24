@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use veyra_css::cssom::{media_list_text, parse_media_list, SheetRef, SheetState};
 use veyra_css::{
     container_condition_applies, media_query_applies, parse_inline_style, ColorScheme, Combinator, CssRule,
     CssStyleDeclaration, CssValue, LengthUnit, PseudoClass, ReducedMotion, Stylesheet, Viewport,
@@ -67,6 +68,9 @@ impl ComputedStyle {
 pub struct ExternalStylesheet {
     pub href: String,
     pub media: String,
+    /// M239: owner `<link>` node pointer, so the engine can
+    /// populate the node's live CSSOM sheet state on fetch.
+    pub node: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -143,6 +147,7 @@ pub fn collect_author_stylesheets(doc: &Document) -> (Vec<Stylesheet>, Vec<Exter
         match sheet {
             AuthorSheet::Inline { sheet: s, .. } => sheets.push(s),
             AuthorSheet::External(e) => external.push(e),
+            AuthorSheet::Adopted(s) => sheets.push(s),
         }
     }
     (sheets, external)
@@ -164,6 +169,132 @@ pub enum AuthorSheet {
         node: usize,
     },
     External(ExternalStylesheet),
+    /// M239: an adopted constructed sheet (document root),
+    /// materialized from live CSSOM state, media wrapped,
+    /// disabled filtered. After the root's own style/link
+    /// sheets; duplicates appear per adoption.
+    Adopted(Stylesheet),
+}
+
+/// M239: the live CSSOM sheet state attached to a node, if any.
+pub fn sheet_state_of(node: &NodeRef) -> Option<SheetRef> {
+    node.borrow()
+        .sheet_state
+        .as_ref()
+        .and_then(|any| any.downcast_ref::<SheetRef>().cloned())
+}
+
+/// M239: attach a sheet state to its owner node.
+pub fn attach_sheet_state(node: &NodeRef, state: &SheetRef) {
+    node.borrow_mut().sheet_state =
+        Some(Rc::new(state.clone()) as Rc<dyn std::any::Any>);
+}
+
+/// M239: the adopted-sheets backing list of a Document or
+/// ShadowRoot node, created on first use. The JS
+/// `adoptedStyleSheets` ObservableArray and the cascade read
+/// this one list — that sharing is the point.
+pub fn adopted_list_ref(root: &NodeRef) -> Rc<std::cell::RefCell<Vec<SheetRef>>> {
+    if let Some(existing) = root.borrow().adopted_sheets.as_ref().and_then(|any| {
+        any.downcast_ref::<Rc<std::cell::RefCell<Vec<SheetRef>>>>()
+            .cloned()
+    }) {
+        return existing;
+    }
+    let list = Rc::new(std::cell::RefCell::new(Vec::new()));
+    root.borrow_mut().adopted_sheets =
+        Some(Rc::new(list.clone()) as Rc<dyn std::any::Any>);
+    list
+}
+
+/// M239: snapshot of a root's adopted sheets, array order,
+/// duplicates kept.
+pub fn adopted_sheets_of(root: &NodeRef) -> Vec<SheetRef> {
+    adopted_list_ref(root).borrow().clone()
+}
+
+/// M239: sync an owner element's `media`/`disabled`/`title`/
+/// `rel` attributes into its sheet state when they changed
+/// since the last sync (CSSOM-side mutations survive
+/// untouched attributes).
+pub fn sync_owner_attrs(node: &NodeRef, state: &SheetRef) {
+    let (media_attr, disabled_attr, title_attr, alternate) = {
+        let n = node.borrow();
+        (
+            n.get_attribute("media").map(|v| v.to_string()),
+            Some(n.get_attribute("disabled").is_some()),
+            n.get_attribute("title").map(|v| v.to_string()),
+            n.get_attribute("rel")
+                .map(|rel| {
+                    rel.split_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("alternate"))
+                })
+                .unwrap_or(false),
+        )
+    };
+    let mut s = state.borrow_mut();
+    if s.sync_media_attr != media_attr {
+        s.media = parse_media_list(media_attr.as_deref().unwrap_or(""));
+        s.sync_media_attr = media_attr;
+    }
+    if s.sync_disabled_attr != disabled_attr {
+        s.disabled = disabled_attr.unwrap_or(false);
+        s.sync_disabled_attr = disabled_attr;
+    }
+    if let Some(title) = title_attr {
+        s.title = title;
+    }
+    s.alternate = alternate;
+}
+
+/// M239: get or create the live sheet state for a `<style>`
+/// element, re-parsing when the element text diverged from
+/// the text last synced (author textContent writes win;
+/// CSSOM mutations do not touch the text).
+pub fn style_element_sheet(node: &NodeRef) -> SheetRef {
+    let text = veyra_dom::text_content(node);
+    if let Some(state) = sheet_state_of(node) {
+        let diverged = state.borrow().source_text.as_deref() != Some(text.as_str());
+        if diverged {
+            SheetState::replace_with_stylesheet(
+                &state,
+                &Stylesheet::parse(&text),
+                false,
+            );
+            state.borrow_mut().source_text = Some(text);
+        }
+        sync_owner_attrs(node, &state);
+        return state;
+    }
+    let state = SheetState::from_stylesheet(&Stylesheet::parse(&text));
+    {
+        let mut s = state.borrow_mut();
+        s.owner_node = Rc::as_ptr(node) as usize;
+        s.source_text = Some(text);
+    }
+    attach_sheet_state(node, &state);
+    sync_owner_attrs(node, &state);
+    state
+}
+
+/// M239: materialize a sheet state for the cascade, wrapping
+/// its media list as a condition. `None` when disabled.
+pub fn materialize_for_cascade(state: &SheetRef) -> Option<Stylesheet> {
+    let (disabled, media) = {
+        let s = state.borrow();
+        (s.disabled, s.media.clone())
+    };
+    if disabled {
+        return None;
+    }
+    let mut sheet = SheetState::materialize(state);
+    if !media.is_empty() {
+        sheet.rules = vec![CssRule::Media {
+            condition: media_list_text(&media),
+            rules: sheet.rules,
+        }];
+    }
+    Some(sheet)
 }
 
 /// Author stylesheets in document order, so an external sheet takes
@@ -173,49 +304,76 @@ pub enum AuthorSheet {
 pub fn collect_author_stylesheets_ordered(doc: &Document) -> Vec<AuthorSheet> {
     let mut sheets = Vec::new();
     for node in descendants_inclusive(&doc.root) {
-        let borrowed = node.borrow();
-        if !borrowed.is_element() {
-            continue;
-        }
-        let Some(tag) = borrowed.tag_name().map(|t| t.to_ascii_lowercase()) else {
-            continue;
+        let (tag, ty, disabled_attr, rel, href, media_attr, nonce) = {
+            let borrowed = node.borrow();
+            if !borrowed.is_element() {
+                continue;
+            }
+            let Some(tag) = borrowed.tag_name().map(|t| t.to_ascii_lowercase()) else {
+                continue;
+            };
+            (
+                tag,
+                borrowed.get_attribute("type").unwrap_or("").to_string(),
+                borrowed.get_attribute("disabled").is_some(),
+                borrowed.get_attribute("rel").unwrap_or("").to_string(),
+                borrowed.get_attribute("href").unwrap_or("").to_string(),
+                borrowed.get_attribute("media").unwrap_or("all").to_string(),
+                borrowed.get_attribute("nonce").map(|n| n.to_string()),
+            )
         };
         if tag == "style" {
-            let ty = borrowed.get_attribute("type").unwrap_or("");
             if !ty.is_empty() && !ty.eq_ignore_ascii_case("text/css") {
                 continue;
             }
-            // M207 A200-M27: a disabled style element does not
-            // apply; its media attribute gates the sheet.
-            if borrowed.get_attribute("disabled").is_some() {
+            // M207 A200-M27 + M239: a disabled style element
+            // does not apply (attribute or CSSOM sheet flag);
+            // live CSSOM state is the source of truth, so
+            // insertRule mutations apply and text edits re-sync.
+            if disabled_attr {
                 continue;
             }
-            let media = borrowed.get_attribute("media").unwrap_or("").to_string();
-            let nonce = borrowed
-                .get_attribute("nonce")
-                .map(|n| n.to_string());
-            drop(borrowed);
-            let css = veyra_dom::text_content(&node);
-            let mut sheet = Stylesheet::parse(&css);
-            if !media.trim().is_empty() {
-                sheet.rules = vec![veyra_css::CssRule::Media {
-                    condition: media,
-                    rules: std::mem::take(&mut sheet.rules),
-                }];
-            }
+            let state = style_element_sheet(&node);
+            let Some(sheet) = materialize_for_cascade(&state) else {
+                continue;
+            };
             sheets.push(AuthorSheet::Inline {
                 sheet,
                 nonce,
                 node: Rc::as_ptr(&node) as *const () as usize,
             });
         } else if tag == "link" {
-            let rel = borrowed.get_attribute("rel").unwrap_or("");
-            let is_sheet = rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet"));
-            if is_sheet && borrowed.get_attribute("disabled").is_none() {
-                let href = borrowed.get_attribute("href").unwrap_or("").to_string();
-                let media = borrowed.get_attribute("media").unwrap_or("all").to_string();
-                sheets.push(AuthorSheet::External(ExternalStylesheet { href, media }));
+            let is_sheet = rel
+                .split_ascii_whitespace()
+                .any(|r| r.eq_ignore_ascii_case("stylesheet"));
+            if is_sheet && !disabled_attr {
+                let mut media = media_attr;
+                if let Some(state) = sheet_state_of(&node) {
+                    sync_owner_attrs(&node, &state);
+                    if state.borrow().disabled {
+                        continue;
+                    }
+                    let state_media = state.borrow().media.clone();
+                    media = if state_media.is_empty() {
+                        "all".to_string()
+                    } else {
+                        media_list_text(&state_media)
+                    };
+                }
+                sheets.push(AuthorSheet::External(ExternalStylesheet {
+                    href,
+                    media,
+                    node: Rc::as_ptr(&node) as *const () as usize,
+                }));
             }
+        }
+    }
+    // M239: adopted constructed sheets cascade after the
+    // document's own style/link sheets, in array order,
+    // duplicates included.
+    for state in adopted_sheets_of(&doc.root) {
+        if let Some(sheet) = materialize_for_cascade(&state) {
+            sheets.push(AuthorSheet::Adopted(sheet));
         }
     }
     sheets
@@ -1538,6 +1696,11 @@ fn composed_nodes(root: &NodeRef) -> Vec<(NodeRef, Option<usize>)> {
         };
         if let Some(sr) = shadow {
             let ptr = Rc::as_ptr(&sr) as usize;
+            // M239: the shadow root itself joins the composed
+            // list (scope = its own pointer) so shadow_compiled
+            // can read its adoptedStyleSheets; compute skips
+            // non-elements.
+            out.push((sr.clone(), Some(ptr)));
             for child in sr.borrow().children.clone() {
                 walk(&child, Some(ptr), out);
             }
@@ -1568,14 +1731,32 @@ fn shadow_compiled(
         .cloned()
         .collect();
     let mut sheets: Vec<(Stylesheet, Origin)> = Vec::new();
+    // M239: adopted sheets cascade after the shadow tree's
+    // own <style> sheets.
+    let mut adopted: Vec<Stylesheet> = Vec::new();
     for (node, scope) in nodes {
         if *scope != Some(root_ptr) {
             continue;
         }
+        if matches!(node.borrow().kind, veyra_dom::NodeKind::ShadowRoot { .. }) {
+            for state in adopted_sheets_of(node) {
+                if let Some(sheet) = materialize_for_cascade(&state) {
+                    adopted.push(sheet);
+                }
+            }
+            continue;
+        }
         let is_style = node.borrow().tag_name_lower().as_deref() == Some("style");
         if is_style && node.borrow().get_attribute("disabled").is_none() {
-            sheets.push((Stylesheet::parse(&veyra_dom::text_content(node)), Origin::Author));
+            // M239: live state (insertRule mutations apply).
+            let state = style_element_sheet(node);
+            if let Some(sheet) = materialize_for_cascade(&state) {
+                sheets.push((sheet, Origin::Author));
+            }
         }
+    }
+    for sheet in adopted {
+        sheets.push((sheet, Origin::Author));
     }
     let base = rules.len();
     let mut shadow_rules = compile_sheets(&sheets, viewport);

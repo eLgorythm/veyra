@@ -437,10 +437,17 @@ impl Engine {
                 .set_inline_style_attr_allowed(frame_policy.allows_inline_style_attr());
             let mut sheets = vec![(crate::user_agent_stylesheet(), veyra_style::Origin::UserAgent)];
             for sheet in crate::collect_author_stylesheets_ordered(&doc) {
-                if let crate::AuthorSheet::Inline { sheet, nonce, .. } = sheet {
-                    if frame_policy.allows_inline_style_elem(nonce.as_deref()) {
+                match sheet {
+                    crate::AuthorSheet::Inline { sheet, nonce, .. } => {
+                        if frame_policy.allows_inline_style_elem(nonce.as_deref()) {
+                            sheets.push((sheet, veyra_style::Origin::Author));
+                        }
+                    }
+                    // M239: adopted constructed sheets.
+                    crate::AuthorSheet::Adopted(sheet) => {
                         sheets.push((sheet, veyra_style::Origin::Author));
                     }
+                    crate::AuthorSheet::External(_) => {}
                 }
             }
             style_engine.set_stylesheets(sheets);

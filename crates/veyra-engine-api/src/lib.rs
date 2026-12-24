@@ -658,11 +658,30 @@ fn live_style_map(
                     .and_then(|b| b.resolve(&ext.href).ok())
                     .map(|u| u.to_display())
                     .or_else(|| parse_url(&ext.href).ok().map(|u| u.to_display()));
-                if let Some(url) = resolved {
+                // M239: a CSSOM-mutated link sheet materializes
+                // live (its @imports re-expand at the next
+                // entry point; this synchronous query may miss
+                // imported rules — recorded remainder).
+                let mutated_sheet = veyra_dom::descendants_inclusive(root)
+                    .into_iter()
+                    .find(|n| Rc::as_ptr(n) as usize == ext.node)
+                    .and_then(|n| veyra_style::sheet_state_of(&n))
+                    .filter(|state| state.borrow().cssom_mutated)
+                    .map(|state| {
+                        veyra_css::cssom::SheetState::materialize(&state)
+                    });
+                if let Some(sheet) = mutated_sheet {
+                    sheets.push((sheet, veyra_style::Origin::Author));
+                } else if let Some(url) = resolved {
                     if let Some(sheet) = live.external.borrow().get(&url) {
                         sheets.push((sheet.clone(), veyra_style::Origin::Author));
                     }
                 }
+            }
+            // M239: adopted constructed sheets (already
+            // materialized/media-wrapped by collect).
+            AuthorSheet::Adopted(sheet) => {
+                sheets.push((sheet, veyra_style::Origin::Author));
             }
         }
     }
@@ -3965,6 +3984,10 @@ impl Engine {
         #[cfg(feature = "resources")]
         if mutated && tab_id == self.browser.active_tab().id {
             self.refresh_dynamic_style_imports();
+            // M239: a <link> sheet mutated via CSSOM
+            // (insertRule/deleteRule/…) re-expands its
+            // @imports into the cascade memo.
+            self.refresh_mutated_external_sheets();
         }
         // M217: cross-tab window operations queued by this
         // entry point (close/focus/location) apply last.
@@ -6868,6 +6891,10 @@ impl Engine {
                             }
                         }
                     }
+                    // M239: adopted constructed sheets.
+                    AuthorSheet::Adopted(sheet) => {
+                        sheets.push((sheet, veyra_style::Origin::Author));
+                    }
                 }
             }
             self.style_engine.set_stylesheets(sheets);
@@ -9602,6 +9629,14 @@ impl Engine {
                             )
                         })
                         .insert(item.url.clone(), sheet, css_len);
+                    // M239: live CSSOM state on the owner node.
+                    self.populate_link_sheet_state(
+                        &item.node,
+                        &css,
+                        &loaded.final_url,
+                        &loaded.headers,
+                        &doc_url,
+                    );
                     self.loaded_resources.push(loaded);
                     self.mark_style_dirty();
                     true
@@ -9685,6 +9720,167 @@ impl Engine {
         }
     }
 
+
+    /// M239: populate a `<link>` node's live CSSOM sheet
+    /// state from a fetched sheet (original, unexpanded
+    /// rules — `cssRules` shows the author's sheet, the
+    /// cascade memo keeps the @import-expanded form).
+    /// Origin-clean iff same-origin with the document or the
+    /// response carries a CORS grant for the document origin
+    /// (ED: a CORS-enabled fetch is origin-clean). A state
+    /// the author already mutated via CSSOM is kept.
+    #[cfg(feature = "resources")]
+    fn populate_link_sheet_state(
+        &self,
+        node: &NodeRef,
+        css: &str,
+        final_url: &str,
+        headers: &[(String, String)],
+        doc_url: &str,
+    ) {
+        // M239: populate IN PLACE when a state already exists
+        // (JS may hold its wrapper from before the fetch —
+        // identity must survive), unless the author mutated
+        // it via CSSOM.
+        let existing = veyra_style::sheet_state_of(node);
+        if let Some(existing) = &existing {
+            if existing.borrow().cssom_mutated {
+                return;
+            }
+        }
+        let origin_clean = match (parse_url(final_url), parse_url(doc_url)) {
+            (Ok(sheet_url), Ok(doc)) => {
+                let same = sheet_url.scheme.eq_ignore_ascii_case(&doc.scheme)
+                    && sheet_url.host.eq_ignore_ascii_case(&doc.host)
+                    && sheet_url.effective_port() == doc.effective_port();
+                if same {
+                    true
+                } else {
+                    let doc_origin = match doc.port {
+                        Some(port) => {
+                            format!("{}://{}:{}", doc.scheme, doc.host, port)
+                        }
+                        None => format!("{}://{}", doc.scheme, doc.host),
+                    };
+                    headers.iter().any(|(name, value)| {
+                        name.eq_ignore_ascii_case("access-control-allow-origin")
+                            && (value.trim() == "*"
+                                || value.trim().eq_ignore_ascii_case(&doc_origin))
+                    })
+                }
+            }
+            _ => false,
+        };
+        let parsed = Stylesheet::parse(css);
+        let state = match existing {
+            Some(state) => {
+                veyra_css::cssom::SheetState::replace_with_stylesheet(
+                    &state, &parsed, false,
+                );
+                // Population is not an author mutation.
+                state.borrow_mut().cssom_mutated = false;
+                state
+            }
+            None => {
+                let state =
+                    veyra_css::cssom::SheetState::from_stylesheet(&parsed);
+                veyra_style::attach_sheet_state(node, &state);
+                state
+            }
+        };
+        {
+            let mut s = state.borrow_mut();
+            s.href = Some(final_url.to_string());
+            s.origin_clean = origin_clean;
+            s.owner_node = Rc::as_ptr(node) as usize;
+        }
+        veyra_style::sync_owner_attrs(node, &state);
+        // M239: CSSImportRule.styleSheet — child state from
+        // the @import-expanded cascade memo when the import
+        // was fetched (null otherwise, spec-allowed).
+        let ctx = self.active_context_id();
+        let imports: Vec<(veyra_css::cssom::RuleRef, String)> = state
+            .borrow()
+            .rules
+            .iter()
+            .filter_map(|rule| match &rule.borrow().kind {
+                veyra_css::cssom::RuleKind::Import { url, .. } => {
+                    Some((rule.clone(), url.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (rule, url) in imports {
+            let Some(resolved) = parse_url(final_url)
+                .ok()
+                .and_then(|b| b.resolve(&url).ok())
+                .map(|u| u.to_display())
+            else {
+                continue;
+            };
+            let Some(child_sheet) = self
+                .fetched_sheets
+                .get(&ctx)
+                .and_then(|m| m.get(&resolved))
+                .cloned()
+            else {
+                continue;
+            };
+            let child = veyra_css::cssom::SheetState::from_stylesheet(
+                &child_sheet,
+            );
+            {
+                let mut c = child.borrow_mut();
+                c.href = Some(resolved);
+                c.origin_clean = origin_clean;
+                c.parent_rule = Some(Rc::downgrade(&rule));
+            }
+            if let veyra_css::cssom::RuleKind::Import { sheet, .. } =
+                &mut rule.borrow_mut().kind
+            {
+                *sheet = Some(child);
+            }
+        }
+    }
+
+    /// M239: after a batch-1 stylesheet fetch, attach the
+    /// live state to every `<link>` in the active document
+    /// whose resolved href is the fetched URL.
+    #[cfg(feature = "resources")]
+    fn populate_link_states_for_url(
+        &self,
+        req_url: &str,
+        css: &str,
+        final_url: &str,
+        headers: &[(String, String)],
+        doc_url: &str,
+    ) {
+        let Some(doc) = self.browser.active_tab().document.as_ref() else {
+            return;
+        };
+        let base = document_base_url(doc, doc_url);
+        for node in descendants_inclusive(&doc.root) {
+            let href = {
+                let b = node.borrow();
+                if b.tag_name_lower().as_deref() != Some("link") {
+                    continue;
+                }
+                match b.get_attribute("href") {
+                    Some(h) if !h.trim().is_empty() => h.to_string(),
+                    _ => continue,
+                }
+            };
+            let resolved = parse_url(&base)
+                .ok()
+                .and_then(|b| b.resolve(&href).ok())
+                .map(|u| u.to_display());
+            if resolved.as_deref() == Some(req_url) {
+                self.populate_link_sheet_state(
+                    &node, css, final_url, headers, doc_url,
+                );
+            }
+        }
+    }
 
     /// M213: expand leading `@import` rules of a stylesheet:
     /// fetch each imported sheet (through the logged loader —
@@ -9812,6 +10008,18 @@ impl Engine {
                 budget,
                 visited,
             );
+            // M239: memoize the expanded child sheet so
+            // CSSImportRule.styleSheet can expose it.
+            let imported_bytes = imported.to_css().len();
+            self.fetched_sheets
+                .entry(ctx.to_string())
+                .or_insert_with(|| {
+                    CappedMap::new(
+                        MAX_CACHED_ENTRIES_PER_CONTEXT,
+                        MAX_CACHED_BYTES_PER_CONTEXT,
+                    )
+                })
+                .insert(url.clone(), imported.clone(), imported_bytes);
             // M219: wrap in the import's layer (if any),
             // then the media condition — layer order is
             // registered where the wrapped rule lands in
@@ -9871,6 +10079,79 @@ impl Engine {
         let doc_url = self.browser.active_tab().url.clone();
         let ctx = self.active_context_id();
         self.expand_inline_style_imports(&doc_url, &ctx);
+        self.mark_style_dirty();
+    }
+
+    /// M239: re-expand @imports of external sheets mutated
+    /// through CSSOM since the last entry point, updating the
+    /// cascade memo under the resolved-href key computed
+    /// styles look up.
+    #[cfg(feature = "resources")]
+    fn refresh_mutated_external_sheets(&mut self) {
+        let pending: Vec<(String, String, Stylesheet, veyra_css::cssom::SheetRef)> = {
+            let Some(doc) = self.browser.active_tab().document.as_ref() else {
+                return;
+            };
+            let doc_url = self.browser.active_tab().url.clone();
+            let base = document_base_url(doc, &doc_url);
+            let mut pending = Vec::new();
+            for node in descendants_inclusive(&doc.root) {
+                let href = {
+                    let b = node.borrow();
+                    if b.tag_name_lower().as_deref() != Some("link") {
+                        continue;
+                    }
+                    match b.get_attribute("href") {
+                        Some(h) if !h.trim().is_empty() => h.to_string(),
+                        _ => continue,
+                    }
+                };
+                let Some(state) = veyra_style::sheet_state_of(&node) else {
+                    continue;
+                };
+                let (mutated, sheet_href) = {
+                    let s = state.borrow();
+                    (s.cssom_mutated, s.href.clone())
+                };
+                if !mutated {
+                    continue;
+                }
+                let Some(resolved) = parse_url(&base)
+                    .ok()
+                    .and_then(|b| b.resolve(&href).ok())
+                    .map(|u| u.to_display())
+                else {
+                    continue;
+                };
+                let materialized =
+                    veyra_css::cssom::SheetState::materialize(&state);
+                pending.push((
+                    resolved,
+                    sheet_href.unwrap_or_else(|| base.clone()),
+                    materialized,
+                    state,
+                ));
+            }
+            pending
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let ctx = self.active_context_id();
+        for (resolved, base, sheet, state) in pending {
+            let expanded = self.expand_css_imports(sheet, &base, &ctx);
+            let bytes = expanded.to_css().len();
+            self.fetched_sheets
+                .entry(ctx.clone())
+                .or_insert_with(|| {
+                    CappedMap::new(
+                        MAX_CACHED_ENTRIES_PER_CONTEXT,
+                        MAX_CACHED_BYTES_PER_CONTEXT,
+                    )
+                })
+                .insert(resolved, expanded, bytes);
+            state.borrow_mut().cssom_mutated = false;
+        }
         self.mark_style_dirty();
     }
 
@@ -10121,6 +10402,15 @@ impl Engine {
                                 )
                             })
                             .insert(req.url.clone(), sheet, css_len);
+                        // M239: live CSSOM state on the owner
+                        // <link> node(s).
+                        self.populate_link_states_for_url(
+                            &req.url,
+                            &css,
+                            &loaded.final_url,
+                            &loaded.headers,
+                            &doc_url,
+                        );
                         self.loaded_resources.push(loaded);
                     }
                     ResourceKind::Script => {

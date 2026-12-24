@@ -293,6 +293,18 @@ pub struct Node {
     pub dialog_return_value: String,
     /// M222: top-layer sequence for modal dialogs (paint order).
     pub dialog_top_seq: u64,
+    /// M239: live CSSOM sheet state for a `<style>`/`<link>`
+    /// element (a `veyra_css::cssom::SheetRef`, type-erased —
+    /// `veyra-dom` depends on nothing, so the concrete type
+    /// lives behind `Any` and `veyra-style`/`veyra-js`
+    /// downcast it). `None` until first CSSOM access or style
+    /// collect; a clone starts with `None` (its own sheet).
+    pub sheet_state: Option<Rc<dyn std::any::Any>>,
+    /// M239: adopted constructed sheets for a Document or
+    /// ShadowRoot node (`Rc<RefCell<Vec<SheetRef>>>`, likewise
+    /// type-erased). Cascade order: after this root's own
+    /// style/link sheets.
+    pub adopted_sheets: Option<Rc<dyn std::any::Any>>,
 }
 
 impl fmt::Debug for Node {
@@ -317,6 +329,8 @@ impl Node {
             dialog_modal: false,
             dialog_return_value: String::new(),
             dialog_top_seq: 0,
+            sheet_state: None,
+            adopted_sheets: None,
         }))
     }
 

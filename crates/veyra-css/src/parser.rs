@@ -559,6 +559,28 @@ pub fn parse_stylesheet(input: &str) -> Stylesheet {
     Stylesheet { rules, errors: parser.errors }
 }
 
+/// M239: parse exactly one rule (CSSOM insertRule's parse a
+/// CSS rule). `None` for empty input, an invalid rule, or
+/// trailing non-trivia after the first rule — the caller maps
+/// that to `SyntaxError`. Declaration-level errors inside a
+/// valid rule do not fail the parse (invalid declarations are
+/// dropped, per CSS error recovery).
+pub fn parse_single_rule(input: &str) -> Option<CssRule> {
+    let tokens = tokenize(input);
+    let mut parser = Parser { tokens, pos: 0, errors: Vec::new(), depth: 0 };
+    parser.skip_trivia();
+    let rule = match parser.peek() {
+        Token::Eof => return None,
+        Token::AtKeyword(_) => parser.parse_at_rule()?,
+        _ => parser.parse_qualified_rule()?,
+    };
+    parser.skip_trivia();
+    if !matches!(parser.peek(), Token::Eof) {
+        return None;
+    }
+    Some(rule)
+}
+
 pub fn parse_declaration_list(input: &str) -> CssStyleDeclaration {
     // Wrap in a synthetic block so parse_declarations can run: reuse the
     // token parser directly on the input tokens.

@@ -230,7 +230,7 @@ fn camel_to_kebab(camel: &str) -> String {
 /// `"background-color"` work — CSS names are ASCII
 /// case-insensitive), then the camelCase conversion (so
 /// `"backgroundColor"` works).
-fn kebab_for_key(key: &str) -> Option<String> {
+pub(crate) fn kebab_for_key(key: &str) -> Option<String> {
     if key.starts_with("--") {
         return None;
     }
@@ -259,7 +259,7 @@ fn kebab_for_key(key: &str) -> Option<String> {
 /// `undefined` (caught by the js-eval smoke, M95; `item(1)`
 /// worked throughout, which is what localized it).
 /// Symbols have no string form and return `None`.
-fn trap_key_string(pkey: &PropertyKey) -> Option<String> {
+pub(crate) fn trap_key_string(pkey: &PropertyKey) -> Option<String> {
     match pkey {
         PropertyKey::String(name) => Some(name.to_std_string_lossy()),
         PropertyKey::Index(idx) => Some(idx.get().to_string()),
@@ -270,7 +270,7 @@ fn trap_key_string(pkey: &PropertyKey) -> Option<String> {
 /// A string key is a canonical array index (`"0"`, `"12"` —
 /// not `"01"`, `"-1"`, `"1.5"`, `""`) when it round-trips
 /// through `usize`.
-fn canonical_index(key: &str) -> Option<usize> {
+pub(crate) fn canonical_index(key: &str) -> Option<usize> {
     if key.is_empty() {
         return None;
     }
@@ -287,7 +287,7 @@ fn canonical_index(key: &str) -> Option<usize> {
 /// (a value containing a top-level `;` parses into two
 /// declarations and is rejected — a `;` is not valid inside
 /// a declaration value).
-fn parse_single_declaration(kebab: &str, value: &str) -> Option<Declaration> {
+pub(crate) fn parse_single_declaration(kebab: &str, value: &str) -> Option<Declaration> {
     let decls = parse_inline_style(&format!("{kebab}: {value}"));
     if decls.declarations.len() != 1 {
         return None;
@@ -306,7 +306,10 @@ fn parse_single_declaration(kebab: &str, value: &str) -> Option<Declaration> {
 /// checked here against its keyword set (+ the CSS-wide
 /// keywords, which `validate_value` admits for every
 /// property).
-fn declaration_valid(decl: &Declaration) -> bool {
+pub(crate) fn declaration_valid(decl: &Declaration) -> bool {
+    if decl.property.starts_with("--") {
+        return true;
+    }
     if decl.property.eq_ignore_ascii_case("float") {
         return match &decl.value {
             veyra_css::CssValue::Keyword(k) => {
@@ -333,11 +336,16 @@ fn declaration_valid(decl: &Declaration) -> bool {
 /// like `CssStyleDeclaration::set`) with `new_decl`, or push it.
 /// The parsed `Declaration` is kept whole, so `raw_value` keeps
 /// the author's spelling.
-fn apply_declaration(decls: &mut CssStyleDeclaration, new_decl: Declaration) {
-    if let Some(slot) = decls
-        .declarations
-        .iter()
-        .rposition(|d| d.property.eq_ignore_ascii_case(&new_decl.property))
+pub(crate) fn apply_declaration(decls: &mut CssStyleDeclaration, new_decl: Declaration) {
+    // M239: custom properties are case-sensitive (--X != --x).
+    let same = |d: &Declaration| {
+        if new_decl.property.starts_with("--") {
+            d.property == new_decl.property
+        } else {
+            d.property.eq_ignore_ascii_case(&new_decl.property)
+        }
+    };
+    if let Some(slot) = decls.declarations.iter().rposition(same)
     {
         decls.declarations[slot] = new_decl;
     } else {
@@ -501,7 +509,9 @@ fn install_style_members(
         "getPropertyValue",
         1,
         move |_this, args, _state, _ctx| {
-            let name = arg_string(args, 0, _ctx)?.to_ascii_lowercase();
+            let raw = arg_string(args, 0, _ctx)?;
+            // M239: custom property names are case-sensitive.
+            let name = if raw.starts_with("--") { raw } else { raw.to_ascii_lowercase() };
             let decls = read_decls(&node_gpv);
             match decls.get(&name) {
                 Some(d) => Ok(js_str(&d.raw_value)),
@@ -517,7 +527,8 @@ fn install_style_members(
         "setProperty",
         3,
         move |_this, args, state, ctx| {
-            let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+            let raw = arg_string(args, 0, ctx)?;
+            let name = if raw.starts_with("--") { raw } else { raw.to_ascii_lowercase() };
             let value = arg_string(args, 1, ctx)?;
             let priority = arg_string(args, 2, ctx)?;
             if name.starts_with("--") {
@@ -540,13 +551,20 @@ fn install_style_members(
         "removeProperty",
         1,
         move |_this, args, state, ctx| {
-            let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+            let raw = arg_string(args, 0, ctx)?;
+            let name = if raw.starts_with("--") { raw } else { raw.to_ascii_lowercase() };
             let mut decls = read_decls(&node_rp);
             let old = decls
                 .declarations
                 .iter()
                 .rev()
-                .find(|d| d.property.eq_ignore_ascii_case(&name))
+                .find(|d| {
+                    if name.starts_with("--") {
+                        d.property == name
+                    } else {
+                        d.property.eq_ignore_ascii_case(&name)
+                    }
+                })
                 .map(|d| d.raw_value.clone());
             match old {
                 Some(old_value) => {
@@ -566,7 +584,8 @@ fn install_style_members(
         "getPropertyPriority",
         1,
         move |_this, args, _state, _ctx| {
-            let name = arg_string(args, 0, _ctx)?.to_ascii_lowercase();
+            let raw = arg_string(args, 0, _ctx)?;
+            let name = if raw.starts_with("--") { raw } else { raw.to_ascii_lowercase() };
             let decls = read_decls(&node_gpp);
             match decls.get(&name) {
                 Some(d) if d.important => Ok(js_str("important")),

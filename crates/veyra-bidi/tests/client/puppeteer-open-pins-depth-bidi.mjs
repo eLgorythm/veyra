@@ -124,7 +124,7 @@ try {
     });
     return { ok: v === '#090909', v };
   });
-  await runCheck('5 style textContent diubah diterapkan + insertRule absen PIN (M219)', async () => {
+  await runCheck('5 style textContent diubah diterapkan + insertRule+adoptedStyleSheets hadir (M239, pin M219 berbalik)', async () => {
     const v = await page.evaluate(() => {
       const st = document.createElement('style');
       st.textContent = '#dyn2 { color: rgb(9,9,9); }';
@@ -137,7 +137,7 @@ try {
       st.remove(); d.remove();
       return out;
     });
-    return { ok: v === '#080808|undefined|false', v };
+    return { ok: v === '#080808|function|true', v };
   });
   await runCheck('6 <link> stylesheet dinamis sesudah load diterapkan (M211)', async () => {
     const v = await page.evaluate(async () => {

@@ -231,6 +231,11 @@ mod canvas_bindings;
 /// a thin wrapper. Boa-only, gated like `bindings`.
 #[cfg(feature = "js")]
 mod css_bindings;
+/// Live CSSOM (M239): CSSStyleSheet/cssRules/insertRule,
+/// constructable sheets, adoptedStyleSheets, MediaList —
+/// over the shared model in `veyra_css::cssom`. Boa-only.
+#[cfg(feature = "js")]
+mod cssom_bindings;
 /// `HTMLMediaElement` / `HTMLAudioElement` /
 /// `HTMLVideoElement` surface (M147): the honest Tier 1
 /// floor — no decoder, no timeline, `play()` rejects
