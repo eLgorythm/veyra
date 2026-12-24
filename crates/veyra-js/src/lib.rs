@@ -283,6 +283,9 @@ mod navigator_window_bindings;
 /// Event constructor batch (M235).
 #[cfg(feature = "js")]
 mod event_ctors;
+/// Constraint validation Tier 1 (M237).
+#[cfg(feature = "js")]
+mod validation;
 /// Live `NodeList` / `HTMLCollection` (M158): the DOM §4.2.10
 /// collections (a `JsProxy` with six traps, M132 precedent).
 /// No `install_*` step — the accessors are installed on the

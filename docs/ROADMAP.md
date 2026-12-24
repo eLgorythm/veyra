@@ -1827,3 +1827,4 @@ sendiri.
 - M234 navigator/window/console/performance DONE 2026-12-23 (gate READY).
 - M235 event ctors + MouseEvent modifiers DONE 2026-12-24 (gate READY).
 - M236 Selection/Range Tier 1 DONE 2026-12-24 (gate READY). Next M237 form validation (El).
+- M237 form validation Tier 1 DONE 2026-12-24 (gate READY).

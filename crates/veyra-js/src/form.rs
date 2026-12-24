@@ -1065,6 +1065,27 @@ pub(crate) fn request_submit(
             ));
         }
     }
+    // M237: interactive constraint validation, before the
+    // `submit` event. Skipped when the form has `novalidate`,
+    // the submitter has `formnovalidate`, or the method is
+    // `dialog` (Chrome closes the dialog unvalidated).
+    // `form.submit()` never reaches here — it bypasses both
+    // validation and the event, per spec.
+    let dialog_method = submitter
+        .as_ref()
+        .and_then(|s| attr(s, "formmethod"))
+        .or_else(|| attr(form, "method"))
+        .is_some_and(|m| m.eq_ignore_ascii_case("dialog"));
+    let skip_validation = dialog_method
+        || has_attr(form, "novalidate")
+        || submitter
+            .as_ref()
+            .is_some_and(|s| has_attr(s, "formnovalidate"));
+    if !skip_validation
+        && !crate::validation::interactively_validate_form(ctx, form, state)
+    {
+        return Ok(());
+    }
     let Some(action) = build_submission(form, submitter.as_ref(), state) else {
         return Err(type_error("form has no document URL to submit to"));
     };

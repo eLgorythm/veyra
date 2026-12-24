@@ -273,3 +273,6 @@ navigator identity/language/hardware, sendBeacon, storage/permissions/locks, win
 
 ## Since M236
 Live Range tracking (5 mutation hooks), Selection single-range, CharacterData/splitText, text-control selection UTF-16.
+
+## Since M237
+Constraint validation: ValidityState, checkValidity/reportValidity, invalid events, novalidate honored.
