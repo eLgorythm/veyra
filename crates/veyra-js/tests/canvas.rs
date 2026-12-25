@@ -144,9 +144,11 @@ fn fill_style_parsing_and_getter() {
     // Invalid strings are ignored (previous colour kept).
     eval(&mut rt, "x.fillStyle = 'not-a-color';");
     assert_eq!(eval_str(&mut rt, "x.fillStyle"), "#000000");
-    // Non-strings (gradients/patterns in Tier 2) are ignored.
+    // Non-strings convert via WebIDL DOMString (M240 pin
+    // flip: the M85 test pinned the old ignore-non-strings
+    // behaviour; spec conversion applies the colour).
     eval(&mut rt, "x.fillStyle = {toString: () => '#00ff00'};");
-    assert_eq!(eval_str(&mut rt, "x.fillStyle"), "#000000");
+    assert_eq!(eval_str(&mut rt, "x.fillStyle"), "#00ff00");
     // rgb() parses; the getter serialises back to hex.
     eval(&mut rt, "x.fillStyle = 'rgb(0, 128, 0)'; x.fillRect(0, 0, 1, 1);");
     assert_eq!(eval_str(&mut rt, "x.fillStyle"), "#008000");
@@ -307,10 +309,17 @@ fn get_image_data_shape_and_errors() {
         eval_throws(&mut rt, "x.getImageData(0, 0, 5, 0)")
             .starts_with("IndexSizeError:")
     );
-    // Negative sizes throw IndexSizeError (named Error).
-    assert!(
-        eval_throws(&mut rt, "x.getImageData(0, 0, -1, 1)")
-            .starts_with("IndexSizeError:")
+    // Negative sizes flip the rect (M240 pin flip: spec
+    // getImageData steps adjust sx/sy by the negative size;
+    // the M85 test pinned the old throw). (5,5,-2,-2) reads
+    // the same 2x2 red block at (3,3).
+    assert_eq!(
+        eval_str(
+            &mut rt,
+            "(() => { const d = x.getImageData(5, 5, -2, -2); \
+             return d.width + 'x' + d.height + ':' + d.data[0] + ',' + d.data[3]; })()"
+        ),
+        "2x2:255,255"
     );
     // The returned data is a real Uint8ClampedArray.
     assert_eq!(

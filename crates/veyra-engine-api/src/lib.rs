@@ -877,7 +877,7 @@ pub struct Engine {
     preload: Option<PreloadHandle>,
     /// Per-Engine decoded-image cache (shared across navigations
     /// until `clear_data`).
-    image_cache: ImageCache,
+    image_cache: Rc<RefCell<ImageCache>>,
     /// Fetched external stylesheets, per browser context
     /// (context → URL → parsed sheet), for interleaving into
     /// the author sheets in document order. Keyed by context
@@ -1471,7 +1471,7 @@ impl Engine {
             loader_max_resources: 512,
             loader_max_bytes_per_resource: 16 * 1024 * 1024,
             preload: None,
-            image_cache: ImageCache::new(),
+            image_cache: Rc::new(RefCell::new(ImageCache::new())),
             fetched_sheets: HashMap::new(),
             inline_expanded_sheets: HashMap::new(),
             script_sources: HashMap::new(),
@@ -2107,7 +2107,7 @@ impl Engine {
             store.borrow_mut().clear();
             store.borrow_mut().reset_permissions();
         }
-        self.image_cache.drop_context(id);
+        self.image_cache.borrow_mut().drop_context(id);
         Ok(())
     }
 
@@ -3027,6 +3027,7 @@ impl Engine {
         let module_policy = policy.clone();
         let module_doc_url = doc_url.clone();
         let module_top_level = top_level_url.clone();
+        let module_ctx_id = ctx_id.clone();
         let module_hook: ModuleFetchHook = Rc::new(move |url: &str, mode: CredentialsMode| {
             // M202: upgrade-insecure-requests for imports.
             let upgraded;
@@ -3048,7 +3049,7 @@ impl Engine {
                 referrer: doc_url.clone(),
                 // M42: the module fetch runs in the
                 // tab's browser context.
-                context_id: ctx_id.clone(),
+                context_id: module_ctx_id.clone(),
                 request_id: None,
                 method: "GET".to_string(),
                 body: None,
@@ -3309,6 +3310,16 @@ impl Engine {
         image_states.borrow().get(url).copied()
     });
     runtime.set_image_hook(image_hook);
+    // M240: decoded pixels for canvas drawImage(img) /
+    // createPattern(img), from the shared image cache under
+    // this runtime's context id.
+    {
+        let image_cache = Rc::clone(&self.image_cache);
+        let pixels_ctx_id = ctx_id.clone();
+        runtime.set_image_pixels_hook(Rc::new(move |url: &str| {
+            image_cache.borrow().get(&pixels_ctx_id, url)
+        }));
+    }
     // M37: the `getComputedStyle()` / `checkVisibility()`
     // style hook, backed by the style snapshot
     // (populated on every style rebuild). Same plain
@@ -9584,15 +9595,15 @@ impl Engine {
                 0 => {
                     let content_type = loaded.content_type.clone();
                     let states = self.tab_js().image_states.clone();
-                    match cache_loaded_image(
-                        &mut self.image_cache,
-                        &ctx,
-                        &loaded,
-                        &content_type,
-                    ) {
+                    let cached = {
+                        let mut cache = self.image_cache.borrow_mut();
+                        cache_loaded_image(&mut cache, &ctx, &loaded, &content_type)
+                    };
+                    match cached {
                         Ok(()) => {
                             let size = self
                                 .image_cache
+                                .borrow()
                                 .intrinsic_size(&ctx, &loaded.url)
                                 .unwrap_or((0, 0));
                             states.borrow_mut().insert(
@@ -10602,6 +10613,7 @@ impl Engine {
             .map(|r| (r.context_id.clone(), r.url.clone()))
             .collect();
         self.image_cache
+            .borrow_mut()
             .evict_except(&protected, IMAGE_CACHE_MAX_BYTES);
         // M72: batch 2 wire-fetch phase (inside `load_images`).
         let batch2_t0 = Instant::now();
@@ -10628,16 +10640,20 @@ impl Engine {
                     // M42: the decoded image is cached under the
                     // request's context (its cookies may have
                     // changed the bytes).
-                    match cache_loaded_image(
-                        &mut self.image_cache,
-                        &req.context_id,
-                        &loaded,
-                        &content_type,
-                    ) {
+                    // Bind the result first: a `borrow_mut()`
+                    // temporary in the match scrutinee would
+                    // live across the arms, and the Ok arm
+                    // borrows the cache again for the size.
+                    let cached = {
+                        let mut cache = self.image_cache.borrow_mut();
+                        cache_loaded_image(&mut cache, &req.context_id, &loaded, &content_type)
+                    };
+                    match cached {
                         Ok(()) => {
                             self.loaded_resources.push(loaded);
                             let size = self
                                 .image_cache
+                                .borrow()
                                 .intrinsic_size(&req.context_id, &req.url)
                                 .unwrap_or((0, 0));
                             image_states
@@ -10700,13 +10716,13 @@ impl Engine {
                 .map(|u| u.to_display())
                 .or_else(|| parse_url(&src).ok().map(|u| u.to_display()));
             if let Some(url) = resolved {
-                if let Some(size) = self.image_cache.intrinsic_size(&ctx, &url) {
+                if let Some(size) = self.image_cache.borrow().intrinsic_size(&ctx, &url) {
                     sizes.insert(Rc::as_ptr(&node) as *const () as usize, size);
                 }
             }
         }
         self.layout_engine.set_intrinsic_sizes(sizes);
-        self.paint_engine.set_images(self.image_cache.entries_for(&ctx));
+        self.paint_engine.set_images(self.image_cache.borrow().entries_for(&ctx));
         // M213: paint resolves image URLs against the
         // document base URL, not the raw document URL.
         self.paint_engine
@@ -10755,7 +10771,7 @@ impl Engine {
     /// load. Per-document loader stats are reset too.
     pub fn clear_data(&mut self) {
         self.http_client.borrow_mut().clear_data();
-        self.image_cache.clear();
+        self.image_cache.borrow_mut().clear();
         for loader in self.resource_loaders.borrow().values() {
             loader.borrow_mut().reset();
         }

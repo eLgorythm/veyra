@@ -282,3 +282,6 @@ AbortSignal.timeout/any/abort, reason/throwIfAborted, addEventListener {signal} 
 
 ## Since M239
 CSSOM Tier 1 live model replaces the M223 snapshot: styleSheets/cssRules SameObject live, insertRule/deleteRule with ED error order, constructable CSSStyleSheet + replace/replaceSync (@import dropped), adoptedStyleSheets ObservableArray on Document/ShadowRoot with sharing propagation and cascade order after same-root style/link, MediaList, consistent declaration. Remainders: grouping nested declarations, conditionText mutation, @keyframes/@page absent from cssRules, author-spelling serialization, full-recollect invalidation, named access absent.
+
+## Since M240
+canvas2d core: full path set (arc/ellipse/arcTo/roundRect/curves/clip), transforms + getTransform DOMMatrix, drawing state incl. dash and all 26 composite operations, linear/radial gradients and patterns painting real pixels, drawImage 3/5/9-arg, ImageData put/get/create + dirty rect, toBlob PNG, measureText/fillText/strokeText, isPointInPath/Stroke, reset. Absent honestly: filter, shadow, conic gradient, captureStream, OffscreenCanvas, Path2D; toDataURL always PNG; cross-origin tainting not modeled.

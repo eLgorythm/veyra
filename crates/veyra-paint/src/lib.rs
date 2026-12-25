@@ -30,8 +30,10 @@ pub use raster::{encode_png, TinySkiaRasterizer};
 /// the rasterizer there is no bitmap to draw into.
 #[cfg(feature = "skia")]
 pub use canvas::{
-    CanvasSurface, DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_IMAGE_DATA_PIXELS, MAX_PATH_SEGMENTS,
-    MAX_PIXELS, MAX_SAVE_DEPTH,
+    CanvasFillRule, CanvasFont, CanvasLineCap, CanvasLineJoin, CanvasPaint, CanvasSurface,
+    CompositeOp, GradientSpec, PatternRepeat, PatternSpec, TextAlign, TextBaseline,
+    DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_IMAGE_DATA_PIXELS, MAX_PATH_SEGMENTS, MAX_PIXELS,
+    MAX_SAVE_DEPTH,
 };
 
 #[cfg(feature = "real-text")]

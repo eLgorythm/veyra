@@ -322,6 +322,14 @@ pub enum ImageState {
 /// the URL was never attempted. See `ImageState`.
 pub type ImageHook = Rc<dyn Fn(&str) -> Option<ImageState>>;
 
+/// M240: `(resolved_url)` → the decoded pixels for
+/// `drawImage` / `createPattern` with an `<img>` source,
+/// backed by the engine's image cache. `None` = not decoded
+/// (never attempted, failed, or evicted) — the binding then
+/// throws `InvalidStateError` like a broken image.
+pub type ImagePixelsHook =
+    Rc<dyn Fn(&str) -> Option<Rc<veyra_resource::DecodedImage>>>;
+
 /// The host side of `Element.getBoundingClientRect()` (M35):
 /// `(node)` → its border box `(x, y, width, height)` in CSS px,
 /// viewport-relative, or `None` when the node has no layout box
@@ -1641,6 +1649,8 @@ pub struct SharedDocState {
     /// the runtime is bare and every `src`d image reads as
     /// never-attempted (complete `false`, natural size 0).
     pub(crate) image_hook: Option<ImageHook>,
+    /// M240: decoded-pixel hook for canvas drawImage(img).
+    pub(crate) image_pixels_hook: Option<ImagePixelsHook>,
     /// Host hook for `Element.getBoundingClientRect()` (M35),
     /// installed by `Engine` (`BoaRuntime::set_layout_hook`).
     /// `None` means the runtime is bare (no engine) and the
@@ -2055,6 +2065,7 @@ impl Default for SharedDocState {
             ready_state: ReadyState::default(),
             visibility_hidden: false,
             image_hook: None,
+            image_pixels_hook: None,
             layout_hook: None,
             style_hook: None,
             hit_test_hook: None,
@@ -3345,6 +3356,12 @@ impl BoaRuntime {
     /// as never-attempted instead of a guessed `complete`.
     pub fn set_image_hook(&mut self, hook: ImageHook) {
         self.state.borrow().shared.borrow_mut().image_hook = Some(hook);
+    }
+
+    /// M240: install the decoded-pixel hook for canvas
+    /// `drawImage` / `createPattern` with an `<img>` source.
+    pub fn set_image_pixels_hook(&mut self, hook: ImagePixelsHook) {
+        self.state.borrow().shared.borrow_mut().image_pixels_hook = Some(hook);
     }
 
     /// Install the host hook for `Element.getBoundingClientRect()`

@@ -1829,7 +1829,7 @@ fn parse_matrix_string(text: &str) -> Result<MatrixData, BoaError> {
     Ok(out)
 }
 
-fn wrap_matrix(
+pub(crate) fn wrap_matrix(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
     data: MatrixData,
@@ -1838,6 +1838,40 @@ fn wrap_matrix(
         .and_then(|v| v.as_object())
         .ok_or_else(|| type_error("DOMMatrix prototype not installed"))?;
     Ok(ObjectInitializer::with_native_data_and_proto(data, proto, ctx).build())
+}
+
+/// M240: a DOMMatrix from canvas 2D components (a,b,c,d,e,f)
+/// for `getTransform()`.
+pub(crate) fn matrix_from_2d(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> MatrixData {
+    let mut out = MatrixData::identity();
+    out.m[0] = a;
+    out.m[4] = b;
+    out.m[1] = c;
+    out.m[5] = d;
+    out.m[3] = e;
+    out.m[7] = f;
+    out
+}
+
+/// M240: canvas 2D components from a DOMMatrix / DOMMatrixInit
+/// argument (`setTransform(matrix)`), if it is one.
+pub(crate) fn matrix_2d_components(
+    value: Option<&BoaValue>,
+    ctx: &mut Context,
+) -> Result<Option<(f64, f64, f64, f64, f64, f64)>, BoaError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(obj) = value.as_object() else {
+        return Ok(None);
+    };
+    if obj.downcast_ref::<MatrixData>().is_none()
+        && obj.get(js_string!("a"), ctx).ok().and_then(|v| v.as_number()).is_none()
+    {
+        return Ok(None);
+    }
+    let data = matrix_from_init(Some(value), ctx)?;
+    Ok(Some((data.m[0], data.m[4], data.m[1], data.m[5], data.m[3], data.m[7])))
 }
 
 fn fmt_num(v: f64) -> String {

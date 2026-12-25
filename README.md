@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M239 (2026-12-25).**
+> **Development status: work in progress, milestone M240 (2026-12-25).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -124,12 +124,11 @@ real-world site compatibility are different measurements.
 
 - Capability matrix: **221 tracked / 136 verified** (M238).
 - JS compatibility suite: **149 + 149 + 6** checks green on CDP and BiDi
-  paths (M239).
-- Regression suite: **429/430** scripts effective (M239; one known
-  first-use timing flake — recorded, not hidden).
+  paths (M240).
+- Regression suite: **432/432** scripts (M240, clean first pass).
 - WPT html5lib tree-construction: **1344/1692 (79.4%)** at last measurement.
-- Unit/integration battery: **2149 / 2171 / 2149** (default / real-text /
-  no-default-features configurations, M239).
+- Unit/integration battery: **2154 / 2176 / 2154** (default / real-text /
+  no-default-features configurations, M240).
 
 Known major gaps: WebGL, WebAssembly, service workers, `document.write`,
 GPU rendering, disk persistence, HTTP/3, brotli. See
@@ -192,6 +191,7 @@ raw protocol checks, and the JS compatibility suite.
 | M237 | 2026-12-24 | form validation Tier 1 |
 | M238 | 2026-12-24 | AbortSignal statics + {signal} option |
 | M239 | 2026-12-25 | CSSOM Tier 1: constructable + adoptedStyleSheets + live model |
+| M240 | 2026-12-25 | canvas2d core completion |
 
 ## Project Structure
 

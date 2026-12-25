@@ -3605,7 +3605,7 @@ fn build_html_tag_proto(
 /// Resolve an `<img>` node's `src` to an absolute URL, or
 /// `None` when there is no `src` attribute or it is empty
 /// (an empty `src` never fetches — Chrome behaviour).
-fn img_src_url(node: &NodeRef, state: &Rc<RefCell<HostState>>) -> Option<String> {
+pub(crate) fn img_src_url(node: &NodeRef, state: &Rc<RefCell<HostState>>) -> Option<String> {
     // M213: the loaded URL is the chosen srcset candidate when
     // present (complete/natural*/currentSrc all key on it).
     let (viewport_w, viewport_h, dpr) = {
@@ -11372,6 +11372,8 @@ pub(crate) fn install_to_string_tags(
         "CSSLayerStatementRule", "CSSImportRule", "CSSFontFaceRule",
         "CSSNamespaceRule", "StyleSheetList", "CSSRuleList",
         "MediaList", "CSSStyleDeclaration",
+        "ImageData", "CanvasRenderingContext2D",
+        "CanvasGradient", "CanvasPattern",
     ];
     let global = ctx.global_object();
     let mut names: Vec<&str> = CTORS.to_vec();
@@ -15734,6 +15736,11 @@ pub(crate) fn install_globals(
     // performance entries. Augments the navigator /
     // performance singletons installed above.
     crate::navigator_window_bindings::install_navigator_window(&global, ctx, state)?;
+
+    // M240: canvas globals (ImageData constructor +
+    // CanvasRenderingContext2D / CanvasGradient /
+    // CanvasPattern interface objects).
+    crate::canvas_bindings::install_canvas_globals(&global, ctx, state)?;
 
     // M235: event constructor batch (UIEvent/Pointer/Wheel/
     // Focus/Drag/Clipboard/Composition/HashChange/PopState/

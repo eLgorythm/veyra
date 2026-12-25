@@ -1830,3 +1830,4 @@ sendiri.
 - M237 form validation Tier 1 DONE 2026-12-24 (gate READY).
 - M238 AbortSignal statics + {signal} DONE 2026-12-24 (gate READY).
 - M239 CSSOM Tier 1 utuh DONE 2026-12-25 (gate READY; basis riset Guin terverifikasi).
+- M240 canvas2d core completion DONE 2026-12-25 (gate READY; antrean tier-1 audit M231 bersih total).
