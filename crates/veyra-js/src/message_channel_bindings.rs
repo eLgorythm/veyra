@@ -423,9 +423,23 @@ fn set_port_on_handler(
     value: &BoaValue,
     ctx: &mut Context,
 ) {
-    let old = listeners.borrow_mut().on_handlers.remove("message");
+    set_port_on_handler_for(listeners, state, port_id, generation, "message", value, ctx)
+}
+
+/// M241: the same on-handler registration for any event type
+/// (`messageerror`); only `onmessage` implicitly starts.
+fn set_port_on_handler_for(
+    listeners: &Rc<RefCell<PortListeners>>,
+    state: &Rc<RefCell<HostState>>,
+    port_id: u64,
+    generation: u64,
+    event_type: &str,
+    value: &BoaValue,
+    ctx: &mut Context,
+) {
+    let old = listeners.borrow_mut().on_handlers.remove(event_type);
     if let Some(ref_id) = old {
-        if let Some(list) = listeners.borrow_mut().listeners.get_mut("message") {
+        if let Some(list) = listeners.borrow_mut().listeners.get_mut(event_type) {
             list.retain(|e| e.ref_id != ref_id);
         }
         delete_from_refs(state, &format!("__cb_{ref_id}"), ctx);
@@ -442,7 +456,7 @@ fn set_port_on_handler(
         let mut borrowed = listeners.borrow_mut();
         borrowed
             .listeners
-            .entry("message".to_string())
+            .entry(event_type.to_string())
             .or_default()
             .push(ListenerEntry {
                 ref_id,
@@ -451,11 +465,14 @@ fn set_port_on_handler(
                 passive: false,
                 abort_signal: None,
             });
-        borrowed.on_handlers.insert("message".to_string(), ref_id);
+        borrowed
+            .on_handlers
+            .insert(event_type.to_string(), ref_id);
     }
     // Spec: setting `onmessage` implicitly starts the port
-    // (only on the live wrapper generation).
-    if port_live(state, port_id, generation) {
+    // (only on the live wrapper generation). `onmessageerror`
+    // does NOT start it.
+    if event_type == "message" && port_live(state, port_id, generation) {
         let registry = registry_of(state);
         let mut registry = registry.borrow_mut();
         if let Some(port) = registry.ports.get_mut(&port_id) {
@@ -660,9 +677,35 @@ fn build_port_proto(
     });
     define_accessor(&proto, "onmessage", Some(get), Some(set), ctx)?;
 
-    // `onmessageerror` exists in spec; Tier 1 never fires it
-    // (clone failures throw at the sender instead). Honest
-    // accessor storing nothing would fake it — leave absent.
+    // M241: `onmessageerror` — real handler storage through
+    // the same listener registry (dispatch would find it);
+    // the engine still never fires messageerror because clone
+    // failures throw at the sender (recorded remainder).
+    let get = native_fn(ctx, "get onmessageerror", 0, state, |this, _args, state, ctx| {
+        let (_obj, _port_id, _generation, listeners) = this_port(this)?;
+        let handler = listeners.borrow().on_handlers.get("messageerror").copied();
+        match handler {
+            Some(ref_id) => Ok(
+                get_from_refs(state, &format!("__cb_{ref_id}"), ctx).unwrap_or(BoaValue::null())
+            ),
+            None => Ok(BoaValue::null()),
+        }
+    });
+    let set = native_fn(ctx, "set onmessageerror", 1, state, |this, args, state, ctx| {
+        let (_obj, port_id, generation, listeners) = this_port(this)?;
+        let value = args.first().cloned().unwrap_or(BoaValue::undefined());
+        set_port_on_handler_for(
+            &listeners,
+            state,
+            port_id,
+            generation,
+            "messageerror",
+            &value,
+            ctx,
+        );
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(&proto, "onmessageerror", Some(get), Some(set), ctx)?;
     Ok(proto)
 }
 

@@ -96,6 +96,21 @@ fn scroll_info(state: &Rc<RefCell<HostState>>, node: &NodeRef) -> Option<ScrollI
     info.get(&ptr).copied()
 }
 
+/// M241: synchronous scroll flush. The M232 layout hook
+/// recomputes geometry + scroll info when the DOM mutated;
+/// scroll getters/setters never called it, so a dynamically
+/// created scroller read `scrollHeight === 0` and a
+/// `scrollTop` set right after `appendChild` was clamped
+/// away by stale (absent) scroll info (audit M240). Calling
+/// the hook here flushes first; no hook (bare runtime) is a
+/// no-op and the caller's hook check still throws honestly.
+fn flush_scroll_layout(state: &Rc<RefCell<HostState>>, node: &NodeRef) {
+    let hook = state.borrow().shared.borrow().layout_hook.clone();
+    if let Some(hook) = hook {
+        let _ = hook(node);
+    }
+}
+
 /// The document element (`<html>`), or `None` when the
 /// document has none yet (a bare runtime's empty document).
 fn document_element(
@@ -203,6 +218,7 @@ fn install_element_scroll(
         set_method(proto, ctx, state, name, 1, |this, args, state, ctx| {
             let node = this_node(this)?;
             let hook = require_scroll_hook(state)?;
+            flush_scroll_layout(state, &node);
             let cur = current_offset(state, &node);
             let (x, y) = parse_scroll_xy(args, ctx, cur);
             hook(&node, x, y);
@@ -215,6 +231,7 @@ fn install_element_scroll(
     set_method(proto, ctx, state, "scrollBy", 1, |this, args, state, ctx| {
         let node = this_node(this)?;
         let hook = require_scroll_hook(state)?;
+        flush_scroll_layout(state, &node);
         let cur = current_offset(state, &node);
         let (dx, dy) = parse_scroll_xy(args, ctx, (0.0, 0.0));
         hook(&node, cur.0 + dx, cur.1 + dy);
@@ -263,11 +280,13 @@ fn install_element_scroll(
     let get_top = native_fn(ctx, "get scrollTop", 0, state, |this, _args, state, _ctx| {
         let node = this_node(this)?;
         require_scroll_hook(state)?;
+        flush_scroll_layout(state, &node);
         Ok(BoaValue::from(current_offset(state, &node).1 as f64))
     });
     let set_top = native_fn(ctx, "set scrollTop", 1, state, |this, args, state, ctx| {
         let node = this_node(this)?;
         let hook = require_scroll_hook(state)?;
+        flush_scroll_layout(state, &node);
         let value = args
             .first()
             .and_then(|v| v.to_number(ctx).ok())
@@ -280,11 +299,13 @@ fn install_element_scroll(
     let get_left = native_fn(ctx, "get scrollLeft", 0, state, |this, _args, state, _ctx| {
         let node = this_node(this)?;
         require_scroll_hook(state)?;
+        flush_scroll_layout(state, &node);
         Ok(BoaValue::from(current_offset(state, &node).0 as f64))
     });
     let set_left = native_fn(ctx, "set scrollLeft", 1, state, |this, args, state, ctx| {
         let node = this_node(this)?;
         let hook = require_scroll_hook(state)?;
+        flush_scroll_layout(state, &node);
         let value = args
             .first()
             .and_then(|v| v.to_number(ctx).ok())
@@ -301,6 +322,7 @@ fn install_element_scroll(
     let get_height = native_fn(ctx, "get scrollHeight", 0, state, |this, _args, state, _ctx| {
         let node = this_node(this)?;
         require_scroll_hook(state)?;
+        flush_scroll_layout(state, &node);
         Ok(BoaValue::from(
             scroll_info(state, &node).map(|e| e.content_h as f64).unwrap_or(0.0),
         ))
@@ -309,6 +331,7 @@ fn install_element_scroll(
     let get_width = native_fn(ctx, "get scrollWidth", 0, state, |this, _args, state, _ctx| {
         let node = this_node(this)?;
         require_scroll_hook(state)?;
+        flush_scroll_layout(state, &node);
         Ok(BoaValue::from(
             scroll_info(state, &node).map(|e| e.content_w as f64).unwrap_or(0.0),
         ))

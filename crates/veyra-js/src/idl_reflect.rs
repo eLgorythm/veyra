@@ -589,7 +589,25 @@ pub(crate) fn install_anchor_url_parts(
             };
             Ok(js_str(&value))
         });
-        define_accessor(proto, part, Some(get), None, ctx)?;
+        // M241: the setters rewrite the href attribute
+        // component-wise (origin stays read-only per spec).
+        let set = if part == "origin" {
+            None
+        } else {
+            Some(native_fn(
+                ctx,
+                &format!("set {part}"),
+                1,
+                state,
+                move |this, args, state, ctx| {
+                    let node = this_node(this)?;
+                    let value = arg_string(args, 0, ctx)?;
+                    set_anchor_part(&node, state, part, &value);
+                    Ok(BoaValue::undefined())
+                },
+            ))
+        };
+        define_accessor(proto, part, Some(get), set, ctx)?;
     }
     // text: the anchor's text content.
     let get = native_fn(ctx, "get text", 0, state, |this, _args, _state, _ctx| {
@@ -610,7 +628,125 @@ pub(crate) fn install_anchor_url_parts(
         Ok(BoaValue::undefined())
     });
     define_accessor(proto, "text", Some(get), Some(set), ctx)?;
+    // M241: download/hreflang/rel/target/type/ping string
+    // reflection + referrerPolicy enumerated.
+    string_reflect(proto, ctx, state, "download", "download")?;
+    string_reflect(proto, ctx, state, "hreflang", "hreflang")?;
+    string_reflect(proto, ctx, state, "rel", "rel")?;
+    string_reflect(proto, ctx, state, "target", "target")?;
+    string_reflect(proto, ctx, state, "type", "type")?;
+    string_reflect(proto, ctx, state, "ping", "ping")?;
+    referrer_policy_reflect(proto, ctx, state)?;
     Ok(())
+}
+
+/// M241: rewrite one URL component of an anchor's href.
+/// No href attribute → no-op (spec: url is null). Invalid
+/// component values are ignored (the URL setters never
+/// throw). The resolved URL is written back as the href
+/// attribute, so `a.href` and the attribute stay in sync.
+fn set_anchor_part(
+    node: &NodeRef,
+    state: &Rc<RefCell<HostState>>,
+    part: &str,
+    value: &str,
+) {
+    let Some(href) = attr(node, "href") else {
+        return;
+    };
+    let Some(mut url) = resolve_url_input(&href, None, state) else {
+        return;
+    };
+    let value = value.trim();
+    match part {
+        "protocol" => {
+            let scheme = value.strip_suffix(':').unwrap_or(value).to_ascii_lowercase();
+            let valid = !scheme.is_empty()
+                && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+            if !valid {
+                return;
+            }
+            url.scheme = scheme;
+        }
+        "host" | "hostname" => {
+            if value.is_empty() {
+                if matches!(url.scheme.as_str(), "http" | "https" | "ws" | "wss") {
+                    return;
+                }
+                url.host = String::new();
+                url.port = None;
+            } else {
+                if value.chars().any(|c| {
+                    c.is_whitespace()
+                        || matches!(c, '#' | '/' | '?' | '@' | '\\' | '^' | '|' | '<' | '>' | '"' | '`')
+                }) {
+                    return;
+                }
+                if part == "host" {
+                    match value.rsplit_once(':') {
+                        Some((host, port)) if !value.starts_with('[') || value.contains("]:") => {
+                            match port.parse::<u16>() {
+                                Ok(p) => {
+                                    url.host = host.to_ascii_lowercase();
+                                    url.port = Some(p);
+                                }
+                                Err(_) if port.is_empty() => {
+                                    url.host = host.to_ascii_lowercase();
+                                    url.port = None;
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                        _ => url.host = value.to_ascii_lowercase(),
+                    }
+                } else {
+                    url.host = value
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_ascii_lowercase();
+                }
+            }
+        }
+        "port" => {
+            if value.is_empty() {
+                url.port = None;
+            } else {
+                match value.parse::<u32>() {
+                    Ok(p) if p <= 65535 => url.port = Some(p as u16),
+                    _ => return,
+                }
+            }
+        }
+        "pathname" => {
+            let mut path = value.replace(' ', "%20");
+            if !url.host.is_empty() && !path.starts_with('/') {
+                path = format!("/{path}");
+            }
+            url.path = path;
+        }
+        "search" => {
+            let query = value.strip_prefix('?').unwrap_or(value);
+            url.query = if query.is_empty() {
+                None
+            } else {
+                Some(query.replace(' ', "%20"))
+            };
+        }
+        "hash" => {
+            let fragment = value.strip_prefix('#').unwrap_or(value);
+            url.fragment = if fragment.is_empty() {
+                None
+            } else {
+                Some(veyra_core::encode_fragment(fragment))
+            };
+        }
+        _ => return,
+    }
+    let new_href = url.to_href();
+    set_attr(state, node, "href", &new_href);
 }
 
 /// Details: open boolean reflection.
@@ -778,4 +914,993 @@ pub(crate) fn install_offset_members(
         define_accessor(proto, name, Some(get), None, ctx)?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M241: sisa refleksi IDL (audit M240 tier-1 #1). Same shapes as
+// M232: boolean = presence, string = attribute or "", enumerated
+// validates on get (missing/invalid defaults per spec), long /
+// unsigned-long parse with spec defaults. Setters always write
+// the ATTRIBUTE (never an expando).
+// ---------------------------------------------------------------------------
+
+/// `long` reflection with a spec default (`maxLength` → -1).
+/// Setter truncates; a negative value throws `IndexSizeError`
+/// when `throw_negative` (the maxLength/minLength rule).
+fn long_reflect(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    prop: &'static str,
+    attr_name: &'static str,
+    default: i64,
+    throw_negative: bool,
+) -> Result<(), JsError> {
+    let get = native_fn(ctx, &format!("get {prop}"), 0, state, move |this, _args, _state, _ctx| {
+        let node = this_node(this)?;
+        let v = attr(&node, attr_name)
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|v| *v >= 0)
+            .unwrap_or(default);
+        Ok(BoaValue::from(v as f64))
+    });
+    let set = native_fn(ctx, &format!("set {prop}"), 1, state, move |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let v = args
+            .first()
+            .map(|a| a.to_number(ctx))
+            .transpose()?
+            .unwrap_or(0.0);
+        if throw_negative && v < 0.0 {
+            return Err(crate::bindings::throw_dom_exception(
+                ctx,
+                "IndexSizeError",
+                &format!("The value provided ({v}) is negative."),
+            ));
+        }
+        let v = if v.is_finite() { v.trunc() as i64 } else { 0 };
+        set_attr(state, &node, attr_name, &v.to_string());
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(proto, prop, Some(get), Some(set), ctx)
+}
+
+/// Unsigned-long reflection with a non-zero spec default
+/// (`textarea.rows` → 2, `cols` → 20, `input.size` → 20,
+/// `select.size` → 0).
+fn ulong_default_reflect(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    prop: &'static str,
+    attr_name: &'static str,
+    default: u64,
+) -> Result<(), JsError> {
+    let get = native_fn(ctx, &format!("get {prop}"), 0, state, move |this, _args, _state, _ctx| {
+        let node = this_node(this)?;
+        let v = attr(&node, attr_name)
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .map(|v| v as u64)
+            .unwrap_or(default);
+        Ok(BoaValue::from(v as f64))
+    });
+    let set = native_fn(ctx, &format!("set {prop}"), 1, state, move |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let v = args
+            .first()
+            .map(|a| a.to_number(ctx))
+            .transpose()?
+            .unwrap_or(0.0);
+        let v = if v.is_finite() && v > 0.0 { v.trunc() as u64 } else { 0 };
+        set_attr(state, &node, attr_name, &v.to_string());
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(proto, prop, Some(get), Some(set), ctx)
+}
+
+/// Enumerated-attribute reflection: the getter lowercases and
+/// validates against `keywords`; missing → `missing_default`,
+/// invalid → `invalid_default` (the HTML enumerated rules).
+/// The setter writes the raw value (the getter normalizes).
+fn enumerated_reflect(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    prop: &'static str,
+    attr_name: &'static str,
+    keywords: &'static [&'static str],
+    missing_default: &'static str,
+    invalid_default: &'static str,
+) -> Result<(), JsError> {
+    let get = native_fn(ctx, &format!("get {prop}"), 0, state, move |this, _args, _state, _ctx| {
+        let node = this_node(this)?;
+        let value = match attr(&node, attr_name) {
+            None => missing_default,
+            Some(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                match keywords.iter().find(|k| **k == lower) {
+                    Some(k) => k,
+                    None => invalid_default,
+                }
+            }
+        };
+        Ok(js_str(value))
+    });
+    let set = native_fn(ctx, &format!("set {prop}"), 1, state, move |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let value = arg_string(args, 0, ctx)?;
+        set_attr(state, &node, attr_name, &value);
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(proto, prop, Some(get), Some(set), ctx)
+}
+
+/// `referrerPolicy` reflection (img/anchor): enumerated over
+/// the referrer-policy keywords, missing/invalid → "".
+fn referrer_policy_reflect(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    enumerated_reflect(
+        proto,
+        ctx,
+        state,
+        "referrerPolicy",
+        "referrerpolicy",
+        &[
+            "",
+            "no-referrer",
+            "no-referrer-when-downgrade",
+            "same-origin",
+            "origin",
+            "strict-origin",
+            "origin-when-cross-origin",
+            "strict-origin-when-cross-origin",
+            "unsafe-url",
+        ],
+        "",
+        "",
+    )
+}
+
+/// A live `DOMTokenList` accessor over `attr_name` (M241:
+/// `form.relList` — the classList mechanism generalized).
+fn token_list_accessor(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    prop: &'static str,
+    attr_name: &'static str,
+) -> Result<(), JsError> {
+    let get = native_fn(ctx, &format!("get {prop}"), 0, state, move |this, _args, state, ctx| {
+        let node = this_node(this)?;
+        crate::class_list_bindings::element_token_list(state, &node, ctx, attr_name)
+    });
+    define_accessor(proto, prop, Some(get), None, ctx)
+}
+
+// --- date/time value math (valueAsDate / stepUp / stepDown) ---
+
+/// Days since 1970-01-01 for a civil date (Hinnant's
+/// algorithm); inverse in `civil_from_days`.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((m + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn parse_ymd(value: &str) -> Option<(i64, u32, u32)> {
+    let mut parts = value.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Round-trip rejects overflow dates (2026-02-31).
+    let days = days_from_civil(y, m, d);
+    if civil_from_days(days) != (y, m, d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+fn parse_hms(value: &str) -> Option<i64> {
+    // Milliseconds since midnight for HH:MM[:SS[.fff]].
+    let mut parts = value.split(':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let (s, ms) = match parts.next() {
+        None => (0, 0),
+        Some(sec) => match sec.split_once('.') {
+            Some((s, frac)) => {
+                let mut f = frac.to_string();
+                while f.len() < 3 {
+                    f.push('0');
+                }
+                (s.parse().ok()?, f[..3].parse().ok()?)
+            }
+            None => (sec.parse().ok()?, 0),
+        },
+    };
+    if parts.next().is_some() || !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&s) {
+        return None;
+    }
+    Some(((h * 60 + m) * 60 + s) * 1000 + ms)
+}
+
+/// The epoch-ms a date-family input value denotes (UTC), or
+/// `None` for empty/invalid/non-date types. `datetime-local`
+/// is read as UTC (recorded deviation: no local-TZ model in
+/// the value layer; the string round-trips exactly).
+fn date_value_ms(input_type: &str, value: &str) -> Option<i64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match input_type {
+        "date" => {
+            let (y, m, d) = parse_ymd(value)?;
+            Some(days_from_civil(y, m, d) * 86_400_000)
+        }
+        "month" => {
+            let (y, m) = value.split_once('-')?;
+            let (y, m): (i64, u32) = (y.parse().ok()?, m.parse().ok()?);
+            if !(1..=12).contains(&m) {
+                return None;
+            }
+            Some(days_from_civil(y, m, 1) * 86_400_000)
+        }
+        "week" => {
+            let (y, w) = value.split_once("-W")?;
+            let (y, w): (i64, i64) = (y.parse().ok()?, w.parse().ok()?);
+            if !(1..=53).contains(&w) {
+                return None;
+            }
+            // ISO week 1 contains Jan 4; its Monday anchors.
+            let jan4 = days_from_civil(y, 1, 4);
+            let mon0 = (jan4 + 3).rem_euclid(7); // Thu epoch: Mon=0
+            let monday = jan4 - mon0 + (w - 1) * 7;
+            Some(monday * 86_400_000)
+        }
+        "time" => parse_hms(value),
+        "datetime-local" => {
+            let (date, time) = value.split_once(['T', ' '])?;
+            let (y, m, d) = parse_ymd(date)?;
+            Some(days_from_civil(y, m, d) * 86_400_000 + parse_hms(time)?)
+        }
+        _ => None,
+    }
+}
+
+/// Format epoch-ms back into a date-family input value (UTC).
+fn format_date_value(input_type: &str, ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let day_ms = ms.rem_euclid(86_400_000);
+    let (y, m, d) = civil_from_days(days);
+    let (hh, mm, ss) = (
+        day_ms / 3_600_000,
+        (day_ms / 60_000) % 60,
+        (day_ms / 1000) % 60,
+    );
+    match input_type {
+        "date" => format!("{y:04}-{m:02}-{d:02}"),
+        "month" => format!("{y:04}-{m:02}"),
+        "week" => {
+            // ISO week: the Thursday of this week fixes the
+            // week-year; week 1 contains that year's Jan 4.
+            let mon0 = (days + 3).rem_euclid(7);
+            let thursday = days - mon0 + 3;
+            let (iso_y, _, _) = civil_from_days(thursday);
+            let jan4 = days_from_civil(iso_y, 1, 4);
+            let jan4_mon0 = (jan4 + 3).rem_euclid(7);
+            let week1_monday = jan4 - jan4_mon0;
+            let week = (days - mon0 - week1_monday) / 7 + 1;
+            format!("{iso_y:04}-W{week:02}")
+        }
+        "time" => {
+            if ss == 0 && day_ms % 1000 == 0 {
+                format!("{hh:02}:{mm:02}")
+            } else {
+                format!("{hh:02}:{mm:02}:{ss:02}")
+            }
+        }
+        "datetime-local" => format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}"),
+        _ => String::new(),
+    }
+}
+
+/// Trim float noise for stepped number values.
+fn format_stepped(v: f64) -> String {
+    let v = (v * 1e10).round() / 1e10;
+    if v == v.trunc() && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// M241 input/textarea batch. `is_textarea` selects the
+/// textarea-only rows (rows/cols/wrap/textLength); the shared
+/// rows install on both prototypes.
+pub(crate) fn install_input_m241(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    is_textarea: bool,
+) -> Result<(), JsError> {
+    long_reflect(proto, ctx, state, "maxLength", "maxlength", -1, true)?;
+    long_reflect(proto, ctx, state, "minLength", "minlength", -1, true)?;
+    string_reflect(proto, ctx, state, "autocomplete", "autocomplete")?;
+    bool_reflect(proto, ctx, state, "autofocus", "autofocus")?;
+    string_reflect(proto, ctx, state, "dirName", "dirname")?;
+
+    // setRangeText (input text-family + textarea).
+    crate::bindings::set_method(proto, ctx, state, "setRangeText", 1, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let tag = node.borrow().tag_name_lower().unwrap_or_default();
+        let applicable = tag == "textarea"
+            || matches!(
+                input_type_of(&node).as_str(),
+                "text" | "search" | "tel" | "url" | "email" | "password"
+            );
+        if !applicable {
+            return Err(crate::bindings::throw_dom_exception(
+                ctx,
+                "InvalidStateError",
+                "setRangeText is not applicable to this input type.",
+            ));
+        }
+        let replacement = arg_string(args, 0, ctx)?;
+        let mut s = ensure_input_state(&node, state);
+        let value = s.value.clone();
+        let utf16_len = value.encode_utf16().count();
+        let mut num = |i: usize, default: usize| -> usize {
+            match args.get(i).and_then(|v| v.to_number(ctx).ok()) {
+                Some(n) if n.is_finite() && n > 0.0 => (n.trunc() as usize).min(utf16_len),
+                Some(n) if n.is_finite() => 0,
+                _ => default,
+            }
+        };
+        let sel_start16 = crate::bindings::char_to_utf16(&value, s.selection_start);
+        let sel_end16 = crate::bindings::char_to_utf16(&value, s.selection_end);
+        let start16 = num(1, sel_start16);
+        let end16 = num(2, sel_end16).max(start16);
+        let mode = match args.get(3) {
+            Some(v) if !v.is_undefined() => v.to_string(ctx)?.to_std_string_lossy(),
+            _ => "preserve".to_string(),
+        };
+        let start = crate::bindings::utf16_to_char(&value, start16);
+        let end = crate::bindings::utf16_to_char(&value, end16);
+        let chars: Vec<char> = value.chars().collect();
+        let mut new_value: String = chars[..start].iter().collect();
+        new_value.push_str(&replacement);
+        new_value.extend(&chars[end..]);
+        let repl_chars = replacement.chars().count();
+        let (new_start, new_end) = match mode.as_str() {
+            "select" => (start, start + repl_chars),
+            "start" => (start, start),
+            "end" => (start + repl_chars, start + repl_chars),
+            _ => {
+                // preserve: shift a selection after the range
+                // by the length delta; clamp inside it.
+                let delta = repl_chars as i64 - (end - start) as i64;
+                let adj = |pos: usize| -> usize {
+                    if pos <= start {
+                        pos
+                    } else if pos >= end {
+                        (pos as i64 + delta).max(0) as usize
+                    } else {
+                        start + repl_chars
+                    }
+                };
+                (adj(s.selection_start), adj(s.selection_end))
+            }
+        };
+        s.value = new_value;
+        s.selection_start = new_start;
+        s.selection_end = new_end;
+        s.anchor = new_start;
+        set_input_state(&node, state, s);
+        mark_mutated(state);
+        Ok(BoaValue::undefined())
+    });
+
+    if is_textarea {
+        ulong_default_reflect(proto, ctx, state, "rows", "rows", 2)?;
+        ulong_default_reflect(proto, ctx, state, "cols", "cols", 20)?;
+        enumerated_reflect(proto, ctx, state, "wrap", "wrap", &["soft", "hard"], "soft", "soft")?;
+        let get = native_fn(ctx, "get textLength", 0, state, |this, _args, state, _ctx| {
+            let node = this_node(this)?;
+            let value = ensure_input_state(&node, state).value;
+            Ok(BoaValue::from(value.encode_utf16().count() as f64))
+        });
+        define_accessor(proto, "textLength", Some(get), None, ctx)?;
+        return Ok(());
+    }
+
+    ulong_default_reflect(proto, ctx, state, "size", "size", 20)?;
+    string_reflect(proto, ctx, state, "accept", "accept")?;
+    enumerated_reflect(
+        proto,
+        ctx,
+        state,
+        "capture",
+        "capture",
+        &["user", "environment"],
+        "",
+        "",
+    )?;
+    string_reflect(proto, ctx, state, "formTarget", "formtarget")?;
+    enumerated_reflect(
+        proto,
+        ctx,
+        state,
+        "formMethod",
+        "formmethod",
+        &["get", "post", "dialog"],
+        "get",
+        "get",
+    )?;
+    enumerated_reflect(
+        proto,
+        ctx,
+        state,
+        "formEnctype",
+        "formenctype",
+        &[
+            "application/x-www-form-urlencoded",
+            "multipart/form-data",
+            "text/plain",
+        ],
+        "application/x-www-form-urlencoded",
+        "application/x-www-form-urlencoded",
+    )?;
+    bool_reflect(proto, ctx, state, "defaultChecked", "checked")?;
+
+    // formAction: URL reflection; missing attribute reads the
+    // document URL (spec missing-value default).
+    let get = native_fn(ctx, "get formAction", 0, state, |this, _args, state, _ctx| {
+        let node = this_node(this)?;
+        match attr(&node, "formaction") {
+            Some(raw) => Ok(js_str(
+                &resolve_url_input(&raw, None, state)
+                    .map(|u| u.to_href())
+                    .unwrap_or(raw),
+            )),
+            None => Ok(js_str(
+                &state
+                    .borrow()
+                    .shared
+                    .borrow()
+                    .document_url
+                    .clone()
+                    .unwrap_or_default(),
+            )),
+        }
+    });
+    let set = native_fn(ctx, "set formAction", 1, state, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let value = arg_string(args, 0, ctx)?;
+        set_attr(state, &node, "formaction", &value);
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(proto, "formAction", Some(get), Some(set), ctx)?;
+
+    // list: the <datalist> named by the `list` attribute in
+    // the same tree, or null.
+    let get = native_fn(ctx, "get list", 0, state, |this, _args, state, ctx| {
+        let node = this_node(this)?;
+        let Some(id) = attr(&node, "list").filter(|v| !v.is_empty()) else {
+            return Ok(BoaValue::null());
+        };
+        let mut root = node.clone();
+        while let Some(parent) = veyra_dom::parent_node(&root) {
+            root = parent;
+        }
+        let found = veyra_dom::descendants_inclusive(&root).into_iter().find(|n| {
+            n.borrow().tag_name_lower().as_deref() == Some("datalist")
+                && n.borrow().get_attribute("id") == Some(id.as_str())
+        });
+        match found {
+            Some(datalist) => Ok(BoaValue::from(wrap_node(&datalist, ctx, state))),
+            None => Ok(BoaValue::null()),
+        }
+    });
+    define_accessor(proto, "list", Some(get), None, ctx)?;
+
+    // indeterminate: IDL-only state (never an attribute).
+    let get = native_fn(ctx, "get indeterminate", 0, state, |this, _args, state, _ctx| {
+        let node = this_node(this)?;
+        Ok(js_bool(ensure_input_state(&node, state).indeterminate))
+    });
+    let set = native_fn(ctx, "set indeterminate", 1, state, |this, args, state, _ctx| {
+        let node = this_node(this)?;
+        let mut s = ensure_input_state(&node, state);
+        s.indeterminate = args.first().is_some_and(|v| v.to_boolean());
+        set_input_state(&node, state, s);
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(proto, "indeterminate", Some(get), Some(set), ctx)?;
+
+    // valueAsDate: Date at UTC for the date family; null for
+    // other types / empty / invalid. Setter: null clears, a
+    // Date writes the formatted value; other types ignore.
+    let get = native_fn(ctx, "get valueAsDate", 0, state, |this, _args, state, ctx| {
+        let node = this_node(this)?;
+        let input_type = input_type_of(&node);
+        let value = ensure_input_state(&node, state).value;
+        match date_value_ms(&input_type, &value) {
+            Some(ms) => {
+                let global = ctx.global_object();
+                let ctor = global
+                    .get(boa_engine::JsString::from("Date"), ctx)?
+                    .as_object()
+                    .ok_or_else(|| crate::bindings::type_error("Date constructor missing"))?;
+                let date = ctor.construct(&[BoaValue::from(ms as f64)], None, ctx)?;
+                Ok(BoaValue::from(date))
+            }
+            None => Ok(BoaValue::null()),
+        }
+    });
+    let set = native_fn(ctx, "set valueAsDate", 1, state, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let input_type = input_type_of(&node);
+        if !matches!(
+            input_type.as_str(),
+            "date" | "month" | "week" | "time" | "datetime-local"
+        ) {
+            return Ok(BoaValue::undefined());
+        }
+        let mut s = ensure_input_state(&node, state);
+        match args.first() {
+            Some(v) if v.is_null() || v.is_undefined() => s.value = String::new(),
+            Some(v) => {
+                let ms = match v.as_object() {
+                    Some(obj) => obj
+                        .get(boa_engine::JsString::from("getTime"), ctx)
+                        .ok()
+                        .and_then(|f| f.as_object())
+                        .and_then(|f| {
+                            boa_engine::object::builtins::JsFunction::from_object(f)
+                                .and_then(|f| f.call(v, &[], ctx).ok())
+                        })
+                        .and_then(|n| n.as_number()),
+                    None => None,
+                };
+                match ms {
+                    Some(ms) if ms.is_finite() => {
+                        s.value = format_date_value(&input_type, ms as i64)
+                    }
+                    _ => s.value = String::new(),
+                }
+            }
+            None => s.value = String::new(),
+        }
+        set_input_state(&node, state, s);
+        mark_mutated(state);
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(proto, "valueAsDate", Some(get), Some(set), ctx)?;
+
+    // stepUp/stepDown: number/range arithmetic and the date
+    // family (step in days/months/weeks/seconds per type),
+    // clamped to min/max. Non-steppable types throw
+    // InvalidStateError (spec).
+    for (name, sign) in [("stepUp", 1.0f64), ("stepDown", -1.0f64)] {
+        crate::bindings::set_method(proto, ctx, state, name, 0, move |this, args, state, ctx| {
+            let node = this_node(this)?;
+            let input_type = input_type_of(&node);
+            let n = match args.first().and_then(|v| v.to_number(ctx).ok()) {
+                Some(n) if n.is_finite() => n.trunc(),
+                _ => 1.0,
+            };
+            let step_attr = attr(&node, "step")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| *v > 0.0);
+            let mut s = ensure_input_state(&node, state);
+            match input_type.as_str() {
+                "number" | "range" => {
+                    let step = step_attr.unwrap_or(1.0);
+                    let (min, max) = if input_type == "range" {
+                        (
+                            attr(&node, "min").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0),
+                            attr(&node, "max").and_then(|v| v.trim().parse().ok()).unwrap_or(100.0),
+                        )
+                    } else {
+                        (
+                            attr(&node, "min").and_then(|v| v.trim().parse().ok()).unwrap_or(f64::NEG_INFINITY),
+                            attr(&node, "max").and_then(|v| v.trim().parse().ok()).unwrap_or(f64::INFINITY),
+                        )
+                    };
+                    let current = s
+                        .value
+                        .trim()
+                        .parse::<f64>()
+                        .unwrap_or(if input_type == "range" {
+                            (min + max) / 2.0
+                        } else {
+                            0.0
+                        });
+                    let next = (current + sign * n * step).clamp(min, max);
+                    s.value = format_stepped(next);
+                }
+                "date" | "month" | "week" | "time" | "datetime-local" => {
+                    let Some(current) = date_value_ms(&input_type, &s.value) else {
+                        return Err(crate::bindings::throw_dom_exception(
+                            ctx,
+                            "InvalidStateError",
+                            "stepUp/stepDown requires a valid value.",
+                        ));
+                    };
+                    let default_step = if matches!(input_type.as_str(), "time" | "datetime-local") {
+                        60.0
+                    } else {
+                        1.0
+                    };
+                    let step = step_attr.unwrap_or(default_step);
+                    let next = if input_type == "month" {
+                        let (y, m, _) = civil_from_days(current.div_euclid(86_400_000));
+                        let total = y * 12 + (m as i64 - 1) + (sign * n * step) as i64;
+                        days_from_civil(total.div_euclid(12), (total.rem_euclid(12) + 1) as u32, 1)
+                            * 86_400_000
+                    } else {
+                        let unit_ms: i64 = match input_type.as_str() {
+                            "date" => 86_400_000,
+                            "week" => 7 * 86_400_000,
+                            _ => 1000, // time / datetime-local: seconds
+                        };
+                        current + (sign * n * step * unit_ms as f64) as i64
+                    };
+                    let min = attr(&node, "min")
+                        .and_then(|v| date_value_ms(&input_type, &v))
+                        .unwrap_or(i64::MIN);
+                    let max = attr(&node, "max")
+                        .and_then(|v| date_value_ms(&input_type, &v))
+                        .unwrap_or(i64::MAX);
+                    s.value = format_date_value(&input_type, next.clamp(min, max));
+                }
+                _ => {
+                    return Err(crate::bindings::throw_dom_exception(
+                        ctx,
+                        "InvalidStateError",
+                        "stepUp/stepDown is not applicable to this input type.",
+                    ));
+                }
+            }
+            set_input_state(&node, state, s);
+            mark_mutated(state);
+            Ok(BoaValue::undefined())
+        });
+    }
+
+    // showPicker: picker types exist but there is no picker
+    // UI and no transient-activation model to satisfy —
+    // NotAllowedError, the same answer Chrome gives without
+    // user activation. Non-picker types: InvalidStateError.
+    crate::bindings::set_method(proto, ctx, state, "showPicker", 0, |this, _args, _state, ctx| {
+        let node = this_node(this)?;
+        match input_type_of(&node).as_str() {
+            "date" | "month" | "week" | "time" | "datetime-local" | "color" | "file" => {
+                Err(crate::bindings::throw_dom_exception(
+                    ctx,
+                    "NotAllowedError",
+                    "showPicker() requires transient user activation; no picker UI is available.",
+                ))
+            }
+            _ => Err(crate::bindings::throw_dom_exception(
+                ctx,
+                "InvalidStateError",
+                "showPicker() is not applicable to this input type.",
+            )),
+        }
+    });
+    Ok(())
+}
+
+/// M241 select batch: size/type/selectedOptions/add/item/
+/// namedItem.
+pub(crate) fn install_select_m241(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    ulong_default_reflect(proto, ctx, state, "size", "size", 0)?;
+    let get = native_fn(ctx, "get type", 0, state, |this, _args, _state, _ctx| {
+        let node = this_node(this)?;
+        let multiple = attr(&node, "multiple").is_some();
+        Ok(js_str(if multiple {
+            "select-multiple"
+        } else {
+            "select-one"
+        }))
+    });
+    define_accessor(proto, "type", Some(get), None, ctx)?;
+
+    // selectedOptions: live-enough HTMLCollection snapshot per
+    // access (selectedness re-read each time).
+    let get = native_fn(ctx, "get selectedOptions", 0, state, |this, _args, state, ctx| {
+        let node = this_node(this)?;
+        let options = crate::form::options_of(&node);
+        let selected = crate::form::ensure_select_state(&node, state);
+        let nodes: Vec<NodeRef> = selected
+            .iter()
+            .filter_map(|i| options.get(*i).cloned())
+            .collect();
+        crate::collection_bindings::fresh_collection(
+            state,
+            &node,
+            crate::collection_bindings::CollectionFilter::Static(nodes),
+            crate::collection_bindings::CollectionKind::HtmlCollection,
+            true,
+            ctx,
+        )
+    });
+    define_accessor(proto, "selectedOptions", Some(get), None, ctx)?;
+
+    crate::bindings::set_method(proto, ctx, state, "item", 1, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let n = args
+            .first()
+            .and_then(|v| v.to_number(ctx).ok())
+            .unwrap_or(f64::NAN);
+        if !n.is_finite() || n < 0.0 {
+            return Ok(BoaValue::null());
+        }
+        match crate::form::options_of(&node).get(n.trunc() as usize) {
+            Some(option) => Ok(BoaValue::from(wrap_node(option, ctx, state))),
+            None => Ok(BoaValue::null()),
+        }
+    });
+    crate::bindings::set_method(proto, ctx, state, "namedItem", 1, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let name = arg_string(args, 0, ctx)?;
+        let options = crate::form::options_of(&node);
+        match crate::collection_bindings::named_item(&options, &name) {
+            Some(option) => Ok(BoaValue::from(wrap_node(&option, ctx, state))),
+            None => Ok(BoaValue::null()),
+        }
+    });
+
+    // add(element[, before]): before is an option/optgroup in
+    // this select or an index; absent/null appends.
+    crate::bindings::set_method(proto, ctx, state, "add", 1, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let Some(element) = args.first().and_then(|v| crate::bindings::arg_node(&[v.clone()], 0).ok())
+        else {
+            return Err(crate::bindings::type_error(
+                "add() requires an option or optgroup element",
+            ));
+        };
+        let tag = element.borrow().tag_name_lower().unwrap_or_default();
+        if tag != "option" && tag != "optgroup" {
+            return Err(crate::bindings::type_error(
+                "add() requires an option or optgroup element",
+            ));
+        }
+        // Resolve the reference node + its parent.
+        let reference: Option<NodeRef> = match args.get(1) {
+            None => None,
+            Some(v) if v.is_null() || v.is_undefined() => None,
+            Some(v) if v.as_number().is_some() => {
+                let idx = v.as_number().unwrap();
+                if idx < 0.0 {
+                    None
+                } else {
+                    crate::form::options_of(&node).get(idx.trunc() as usize).cloned()
+                }
+            }
+            Some(v) => crate::bindings::arg_node(&[v.clone()], 0).ok(),
+        };
+        let result = match &reference {
+            Some(reference) => {
+                let parent = veyra_dom::parent_node(reference).unwrap_or_else(|| node.clone());
+                veyra_dom::insert_before(&parent, element.clone(), Some(reference))
+            }
+            None => veyra_dom::append_child(&node, element.clone()),
+        };
+        match result {
+            Ok(()) => {
+                mark_mutated(state);
+                Ok(BoaValue::undefined())
+            }
+            Err(_) => Err(crate::bindings::throw_dom_exception(
+                ctx,
+                "HierarchyRequestError",
+                "The element cannot be inserted at the specified point.",
+            )),
+        }
+    });
+    Ok(())
+}
+
+/// M241 fieldset: elements (listed descendants) + name.
+pub(crate) fn install_fieldset_m241(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    string_reflect(proto, ctx, state, "name", "name")?;
+    let get = native_fn(ctx, "get elements", 0, state, |this, _args, state, ctx| {
+        let node = this_node(this)?;
+        crate::collection_bindings::cached_collection(
+            state,
+            &node,
+            crate::collection_bindings::CollectionFilter::FieldsetElements,
+            crate::collection_bindings::CollectionKind::HtmlFormControlsCollection,
+            true,
+            "fieldset-elements",
+            ctx,
+        )
+    });
+    define_accessor(proto, "elements", Some(get), None, ctx)
+}
+
+/// M241 form: target/autocomplete/acceptCharset/rel/relList.
+pub(crate) fn install_form_m241(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    string_reflect(proto, ctx, state, "target", "target")?;
+    string_reflect(proto, ctx, state, "autocomplete", "autocomplete")?;
+    string_reflect(proto, ctx, state, "acceptCharset", "accept-charset")?;
+    string_reflect(proto, ctx, state, "rel", "rel")?;
+    token_list_accessor(proto, ctx, state, "relList", "rel")
+}
+
+/// M241 table: border/cellPadding/cellSpacing (DOMString
+/// reflection per spec).
+pub(crate) fn install_table_m241(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    string_reflect(proto, ctx, state, "border", "border")?;
+    string_reflect(proto, ctx, state, "cellPadding", "cellpadding")?;
+    string_reflect(proto, ctx, state, "cellSpacing", "cellspacing")
+}
+
+/// M241 img: loading/decoding/crossOrigin/referrerPolicy/
+/// useMap/isMap/fetchPriority + decode().
+pub(crate) fn install_img_m241(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    enumerated_reflect(proto, ctx, state, "loading", "loading", &["eager", "lazy"], "eager", "eager")?;
+    enumerated_reflect(
+        proto,
+        ctx,
+        state,
+        "decoding",
+        "decoding",
+        &["async", "sync", "auto"],
+        "auto",
+        "auto",
+    )?;
+    enumerated_reflect(
+        proto,
+        ctx,
+        state,
+        "fetchPriority",
+        "fetchpriority",
+        &["high", "low", "auto"],
+        "auto",
+        "auto",
+    )?;
+    referrer_policy_reflect(proto, ctx, state)?;
+    string_reflect(proto, ctx, state, "useMap", "usemap")?;
+    bool_reflect(proto, ctx, state, "isMap", "ismap")?;
+
+    // crossOrigin: nullable enumerated — missing → null,
+    // ""/"anonymous" → "anonymous", "use-credentials" stays,
+    // anything else → "anonymous" (invalid-value default).
+    let get = native_fn(ctx, "get crossOrigin", 0, state, |this, _args, _state, _ctx| {
+        let node = this_node(this)?;
+        match attr(&node, "crossorigin") {
+            None => Ok(BoaValue::null()),
+            Some(raw) => Ok(js_str(
+                if raw.eq_ignore_ascii_case("use-credentials") {
+                    "use-credentials"
+                } else {
+                    "anonymous"
+                },
+            )),
+        }
+    });
+    let set = native_fn(ctx, "set crossOrigin", 1, state, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        match args.first() {
+            Some(v) if v.is_null() || v.is_undefined() => remove_attr(state, &node, "crossorigin"),
+            _ => {
+                let value = arg_string(args, 0, ctx)?;
+                set_attr(state, &node, "crossorigin", &value);
+            }
+        }
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(proto, "crossOrigin", Some(get), Some(set), ctx)?;
+
+    // decode(): resolves when the image is already decoded
+    // (or has no source); rejects EncodingError when the load
+    // failed or was never attempted (src set after load does
+    // not fetch in this engine — honest, recorded).
+    crate::bindings::set_method(proto, ctx, state, "decode", 0, |this, _args, state, ctx| {
+        let node = this_node(this)?;
+        let Some(url) = crate::bindings::img_src_url(&node, state) else {
+            return crate::bindings::promise_resolve(ctx, BoaValue::undefined());
+        };
+        let hook = state.borrow().shared.borrow().image_hook.clone();
+        match hook.and_then(|h| h(&url)) {
+            Some(crate::runtime::ImageState::Loaded(_, _)) => {
+                crate::bindings::promise_resolve(ctx, BoaValue::undefined())
+            }
+            Some(crate::runtime::ImageState::Failed) => crate::bindings::reject_dom_exception(
+                ctx,
+                "EncodingError",
+                "The image could not be decoded.",
+            ),
+            None => crate::bindings::reject_dom_exception(
+                ctx,
+                "EncodingError",
+                "The image has not been loaded.",
+            ),
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod m241_tests {
+    use super::*;
+
+    #[test]
+    fn date_value_round_trips() {
+        for (ty, value) in [
+            ("date", "2026-12-25"),
+            ("month", "2026-12"),
+            ("week", "2026-W52"),
+            ("week", "2027-W01"),
+            ("time", "13:45"),
+            ("time", "13:45:30"),
+            ("datetime-local", "2026-12-25T13:45"),
+        ] {
+            let ms = date_value_ms(ty, value).unwrap();
+            assert_eq!(format_date_value(ty, ms), value, "{ty} {value}");
+        }
+        assert_eq!(date_value_ms("date", "1970-01-01"), Some(0));
+        assert_eq!(date_value_ms("date", "2026-02-31"), None);
+        assert_eq!(date_value_ms("time", "24:00"), None);
+        assert_eq!(date_value_ms("text", "2026-12-25"), None);
+        // 2026-12-25 is a Friday in ISO week 52.
+        let ms = date_value_ms("date", "2026-12-25").unwrap();
+        assert_eq!(format_date_value("week", ms), "2026-W52");
+    }
+
+    #[test]
+    fn stepped_format_trims_noise() {
+        assert_eq!(format_stepped(0.30000000000000004), "0.3");
+        assert_eq!(format_stepped(42.0), "42");
+        assert_eq!(format_stepped(-1.5), "-1.5");
+    }
 }

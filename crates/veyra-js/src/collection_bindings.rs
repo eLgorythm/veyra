@@ -195,6 +195,9 @@ pub(crate) enum CollectionFilter {
     /// M200: `document.links` — a/area with href; `anchors` —
     /// a with name. Tag + required attribute.
     ByTagWithAttr(Vec<&'static str>, &'static str),
+    /// M241: `fieldset.elements` — listed elements that are
+    /// descendants of the root fieldset.
+    FieldsetElements,
 }
 
 /// Evaluate a filter against the live tree, in tree order.
@@ -240,6 +243,12 @@ pub(crate) fn evaluate_filter(root: &NodeRef, filter: &CollectionFilter) -> Vec<
                 })
                 .collect()
         }
+        CollectionFilter::FieldsetElements => veyra_dom::descendants_inclusive(root)
+            .into_iter()
+            .filter(|n| {
+                !Rc::ptr_eq(n, root) && crate::form::is_listed_element(n)
+            })
+            .collect(),
         CollectionFilter::FormImagesNamed(name) => {
             let root_clone = root.clone();
             veyra_dom::descendants_inclusive(root)

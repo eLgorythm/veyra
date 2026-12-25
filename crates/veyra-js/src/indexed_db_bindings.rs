@@ -2551,6 +2551,23 @@ fn build_idb_factory(
         1,
         move |_this, args, state, ctx| idb_delete_database(args, state, ctx),
     );
+    // M241: indexedDB.cmp(first, second) — key comparison
+    // (-1/0/1); invalid keys throw DataError (spec).
+    set_method(&factory, ctx, state, "cmp", 2, move |_this, args, _state, ctx| {
+        let first = boa_to_idb_key(
+            args.first().unwrap_or(&BoaValue::undefined()),
+            ctx,
+        )?;
+        let second = boa_to_idb_key(
+            args.get(1).unwrap_or(&BoaValue::undefined()),
+            ctx,
+        )?;
+        Ok(BoaValue::from(match first.cmp(&second) {
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
+            std::cmp::Ordering::Greater => 1.0,
+        }))
+    });
     Ok(factory)
 }
 

@@ -73,7 +73,7 @@ const t = (x) => Object.prototype.toString.call(x);
 {
   const d = document.createElement('div');
   out.tagDom = t(window) === '[object Window]'
-    && t(document) === '[object Document]'
+    && t(document) === '[object HTMLDocument]'
     && t(d) === '[object HTMLDivElement]'
     && t(document.createElement('a')) === '[object HTMLAnchorElement]'
     && t(document.createElement('nosuchtag')) === '[object HTMLUnknownElement]'

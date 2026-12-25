@@ -24,7 +24,8 @@ use boa_engine::{js_string, Context, JsObject, JsValue as BoaValue, Source};
 use veyra_dom::{get_elements_by_tag_name, invoke_listeners, propagation_path, Event, NodeRef};
 
 use crate::bindings::{
-    call_listener_callback, delete_from_refs, is_live_on_handler, js_str, next_ref_id,
+    call_listener_callback, delete_from_refs, get_from_refs, is_live_on_handler, js_str,
+    next_ref_id,
     remove_live_on_handler, remove_live_window_on_handler, store_in_refs, wrap_event,
     wrap_error_event_with_values, wrap_node, ErrorReport, EventState, EVENT_HANDLER_NAMES,
 };
@@ -449,6 +450,31 @@ pub(crate) fn dispatch_event_at_node(
 /// and drains the peer's staging at the end (single exit, so the
 /// drain runs on every return path including the early
 /// `stopPropagation` exits) — see `run_propagation_walk_inner`.
+/// M241: `window.event` — the event being dispatched, for
+/// the duration of the walk; nested dispatches save/restore
+/// the outer event. Outside dispatch the ref is absent and
+/// the getter reads `undefined` (spec).
+fn with_current_event<R>(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    event_obj: &JsObject,
+    f: impl FnOnce(&mut Context) -> R,
+) -> R {
+    let previous = get_from_refs(state, "__current_event", ctx);
+    store_in_refs(
+        state,
+        "__current_event",
+        BoaValue::from(event_obj.clone()),
+        ctx,
+    );
+    let result = f(ctx);
+    match previous {
+        Some(previous) => store_in_refs(state, "__current_event", previous, ctx),
+        None => delete_from_refs(state, "__current_event", ctx),
+    }
+    result
+}
+
 fn run_propagation_walk(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
@@ -457,7 +483,9 @@ fn run_propagation_walk(
     event_obj: &JsObject,
 ) -> bool {
     let merged = merged_peer_for(state, event_state);
-    let result = run_propagation_walk_inner(ctx, state, target, event_state, event_obj, &merged);
+    let result = with_current_event(ctx, state, event_obj, |ctx| {
+        run_propagation_walk_inner(ctx, state, target, event_state, event_obj, &merged)
+    });
     drain_merged_peer(&merged);
     result
 }
@@ -563,7 +591,9 @@ pub(crate) fn dispatch_event_at_window(
     // / hashchange / load / DCL) run on the main runtime only,
     // so they have no peer and are unchanged.
     let merged = merged_peer_for(state, event_state);
-    let _ = run_window_phase(ctx, state, event_state, event_obj, None, &merged);
+    with_current_event(ctx, state, event_obj, |ctx| {
+        let _ = run_window_phase(ctx, state, event_state, event_obj, None, &merged);
+    });
     drain_merged_peer(&merged);
     // `finish` clears `dispatching` (single place, M28).
     finish(event_state)
@@ -597,7 +627,9 @@ pub(crate) fn dispatch_event_at_window_local(
         borrowed.path.clear();
         borrowed.path_includes_window = false;
     }
-    let _ = run_window_phase(ctx, state, event_state, event_obj, None, &None);
+    with_current_event(ctx, state, event_obj, |ctx| {
+        let _ = run_window_phase(ctx, state, event_state, event_obj, None, &None);
+    });
     // `finish` clears `dispatching` (single place, M28).
     finish(event_state)
 }

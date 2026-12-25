@@ -1075,6 +1075,20 @@ pub(crate) fn arg_node_or_null(args: &[BoaValue], i: usize) -> Result<Option<Nod
     }
 }
 
+/// M241: `[LegacyNullToEmptyString]` argument conversion —
+/// null/undefined become "" (textContent/innerHTML/innerText
+/// setters), everything else stringifies normally.
+pub(crate) fn arg_string_null_empty(
+    args: &[BoaValue],
+    i: usize,
+    ctx: &mut Context,
+) -> Result<String, BoaError> {
+    match args.get(i) {
+        Some(v) if v.is_null() || v.is_undefined() => Ok(String::new()),
+        _ => arg_string(args, i, ctx),
+    }
+}
+
 pub(crate) fn js_str(value: &str) -> BoaValue {
     BoaValue::from(JsString::from(value))
 }
@@ -1193,6 +1207,7 @@ pub(crate) fn ensure_input_state(
         // attribute (meaningful only for checkbox/radio — see
         // `form::is_checked`); a textarea has no `checked`.
         checked: tag == "input" && node.borrow().get_attribute("checked").is_some(),
+        indeterminate: false,
         // M195: no files selected until automation (or an
         // `input.files` assignment) sets them.
         files: Vec::new(),
@@ -2794,12 +2809,27 @@ fn build_node_proto(
     });
     let set = native_fn(ctx, "set textContent", 1, state, |this, args, state, ctx| {
         let node = this_node(this)?;
-        let value = arg_string(args, 0, ctx)?;
+        let value = arg_string_null_empty(args, 0, ctx)?;
         set_text_content(&node, &value, state, ctx);
         mark_mutated(state);
         Ok(BoaValue::undefined())
     });
     define_accessor(&proto, "textContent", Some(get), Some(set), ctx)?;
+
+    // M241: `Node.baseURI` — the node document's base URL
+    // (document URL with `<base href>` applied), for every
+    // node kind, not just Document (M213 had it there only;
+    // `element.baseURI` read undefined — audit M240).
+    let get = native_fn(ctx, "get baseURI", 0, state, |this, _args, state, _ctx| {
+        let node = this_node(this)?;
+        let mut root = node.clone();
+        while let Some(parent) = parent_node(&root) {
+            root = parent;
+        }
+        let url = crate::frame_bindings::document_url_for(state, &root);
+        Ok(js_str(&veyra_core::document_base_url_from_root(&root, &url)))
+    });
+    define_accessor(&proto, "baseURI", Some(get), None, ctx)?;
 
     let get = native_fn(ctx, "get innerHTML", 0, state, |this, _args, _state, _ctx| {
         let node = this_node(this)?;
@@ -2807,7 +2837,7 @@ fn build_node_proto(
     });
     let set = native_fn(ctx, "set innerHTML", 1, state, |this, args, state, ctx| {
         let node = this_node(this)?;
-        let html = arg_string(args, 0, ctx)?;
+        let html = arg_string_null_empty(args, 0, ctx)?;
         // Only elements have a fragment context; other node kinds
         // ignore the set (a Document has no innerHTML setter).
         // M180: a shadow root parses in its HOST's context, a
@@ -2931,7 +2961,7 @@ fn build_node_proto(
     });
     let set = native_fn(ctx, "set innerText", 1, state, |this, args, state, ctx| {
         let node = this_node(this)?;
-        let value = arg_string(args, 0, ctx)?;
+        let value = arg_string_null_empty(args, 0, ctx)?;
         set_inner_text(&node, &value, state, ctx);
         mark_mutated(state);
         Ok(BoaValue::undefined())
@@ -3502,6 +3532,12 @@ fn build_html_tag_proto(
         "HTMLInputElement" | "HTMLTextAreaElement" => {
             install_input_members(&proto, ctx, state)?;
             crate::idl_reflect::install_input_reflect(&proto, ctx, state)?;
+            crate::idl_reflect::install_input_m241(
+                &proto,
+                ctx,
+                state,
+                ctor == "HTMLTextAreaElement",
+            )?;
             crate::idl_reflect::install_form_owner(&proto, ctx, state)?;
             // M154: `.labels` (a hidden input reads `undefined` —
             // the getter guards on the type, plan §3.1 shape (b)).
@@ -3515,6 +3551,7 @@ fn build_html_tag_proto(
         "HTMLImageElement" => {
             install_image_members(&proto, ctx, state)?;
             crate::idl_reflect::install_img_reflect(&proto, ctx, state)?;
+            crate::idl_reflect::install_img_m241(&proto, ctx, state)?;
         }
         "HTMLSourceElement" => install_source_members(&proto, ctx, state)?,
         "HTMLCanvasElement" => {
@@ -3545,10 +3582,14 @@ fn build_html_tag_proto(
         "HTMLFrameSetElement" => {
             crate::frame_bindings::install_frameset_members(&proto, ctx, state)?
         }
-        "HTMLFormElement" => install_form_members(&proto, ctx, state)?,
+        "HTMLFormElement" => {
+            install_form_members(&proto, ctx, state)?;
+            crate::idl_reflect::install_form_m241(&proto, ctx, state)?;
+        }
         "HTMLSelectElement" => {
             install_select_members(&proto, ctx, state)?;
             crate::idl_reflect::install_select_reflect(&proto, ctx, state)?;
+            crate::idl_reflect::install_select_m241(&proto, ctx, state)?;
             crate::idl_reflect::install_form_owner(&proto, ctx, state)?;
             // M154: `.labels`.
             install_labels_accessor(&proto, ctx, state)?;
@@ -3563,6 +3604,7 @@ fn build_html_tag_proto(
         "HTMLFieldSetElement" => {
             crate::validation::install_validation_members(&proto, ctx, state)?;
             crate::validation::install_fieldset_members(&proto, ctx, state)?;
+            crate::idl_reflect::install_fieldset_m241(&proto, ctx, state)?;
             crate::idl_reflect::install_form_owner(&proto, ctx, state)?;
         }
         "HTMLMeterElement" => {
@@ -3582,7 +3624,10 @@ fn build_html_tag_proto(
             install_progress_members(&proto, ctx, state)?;
             install_labels_accessor(&proto, ctx, state)?
         }
-        "HTMLTableElement" => install_table_members(&proto, ctx, state)?,
+        "HTMLTableElement" => {
+            install_table_members(&proto, ctx, state)?;
+            crate::idl_reflect::install_table_m241(&proto, ctx, state)?;
+        }
         "HTMLTableSectionElement" => install_table_section_members(&proto, ctx, state)?,
         "HTMLTableRowElement" => install_table_row_members(&proto, ctx, state)?,
         "HTMLTableCellElement" => install_table_cell_members(&proto, ctx, state)?,
@@ -7379,8 +7424,16 @@ fn build_document_proto(
 
     let get = native_fn(ctx, "get documentElement", 0, state, |this, _args, state, ctx| {
         let root = this_node(this)?;
-        match get_elements_by_tag_name(&root, "html").into_iter().next() {
-            Some(html) => Ok(BoaValue::from(wrap_node(&html, ctx, state))),
+        // Spec: the document's first element child (<html> for
+        // HTML documents; the XML root for responseXML, M241).
+        let first = root
+            .borrow()
+            .children
+            .iter()
+            .find(|child| child.borrow().is_element())
+            .cloned();
+        match first {
+            Some(el) => Ok(BoaValue::from(wrap_node(&el, ctx, state))),
             None => Ok(BoaValue::null()),
         }
     });
@@ -8320,6 +8373,65 @@ fn build_url_proto(
     set_method(&proto, ctx, state, "toString", 0, |this, _args, _state, _ctx| {
         Ok(js_str(&this_url(this)?.borrow().to_href()))
     });
+    // M241: origin/username/password (audit M240: all three
+    // read undefined). Origin is the serialized origin for
+    // tuple-origin schemes, "null" for opaque ones.
+    let get_origin = native_fn(ctx, "get origin", 0, state, |this, _args, _state, _ctx| {
+        let url = this_url(this)?;
+        let url = url.borrow();
+        let origin = match url.scheme.as_str() {
+            // file: origins are opaque in browsers ("null").
+            "http" | "https" | "ws" | "wss" | "ftp" => {
+                if url.host.is_empty() {
+                    "null".to_string()
+                } else {
+                    url.serialize_origin()
+                }
+            }
+            _ => "null".to_string(),
+        };
+        Ok(js_str(&origin))
+    });
+    define_accessor(&proto, "origin", Some(get_origin), None, ctx)?;
+    for part in ["username", "password"] {
+        let get = native_fn(ctx, &format!("get {part}"), 0, state, move |this, _args, _state, _ctx| {
+            let url = this_url(this)?;
+            let url = url.borrow();
+            Ok(js_str(if part == "username" {
+                &url.username
+            } else {
+                &url.password
+            }))
+        });
+        let set = native_fn(ctx, &format!("set {part}"), 1, state, move |this, args, _state, ctx| {
+            let (url, _) = this_url_shared(this)?;
+            let raw = arg_string(args, 0, ctx)?;
+            // Userinfo percent-encode set (minimal): the
+            // characters that would break re-parsing.
+            let encoded: String = raw
+                .chars()
+                .flat_map(|c| match c {
+                    '@' => "%40".chars().collect::<Vec<_>>(),
+                    ':' if part == "username" => "%3A".chars().collect(),
+                    '/' => "%2F".chars().collect(),
+                    '?' => "%3F".chars().collect(),
+                    '#' => "%23".chars().collect(),
+                    ' ' => "%20".chars().collect(),
+                    c => vec![c],
+                })
+                .collect();
+            let mut url = url.borrow_mut();
+            if !url.host.is_empty() {
+                if part == "username" {
+                    url.username = encoded;
+                } else if !url.username.is_empty() || !encoded.is_empty() {
+                    url.password = encoded;
+                }
+            }
+            Ok(BoaValue::undefined())
+        });
+        define_accessor(&proto, part, Some(get), Some(set), ctx)?;
+    }
     Ok(proto)
 }
 
@@ -8350,6 +8462,38 @@ pub(crate) fn resolve_url_input(
     }
 }
 
+/// Build a URL instance object around a parsed URL (shared
+/// by the constructor and `URL.parse`, M241).
+pub(crate) fn make_url_object(
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+    url: VeyraUrl,
+) -> Result<JsObject, BoaError> {
+    let proto = match get_from_refs(state, "__url_proto", ctx).and_then(|v| v.as_object()) {
+        Some(proto) => proto,
+        None => return Err(type_error("URL prototype not installed")),
+    };
+    Ok(ObjectInitializer::with_native_data_and_proto(
+        UrlData {
+            url: Rc::new(RefCell::new(url)),
+            id: next_ref_id(state),
+        },
+        proto,
+        ctx,
+    )
+    .build())
+}
+
+/// M241: parse for `URL.canParse`/`URL.parse` — explicit
+/// base only, never the document base. Invalid base fails
+/// even for absolute input (spec parses the base first).
+fn parse_url_static(input: &str, base: Option<&str>) -> Option<VeyraUrl> {
+    match base {
+        Some(base) => parse_url(base).ok()?.resolve(input).ok(),
+        None => parse_url(input).ok(),
+    }
+}
+
 /// The `URL` constructor function: `new URL(url[, base])`.
 /// Throws a `TypeError` on an unparseable input (no base to resolve
 /// against, or an invalid base). Called with `new` it returns a
@@ -8370,20 +8514,7 @@ pub(crate) fn build_url_constructor(
         let Some(url) = resolve_url_input(&input, base.as_deref(), state) else {
             return Err(type_error("Invalid URL"));
         };
-        let proto = match get_from_refs(state, "__url_proto", ctx).and_then(|v| v.as_object()) {
-            Some(proto) => proto,
-            None => return Err(type_error("URL prototype not installed")),
-        };
-        let obj = ObjectInitializer::with_native_data_and_proto(
-            UrlData {
-                url: Rc::new(RefCell::new(url)),
-                id: next_ref_id(state),
-            },
-            proto,
-            ctx,
-        )
-        .build();
-        Ok(BoaValue::from(obj))
+        Ok(BoaValue::from(make_url_object(state, ctx, url)?))
     });
     let ctor = FunctionObjectBuilder::new(ctx.realm(), native)
         .name("URL")
@@ -8414,6 +8545,35 @@ pub(crate) fn build_url_constructor(
             Ok(BoaValue::undefined())
         });
         let _ = ctor_obj.set(js_string!("revokeObjectURL"), revoke, false, ctx);
+        // M241: URL.canParse / URL.parse (WHATWG URL statics).
+        let can_parse = native_fn(ctx, "canParse", 1, state, |_this, args, state, ctx| {
+            let input = arg_string(args, 0, ctx)?;
+            let base = match args.get(1) {
+                Some(v) if !v.is_undefined() && !v.is_null() => {
+                    Some(v.to_string(ctx)?.to_std_string_lossy())
+                }
+                _ => None,
+            };
+            // No document-base fallback: canParse('/p') is
+            // false without an explicit base (spec). An
+            // invalid base is false even for absolute input.
+            Ok(js_bool(parse_url_static(&input, base.as_deref()).is_some()))
+        });
+        let _ = ctor_obj.set(js_string!("canParse"), can_parse, false, ctx);
+        let parse = native_fn(ctx, "parse", 1, state, |_this, args, state, ctx| {
+            let input = arg_string(args, 0, ctx)?;
+            let base = match args.get(1) {
+                Some(v) if !v.is_undefined() && !v.is_null() => {
+                    Some(v.to_string(ctx)?.to_std_string_lossy())
+                }
+                _ => None,
+            };
+            match parse_url_static(&input, base.as_deref()) {
+                Some(url) => Ok(BoaValue::from(make_url_object(state, ctx, url)?)),
+                None => Ok(BoaValue::null()),
+            }
+        });
+        let _ = ctor_obj.set(js_string!("parse"), parse, false, ctx);
     }
     Ok(ctor)
 }
@@ -10287,6 +10447,43 @@ fn location_navigate(
 /// M174; `assign` / `replace` / `reload` are methods (M174).
 /// The other accessors stay getter-only: assigning them is a
 /// navigation and belongs to a later item.
+/// M241: serialized origins of this realm's ancestor frames,
+/// parent first, top last; empty for the top window. Opaque
+/// ancestor origins serialize as "null" (spec).
+fn ancestor_origins(state: &Rc<RefCell<HostState>>) -> Vec<String> {
+    let shared = state.borrow().shared.clone();
+    let shared = shared.borrow();
+    let Some(mut frame_id) = shared.frame_id else {
+        return Vec::new();
+    };
+    let Some(registry) = shared.frames.clone() else {
+        return Vec::new();
+    };
+    let registry = registry.borrow();
+    let mut origins = Vec::new();
+    loop {
+        let parent = registry.parent_of(frame_id);
+        let url = registry
+            .resolve(parent)
+            .map(|(_, _, url)| url)
+            .unwrap_or_default();
+        let origin = parse_url(&url)
+            .ok()
+            .filter(|u| {
+                matches!(u.scheme.as_str(), "http" | "https" | "ws" | "wss")
+                    && !u.host.is_empty()
+            })
+            .map(|u| u.serialize_origin())
+            .unwrap_or_else(|| "null".to_string());
+        origins.push(origin);
+        if parent == 0 {
+            break;
+        }
+        frame_id = parent;
+    }
+    origins
+}
+
 fn build_location(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
@@ -10426,6 +10623,53 @@ fn build_location(
         );
         Ok(BoaValue::undefined())
     });
+    // M241: `location.ancestorOrigins` — DOMStringList of
+    // ancestor origins, parent first (empty at top level),
+    // computed live from the frame registry.
+    let get_ancestor_origins = native_fn(
+        ctx,
+        "get ancestorOrigins",
+        0,
+        state,
+        |_this, _args, state, ctx| {
+            let origins = ancestor_origins(state);
+            let list = ObjectInitializer::new(ctx).build();
+            set_to_string_tag(&list, "DOMStringList", ctx);
+            for (i, origin) in origins.iter().enumerate() {
+                let _ = list.set(
+                    JsString::from(i.to_string()),
+                    js_str(origin),
+                    false,
+                    ctx,
+                );
+            }
+            let len = origins.len();
+            let get_len = native_fn(ctx, "get length", 0, state, move |_t, _a, _s, _c| {
+                Ok(BoaValue::from(len as f64))
+            });
+            let _ = define_accessor(&list, "length", Some(get_len), None, ctx);
+            let items = origins.clone();
+            set_method(&list, ctx, state, "item", 1, move |_t, args, _s, ctx| {
+                let n = args
+                    .first()
+                    .and_then(|v| v.to_number(ctx).ok())
+                    .unwrap_or(f64::NAN);
+                if !n.is_finite() || n < 0.0 {
+                    return Ok(BoaValue::null());
+                }
+                match items.get(n.trunc() as usize) {
+                    Some(origin) => Ok(js_str(origin)),
+                    None => Ok(BoaValue::null()),
+                }
+            });
+            let items = origins;
+            set_method(&list, ctx, state, "contains", 1, move |_t, args, _s, ctx| {
+                let needle = arg_string(args, 0, ctx)?;
+                Ok(js_bool(items.iter().any(|o| o == &needle)))
+            });
+            Ok(BoaValue::from(list))
+        },
+    );
     let mut init = ObjectInitializer::new(ctx);
     // The other seven accessors stay getter-only: assigning a
     // Location property is a navigation and belongs to a later
@@ -10442,6 +10686,12 @@ fn build_location(
     init.accessor(js_string!("hostname"), Some(get_hostname), None, attrs);
     init.accessor(js_string!("port"), Some(get_port), None, attrs);
     init.accessor(js_string!("origin"), Some(get_origin), None, attrs);
+    init.accessor(
+        js_string!("ancestorOrigins"),
+        Some(get_ancestor_origins),
+        None,
+        attrs,
+    );
     let location = init.build();
     // M174: `assign(url)` is the `href` setter as a method
     // (push navigation); `replace(url)` navigates with
@@ -11395,7 +11645,19 @@ pub(crate) fn install_to_string_tags(
             .ok()
             .and_then(|v| v.as_object())
         {
-            set_to_string_tag(&proto, name, ctx);
+            // M241: the document in a window realm is an
+            // HTMLDocument — Object.prototype.toString must
+            // read [object HTMLDocument], not [object Document]
+            // (audit M240). The Document constructor name stays.
+            set_to_string_tag(
+                &proto,
+                if name == "Document" && !worker {
+                    "HTMLDocument"
+                } else {
+                    name
+                },
+                ctx,
+            );
         }
     }
     // Singletons: tag the instance itself.

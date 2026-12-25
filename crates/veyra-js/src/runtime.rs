@@ -829,6 +829,9 @@ pub(crate) struct InputState {
     /// `form::is_checked` / `set_checked`). Default from the
     /// `checked` attribute, captured in `ensure_input_state`.
     pub checked: bool,
+    /// M241: `input.indeterminate` — IDL-only state, never
+    /// reflected to an attribute (spec); default false.
+    pub indeterminate: bool,
 }
 
 /// Per-element media state (M147): the mutable IDL numbers

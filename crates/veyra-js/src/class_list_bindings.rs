@@ -133,6 +133,9 @@ use crate::runtime::HostState;
 pub(crate) struct ClassListTrapData {
     pub state: Rc<RefCell<HostState>>,
     pub node: NodeRef,
+    /// M241: the reflected attribute ("class" for classList,
+    /// "rel" for relList) — one DOMTokenList mechanism.
+    pub attr: &'static str,
 }
 
 unsafe impl Trace for ClassListTrapData {
@@ -151,9 +154,9 @@ impl boa_engine::JsData for ClassListTrapData {}
 /// on ASCII whitespace, empties dropped, deduped preserving
 /// first-seen order (the DOM ordered set). Absent attribute
 /// → empty.
-fn tokens_of(node: &NodeRef) -> Vec<String> {
+fn tokens_of(node: &NodeRef, attr_name: &str) -> Vec<String> {
     let borrowed = node.borrow();
-    let Some(attr) = borrowed.get_attribute("class") else {
+    let Some(attr) = borrowed.get_attribute(attr_name) else {
         return Vec::new();
     };
     let mut out: Vec<String> = Vec::new();
@@ -233,9 +236,10 @@ fn write_tokens(
     state: &Rc<RefCell<HostState>>,
     node: &NodeRef,
     ctx: &mut Context,
+    attr: &'static str,
     tokens: &[String],
 ) {
-    let old = node.borrow().get_attribute("class").map(|v| v.to_string());
+    let old = node.borrow().get_attribute(attr).map(|v| v.to_string());
     if old.is_none() && tokens.is_empty() {
         return;
     }
@@ -243,14 +247,14 @@ fn write_tokens(
     if old.as_deref() == Some(new_value.as_str()) {
         return;
     }
-    node.borrow_mut().set_attribute("class", &new_value);
+    node.borrow_mut().set_attribute(attr, &new_value);
     mark_mutated(state);
     record_dom_mutation(
         state,
         ctx,
         MutationEvent::Attributes {
             target: node.clone(),
-            name: "class".to_string(),
+            name: attr.to_string(),
             old_value: old,
         },
     );
@@ -263,20 +267,21 @@ fn write_attribute_raw(
     state: &Rc<RefCell<HostState>>,
     node: &NodeRef,
     ctx: &mut Context,
+    attr: &'static str,
     value: &str,
 ) {
-    let old = node.borrow().get_attribute("class").map(|v| v.to_string());
+    let old = node.borrow().get_attribute(attr).map(|v| v.to_string());
     if old.as_deref() == Some(value) {
         return;
     }
-    node.borrow_mut().set_attribute("class", value);
+    node.borrow_mut().set_attribute(attr, value);
     mark_mutated(state);
     record_dom_mutation(
         state,
         ctx,
         MutationEvent::Attributes {
             target: node.clone(),
-            name: "class".to_string(),
+            name: attr.to_string(),
             old_value: old,
         },
     );
@@ -325,11 +330,22 @@ pub(crate) fn element_class_list(
     node: &NodeRef,
     ctx: &mut Context,
 ) -> Result<BoaValue, BoaError> {
-    let key = format!("__class_list_{:p}", Rc::as_ptr(node));
+    element_token_list(state, node, ctx, "class")
+}
+
+/// M241: the same live DOMTokenList over another reflected
+/// attribute (`rel` for `form.relList` / `anchor.relList`).
+pub(crate) fn element_token_list(
+    state: &Rc<RefCell<HostState>>,
+    node: &NodeRef,
+    ctx: &mut Context,
+    attr: &'static str,
+) -> Result<BoaValue, BoaError> {
+    let key = format!("__token_list_{attr}_{:p}", Rc::as_ptr(node));
     if let Some(obj) = get_from_refs(state, &key, ctx).and_then(|v| v.as_object()) {
         return Ok(BoaValue::from(obj));
     }
-    let proxy = build_class_list_proxy(state, node, ctx)?;
+    let proxy = build_class_list_proxy(state, node, ctx, attr)?;
     store_in_refs(state, &key, BoaValue::from(proxy.clone()), ctx);
     Ok(BoaValue::from(proxy))
 }
@@ -342,6 +358,7 @@ fn build_class_list_proxy(
     state: &Rc<RefCell<HostState>>,
     node: &NodeRef,
     ctx: &mut Context,
+    attr: &'static str,
 ) -> Result<JsObject, BoaError> {
     let proto = match get_from_refs(state, "__element_class_list_proto", ctx)
         .and_then(|v| v.as_object())
@@ -364,12 +381,13 @@ fn build_class_list_proxy(
         ClassListTrapData {
             state: state.clone(),
             node: node.clone(),
+            attr,
         },
         proto,
         ctx,
     )
     .build();
-    install_class_list_members(&target, ctx, state, node)?;
+    install_class_list_members(&target, ctx, state, node, attr)?;
     let proxy = JsProxy::builder(target)
         .get(class_list_trap_get)
         .set(class_list_trap_set)
@@ -394,12 +412,13 @@ fn install_class_list_members(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
     node: &NodeRef,
+    attr: &'static str,
 ) -> Result<(), BoaError> {
     // `length` — getter only (a getter-only accessor throws on
     // assignment in strict mode, like the real thing).
     let node_len = node.clone();
     let get = native_fn(ctx, "get length", 0, state, move |_this, _args, _state, _ctx| {
-        Ok(BoaValue::from(tokens_of(&node_len).len() as f64))
+        Ok(BoaValue::from(tokens_of(&node_len, attr).len() as f64))
     });
     define_accessor(target, "length", Some(get), None, ctx)
         .map_err(|e| type_error(e.to_string()))?;
@@ -410,7 +429,7 @@ fn install_class_list_members(
     let get = native_fn(ctx, "get value", 0, state, move |_this, _args, _state, _ctx| {
         let value = node_val
             .borrow()
-            .get_attribute("class")
+            .get_attribute(attr)
             .unwrap_or("")
             .to_string();
         Ok(js_str(&value))
@@ -423,7 +442,7 @@ fn install_class_list_members(
         state,
         move |_this, args, state, ctx| {
             let value = arg_string(args, 0, ctx)?;
-            write_attribute_raw(state, &node_val_set, ctx, &value);
+            write_attribute_raw(state, &node_val_set, ctx, attr, &value);
             Ok(BoaValue::undefined())
         },
     );
@@ -453,7 +472,7 @@ fn install_class_list_members(
                 return Ok(BoaValue::null());
             }
             let idx = (n.trunc() as u64 % (1u64 << 32)) as usize;
-            match tokens_of(&node_item).get(idx) {
+            match tokens_of(&node_item, attr).get(idx) {
                 Some(tok) => Ok(js_str(tok)),
                 None => Ok(BoaValue::null()),
             }
@@ -475,7 +494,7 @@ fn install_class_list_members(
                 return Err(type_error("contains() requires a token argument"));
             }
             let token = arg_string(args, 0, ctx)?;
-            Ok(js_bool(tokens_of(&node_contains).iter().any(|t| t == &token)))
+            Ok(js_bool(tokens_of(&node_contains, attr).iter().any(|t| t == &token)))
         },
     );
 
@@ -498,13 +517,13 @@ fn install_class_list_members(
             for token in &tokens {
                 validate_token(ctx, token)?;
             }
-            let mut current = tokens_of(&node_add);
+            let mut current = tokens_of(&node_add, attr);
             for token in tokens {
                 if !current.iter().any(|t| t == &token) {
                     current.push(token);
                 }
             }
-            write_tokens(state, &node_add, ctx, &current);
+            write_tokens(state, &node_add, ctx, attr, &current);
             Ok(BoaValue::undefined())
         },
     );
@@ -528,11 +547,11 @@ fn install_class_list_members(
             for token in &tokens {
                 validate_token(ctx, token)?;
             }
-            let mut current = tokens_of(&node_remove);
+            let mut current = tokens_of(&node_remove, attr);
             for token in &tokens {
                 current.retain(|t| t != token);
             }
-            write_tokens(state, &node_remove, ctx, &current);
+            write_tokens(state, &node_remove, ctx, attr, &current);
             Ok(BoaValue::undefined())
         },
     );
@@ -558,19 +577,19 @@ fn install_class_list_members(
                 Some(v) if v.is_undefined() => None,
                 Some(v) => Some(v.to_boolean()),
             };
-            let mut current = tokens_of(&node_toggle);
+            let mut current = tokens_of(&node_toggle, attr);
             let present = current.iter().any(|t| t == &token);
             if present {
                 if force.is_none() || force == Some(false) {
                     current.retain(|t| t != &token);
-                    write_tokens(state, &node_toggle, ctx, &current);
+                    write_tokens(state, &node_toggle, ctx, attr, &current);
                     return Ok(js_bool(false));
                 }
                 return Ok(js_bool(true));
             }
             if force.is_none() || force == Some(true) {
                 current.push(token);
-                write_tokens(state, &node_toggle, ctx, &current);
+                write_tokens(state, &node_toggle, ctx, attr, &current);
                 return Ok(js_bool(true));
             }
             Ok(js_bool(false))
@@ -596,12 +615,12 @@ fn install_class_list_members(
             let new_token = arg_string(args, 1, ctx)?;
             validate_token(ctx, &old_token)?;
             validate_token(ctx, &new_token)?;
-            let mut current = tokens_of(&node_replace);
+            let mut current = tokens_of(&node_replace, attr);
             if !current.iter().any(|t| t == &old_token) {
                 return Ok(js_bool(false));
             }
             replace_in_ordered_set(&mut current, &old_token, &new_token);
-            write_tokens(state, &node_replace, ctx, &current);
+            write_tokens(state, &node_replace, ctx, attr, &current);
             Ok(js_bool(true))
         },
     );
@@ -618,7 +637,7 @@ fn install_class_list_members(
         move |_this, _args, _state, _ctx| {
             let value = node_tostring
                 .borrow()
-                .get_attribute("class")
+                .get_attribute(attr)
                 .unwrap_or("")
                 .to_string();
             Ok(js_str(&value))
@@ -636,7 +655,7 @@ fn install_class_list_members(
         state,
         move |_this, _args, state, ctx| {
             Ok(BoaValue::from(make_class_list_iterator(
-                &node_iter, ctx, state,
+                &node_iter, attr, ctx, state,
             )?))
         },
     );
@@ -652,14 +671,14 @@ fn install_class_list_members(
 /// silent fallback.
 fn class_list_trap_data(
     args: &[BoaValue],
-) -> Result<(JsObject, Rc<RefCell<HostState>>, NodeRef), BoaError> {
+) -> Result<(JsObject, Rc<RefCell<HostState>>, NodeRef, &'static str), BoaError> {
     let Some(target) = args.first().and_then(|v| v.as_object()) else {
         return Err(type_error("classList proxy trap called without a target"));
     };
     let Some(data) = target.downcast_ref::<ClassListTrapData>() else {
         return Err(type_error("classList proxy target has no trap data"));
     };
-    Ok((target.clone(), data.state.clone(), data.node.clone()))
+    Ok((target.clone(), data.state.clone(), data.node.clone(), data.attr))
 }
 
 /// `get` trap: the target's own properties (methods,
@@ -672,7 +691,7 @@ fn class_list_trap_get(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> Result<BoaValue, BoaError> {
-    let (target, _state, node) = class_list_trap_data(args)?;
+    let (target, _state, node, attr) = class_list_trap_data(args)?;
     let Some(key) = args.get(1) else {
         return Err(type_error("classList proxy get trap called without a key"));
     };
@@ -682,7 +701,7 @@ fn class_list_trap_get(
             return target.get(pkey, ctx);
         }
         if let Some(idx) = canonical_index(&key_str) {
-            return match tokens_of(&node).get(idx) {
+            return match tokens_of(&node, attr).get(idx) {
                 Some(tok) => Ok(js_str(tok)),
                 None => Ok(BoaValue::undefined()),
             };
@@ -703,7 +722,7 @@ fn class_list_trap_set(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> Result<BoaValue, BoaError> {
-    let (target, _state, _node) = class_list_trap_data(args)?;
+    let (target, _state, _node, _attr) = class_list_trap_data(args)?;
     let Some(key) = args.get(1) else {
         return Err(type_error("classList proxy set trap called without a key"));
     };
@@ -732,7 +751,7 @@ fn class_list_trap_delete(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> Result<BoaValue, BoaError> {
-    let (target, _state, _node) = class_list_trap_data(args)?;
+    let (target, _state, _node, _attr) = class_list_trap_data(args)?;
     let Some(key) = args.get(1) else {
         return Err(type_error(
             "classList proxy delete trap called without a key",
@@ -760,8 +779,8 @@ fn class_list_trap_own_keys(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> Result<BoaValue, BoaError> {
-    let (_target, _state, node) = class_list_trap_data(args)?;
-    let tokens = tokens_of(&node);
+    let (_target, _state, node, attr) = class_list_trap_data(args)?;
+    let tokens = tokens_of(&node, attr);
     let keys: Vec<BoaValue> = (0..tokens.len())
         .map(|i| BoaValue::from(JsString::from(i.to_string())))
         .collect();
@@ -779,7 +798,7 @@ fn class_list_trap_get_own_property_descriptor(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> Result<BoaValue, BoaError> {
-    let (_target, _state, node) = class_list_trap_data(args)?;
+    let (_target, _state, node, attr) = class_list_trap_data(args)?;
     let Some(key) = args.get(1) else {
         return Err(type_error(
             "classList proxy descriptor trap called without a key",
@@ -788,7 +807,7 @@ fn class_list_trap_get_own_property_descriptor(
     let pkey = key.to_property_key(ctx)?;
     if let Some(key_str) = trap_key_string(&pkey) {
         if let Some(idx) = canonical_index(&key_str) {
-            if let Some(tok) = tokens_of(&node).get(idx) {
+            if let Some(tok) = tokens_of(&node, attr).get(idx) {
                 let desc = ObjectInitializer::new(ctx).build();
                 define_data(&desc, "value", js_str(tok), true, true, true, ctx)
                     .map_err(|e| type_error(e.to_string()))?;
@@ -829,7 +848,7 @@ fn class_list_trap_has(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> Result<BoaValue, BoaError> {
-    let (target, _state, node) = class_list_trap_data(args)?;
+    let (target, _state, node, attr) = class_list_trap_data(args)?;
     let Some(key) = args.get(1) else {
         return Err(type_error("classList proxy has trap called without a key"));
     };
@@ -839,7 +858,7 @@ fn class_list_trap_has(
             return Ok(BoaValue::from(true));
         }
         if let Some(idx) = canonical_index(&key_str) {
-            if idx < tokens_of(&node).len() {
+            if idx < tokens_of(&node, attr).len() {
                 return Ok(BoaValue::from(true));
             }
         }
@@ -858,6 +877,7 @@ fn class_list_trap_has(
 /// indexed getter) + the position.
 pub(crate) struct ClassListIteratorData {
     pub node: NodeRef,
+    pub attr: &'static str,
     pub index: Rc<Cell<usize>>,
 }
 
@@ -872,6 +892,7 @@ impl boa_engine::JsData for ClassListIteratorData {}
 /// Build one values-iterator object for a classList proxy.
 fn make_class_list_iterator(
     node: &NodeRef,
+    attr: &'static str,
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
 ) -> Result<JsObject, BoaError> {
@@ -893,6 +914,7 @@ fn make_class_list_iterator(
     Ok(ObjectInitializer::with_native_data_and_proto(
         ClassListIteratorData {
             node: node.clone(),
+            attr,
             index: Rc::new(Cell::new(0)),
         },
         proto,
@@ -916,7 +938,7 @@ fn build_class_list_iterator_proto(
         let Some(data) = obj.downcast_ref::<ClassListIteratorData>() else {
             return Err(type_error("next called on a non-iterator"));
         };
-        let tokens = tokens_of(&data.node);
+        let tokens = tokens_of(&data.node, data.attr);
         let i = data.index.get();
         let result = ObjectInitializer::new(ctx).build();
         if i >= tokens.len() {
@@ -958,12 +980,15 @@ mod tests {
         let node = Node::element("div");
         node.borrow_mut()
             .set_attribute("class", "b  a\tb\nc\ra a");
-        assert_eq!(tokens_of(&node), vec!["b", "a", "c"]);
+        assert_eq!(tokens_of(&node, "class"), vec!["b", "a", "c"]);
         // Absent attribute → empty; blank attribute → empty.
         let bare = Node::element("div");
-        assert!(tokens_of(&bare).is_empty());
+        assert!(tokens_of(&bare, "class").is_empty());
         bare.borrow_mut().set_attribute("class", "   \t\n ");
-        assert!(tokens_of(&bare).is_empty());
+        assert!(tokens_of(&bare, "class").is_empty());
+        // M241: the same mechanism over `rel` (relList).
+        bare.borrow_mut().set_attribute("rel", "noopener  noreferrer noopener");
+        assert_eq!(tokens_of(&bare, "rel"), vec!["noopener", "noreferrer"]);
     }
 
     #[test]

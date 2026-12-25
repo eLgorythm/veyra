@@ -2796,6 +2796,18 @@ fn augment_performance(
         0,
         |_this, _args, _state, _ctx| Ok(BoaValue::undefined()),
     );
+    // M241: performance.toJSON() -> { timeOrigin } (spec).
+    set_method(performance, ctx, state, "toJSON", 0, |_this, _args, state, ctx| {
+        let obj = ObjectInitializer::new(ctx).build();
+        let time_origin = state.borrow().shared.borrow().time_origin_epoch_ms;
+        let _ = obj.set(
+            js_string!("timeOrigin"),
+            BoaValue::from(time_origin),
+            false,
+            ctx,
+        );
+        Ok(BoaValue::from(obj))
+    });
     // Legacy `performance.navigation` (type 0 = navigate;
     // redirect count is not tracked — reported 0).
     let navigation = ObjectInitializer::new(ctx).build();
@@ -2899,6 +2911,50 @@ pub(crate) fn install_navigator_window(
     set_method(global, ctx, state, "print", 0, |_this, _args, _state, _ctx| {
         Ok(BoaValue::undefined())
     });
+    // M241: window.stop/find/moveTo/resizeTo/event (audit
+    // M240: all absent). Honest headless semantics:
+    // - stop(): loading is engine-driven outside bindings;
+    //   nothing in flight is cancellable from here — no-op.
+    // - find(text): real case-insensitive search over the
+    //   document text; returns whether found. It does not
+    //   move the selection (recorded remainder).
+    // - moveTo/resizeTo: the window cannot be moved/resized
+    //   by script (spec no-op for non-window-opened contexts
+    //   in practice; headless viewport is host-owned).
+    // - event: the event currently being dispatched
+    //   (events.rs maintains __current_event), else undefined.
+    set_method(global, ctx, state, "stop", 0, |_this, _args, _state, _ctx| {
+        Ok(BoaValue::undefined())
+    });
+    set_method(global, ctx, state, "find", 0, |_this, args, state, ctx| {
+        let needle = match args.first() {
+            Some(v) if !v.is_undefined() => v.to_string(ctx)?.to_std_string_lossy(),
+            _ => return Ok(js_bool(false)),
+        };
+        if needle.is_empty() {
+            return Ok(js_bool(false));
+        }
+        let case_sensitive = args
+            .get(1)
+            .is_some_and(|v| v.to_boolean());
+        let root = state.borrow().shared.borrow().document_root.clone();
+        let text = veyra_dom::text_content(&root);
+        let found = if case_sensitive {
+            text.contains(&needle)
+        } else {
+            text.to_lowercase().contains(&needle.to_lowercase())
+        };
+        Ok(js_bool(found))
+    });
+    for name in ["moveTo", "resizeTo"] {
+        set_method(global, ctx, state, name, 2, |_this, _args, _state, _ctx| {
+            Ok(BoaValue::undefined())
+        });
+    }
+    let get_event = native_fn(ctx, "get event", 0, state, |_this, _args, state, ctx| {
+        Ok(get_from_refs(state, "__current_event", ctx).unwrap_or(BoaValue::undefined()))
+    });
+    define_accessor(global, "event", Some(get_event), None, ctx)?;
 
     set_method(
         global,

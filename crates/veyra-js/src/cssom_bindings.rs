@@ -2362,7 +2362,12 @@ pub(crate) fn install_cssom(
     let mut protos: std::collections::HashMap<&'static str, JsObject> =
         std::collections::HashMap::new();
     for (name, parent) in chain {
-        let parent_obj = parent.map(|p| protos[p].clone());
+        // M241: chain roots parent to Object.prototype, not
+        // null — String(sheet) threw TypeError (no toString
+        // in the chain; audit M240).
+        let parent_obj = parent
+            .map(|p| protos[p].clone())
+            .or_else(|| Some(JsObject::with_object_proto(ctx.intrinsics())));
         let proto = JsObject::from_proto_and_data(parent_obj, ());
         set_to_string_tag(
             &proto,

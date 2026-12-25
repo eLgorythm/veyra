@@ -1831,3 +1831,4 @@ sendiri.
 - M238 AbortSignal statics + {signal} DONE 2026-12-24 (gate READY).
 - M239 CSSOM Tier 1 utuh DONE 2026-12-25 (gate READY; basis riset Guin terverifikasi).
 - M240 canvas2d core completion DONE 2026-12-25 (gate READY; antrean tier-1 audit M231 bersih total).
+- M241 sisa refleksi IDL + salah-perilaku mikro + flush scroll DONE 2026-12-25 (gate READY; tier-1 #1/#2/#7-scroll audit M240).

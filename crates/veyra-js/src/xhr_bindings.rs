@@ -77,7 +77,7 @@ use crate::bindings::{
     arg_string, call_listener_callback, define_accessor, define_data, delete_from_refs,
     get_from_refs, js_bool, js_str, make_native, native_fn, parse_listener_options,
     reason_phrase, resolve_url_input, set_method, store_in_refs, syntax_error,
-    this_event_state, throw_dom_exception, type_error, wrap_event, EventState,
+    this_event_state, throw_dom_exception, type_error, wrap_event, wrap_node, EventState,
 };
 use crate::headers::is_valid_token;
 use crate::runtime::{boa_error_to_js, FetchResult, HostState, JsError, ListenerEntry};
@@ -143,6 +143,12 @@ pub(crate) struct XhrState {
     /// Request body length at `send()` time (0 for a null
     /// body); the `total` of every upload progress event.
     pub upload_total: u64,
+    /// M241: `overrideMimeType()` value; wins over the
+    /// response Content-Type for responseXML parsing.
+    pub override_mime: Option<String>,
+    /// M241: parsed responseXML document cache (outer None =
+    /// not parsed yet; inner None = not XML / parse failed).
+    pub response_xml: Option<Option<veyra_dom::NodeRef>>,
 }
 
 /// JS projection of an `XMLHttpRequest`. Holds only the shared
@@ -164,6 +170,90 @@ impl JsData for XhrData {}
 /// pre-M175 spelling was a `TypeError` whose message carried
 /// the name; the `node_dispatch` / `window_events` tests
 /// match on the name now).
+/// M241: the responseXML value: null before DONE, null for
+/// non-XML mime (override wins over Content-Type), else the
+/// parsed document (cached; identity stable across reads).
+/// Deviation recorded: the HTML parser builds the tree (no
+/// XML parser in the engine) — tags lowercase, well-formedness
+/// is not enforced beyond a leading '<' and a document
+/// element existing.
+fn response_xml_value(
+    xhr_state: &Rc<RefCell<XhrState>>,
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+) -> Result<BoaValue, BoaError> {
+    let cached = {
+        let s = xhr_state.borrow();
+        if s.ready_state != 4 {
+            return Ok(BoaValue::null());
+        }
+        s.response_xml.clone()
+    };
+    let parsed = match cached {
+        Some(parsed) => parsed,
+        None => {
+            let (mime, body) = {
+                let s = xhr_state.borrow();
+                let mime = s.override_mime.clone().unwrap_or_else(|| {
+                    s.response_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                });
+                (mime, s.response_body.clone())
+            };
+            let essence = mime
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let is_xml = essence == "text/xml"
+                || essence == "application/xml"
+                || essence.ends_with("+xml");
+            let parsed = if is_xml {
+                let text = String::from_utf8_lossy(&body);
+                let text = text.trim_start();
+                // Strip an XML declaration; the HTML fragment
+                // parser would turn it into a bogus comment.
+                let text = if text.starts_with("<?xml") {
+                    match text.find("?>") {
+                        Some(end) => text[end + 2..].trim_start(),
+                        None => text,
+                    }
+                } else {
+                    text
+                };
+                if text.starts_with('<') {
+                    // Fragment-parse so documentElement is the
+                    // XML root, not a synthesized <html>.
+                    let nodes = veyra_html::parse_fragment(text, "div");
+                    if nodes.iter().any(|n| n.borrow().is_element()) {
+                        let doc = veyra_dom::Node::document();
+                        for node in nodes {
+                            let _ = veyra_dom::append_child(&doc, node);
+                        }
+                        Some(doc)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            xhr_state.borrow_mut().response_xml = Some(parsed.clone());
+            parsed
+        }
+    };
+    match parsed {
+        Some(doc) => Ok(BoaValue::from(wrap_node(&doc, ctx, state))),
+        None => Ok(BoaValue::null()),
+    }
+}
+
 fn invalid_state(ctx: &mut Context, message: impl Into<String>) -> BoaError {
     throw_dom_exception(ctx, "InvalidStateError", &message.into())
 }
@@ -1156,6 +1246,8 @@ fn build_xhr_proto(
             s.response_headers.clear();
             s.response_body.clear();
             s.response_url.clear();
+            s.override_mime = None;
+            s.response_xml = None;
             s.ready_state = 1;
         }
         // The OPENED transition fires synchronously from `open()`
@@ -1849,6 +1941,49 @@ fn build_xhr_proto(
     });
     define_accessor(&proto, "responseText", Some(get), None, ctx)?;
 
+    // M241: overrideMimeType(mime) — throws InvalidStateError
+    // once loading/done (spec); otherwise records the mime
+    // that wins over Content-Type for responseXML.
+    set_method(
+        &proto,
+        ctx,
+        state,
+        "overrideMimeType",
+        1,
+        |this, args, _state, ctx| {
+            let xhr_state = this_xhr(this)?;
+            let mime = arg_string(args, 0, ctx)?;
+            let mut s = xhr_state.borrow_mut();
+            if s.ready_state == 3 || s.ready_state == 4 {
+                return Err(invalid_state(
+                    ctx,
+                    "XMLHttpRequest.overrideMimeType: cannot override once loading or done",
+                ));
+            }
+            s.override_mime = Some(mime);
+            s.response_xml = None;
+            Ok(BoaValue::undefined())
+        },
+    );
+
+    // M241: responseXML — parsed Document for XML responses
+    // (override mime wins), null otherwise / before DONE.
+    // Throws InvalidStateError for non-document responseType.
+    let get = native_fn(ctx, "get responseXML", 0, state, |this, _args, state, ctx| {
+        let xhr_state = this_xhr(this)?;
+        {
+            let s = xhr_state.borrow();
+            if s.response_type != "" && s.response_type != "document" {
+                return Err(invalid_state(
+                    ctx,
+                    "XMLHttpRequest.responseXML: responseType is not \"\" or \"document\"",
+                ));
+            }
+        }
+        response_xml_value(&xhr_state, state, ctx)
+    });
+    define_accessor(&proto, "responseXML", Some(get), None, ctx)?;
+
     let get = native_fn(ctx, "get response", 0, state, |this, _args, state, ctx| {
         let xhr_state = this_xhr(this)?;
         let s = xhr_state.borrow();
@@ -1883,7 +2018,13 @@ fn build_xhr_proto(
                 }
                 crate::blob_bindings::make_array_buffer(&s.response_body, ctx)
             }
-            _ => Err(invalid_state(ctx, 
+            // M241: "document" — the responseXML document or
+            // null (spec: response mirrors responseXML).
+            "document" => {
+                drop(s);
+                response_xml_value(&xhr_state, state, ctx)
+            }
+            _ => Err(invalid_state(ctx,
                 "XMLHttpRequest.response: responseType is not supported",
             )),
         }
@@ -1917,7 +2058,7 @@ fn build_xhr_proto(
                 ));
             }
         }
-        if value != "" && value != "text" && value != "blob" && value != "arraybuffer" {
+        if value != "" && value != "text" && value != "blob" && value != "arraybuffer" && value != "document" {
             return Err(invalid_state(ctx, format!(
                 "XMLHttpRequest.responseType: '{value}' is not supported"
             )));

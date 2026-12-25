@@ -13,14 +13,17 @@ use std::fmt;
 /// omits it (fetch-safe — fragments never go on the wire);
 /// `to_href()` is the document-URL form, display + `#fragment`.
 ///
-/// Userinfo (if present in the input) is stripped at parse time and
-/// never stored: `raw` keeps the original input for diagnostics, but
-/// `to_display()` — the form used for fetching, history and errors —
-/// never contains credentials.
+/// M241: userinfo is stored (`username` / `password`, percent-
+/// encoded as parsed) so `URL.username/password` and the href
+/// form are spec-shaped. `to_display()` — the form used for
+/// fetching and cache keying — still never contains
+/// credentials; `raw` is the stripped href form (no userinfo).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VeyraUrl {
     pub raw: String,
     pub scheme: String,
+    pub username: String,
+    pub password: String,
     pub host: String,
     pub port: Option<u16>,
     pub path: String,
@@ -57,6 +60,31 @@ impl VeyraUrl {
     /// is minted (document_url assignment sites + the Location
     /// `href` getter); never for fetching or cache keying.
     pub fn to_href(&self) -> String {
+        let base = self.to_display();
+        let base = if (!self.username.is_empty() || !self.password.is_empty())
+            && !self.host.is_empty()
+        {
+            let userinfo = if self.password.is_empty() {
+                self.username.clone()
+            } else {
+                format!("{}:{}", self.username, self.password)
+            };
+            match base.split_once("://") {
+                Some((scheme, rest)) => format!("{scheme}://{userinfo}@{rest}"),
+                None => base,
+            }
+        } else {
+            base
+        };
+        match &self.fragment {
+            Some(fragment) => format!("{base}#{fragment}"),
+            None => base,
+        }
+    }
+
+    /// The href form WITHOUT userinfo (the `raw` diagnostic
+    /// form — credentials never land in logs/errors).
+    pub fn to_href_stripped(&self) -> String {
         match &self.fragment {
             Some(fragment) => format!("{}#{fragment}", self.to_display()),
             None => self.to_display(),
@@ -152,6 +180,8 @@ impl VeyraUrl {
         Ok(VeyraUrl {
             raw: format!("{}{}", self.to_display(), full_ref),
             scheme: self.scheme.clone(),
+            username: self.username.clone(),
+            password: self.password.clone(),
             host: self.host.clone(),
             port: self.port,
             path,
@@ -279,6 +309,8 @@ pub fn parse_url(input: &str) -> Result<VeyraUrl, UrlError> {
         return Err(UrlError::InvalidScheme);
     }
     let rest = &input[colon + 1..];
+    let mut username = String::new();
+    let mut password = String::new();
     let mut host = String::new();
     let mut port: Option<u16> = None;
     let path: String;
@@ -293,9 +325,21 @@ pub fn parse_url(input: &str) -> Result<VeyraUrl, UrlError> {
             .find(['/', '?', '#'])
             .unwrap_or(after_slashes.len());
         let authority = &after_slashes[..authority_end];
-        // Strip userinfo; split host and port (IPv6 literals in
-        // brackets keep their colons: `[::1]:8080`).
+        // M241: userinfo is kept (username/password, split on
+        // the FIRST ':'; earlier '@'s percent-encode to %40 per
+        // WHATWG so re-serialization round-trips). Split host
+        // and port (IPv6 literals in brackets keep their
+        // colons: `[::1]:8080`).
         let hostport = authority.rsplit('@').next().unwrap_or("");
+        if let Some(at) = authority.rfind('@') {
+            let userinfo = &authority[..at];
+            let (user, pass) = match userinfo.split_once(':') {
+                Some((u, p)) => (u, p),
+                None => (userinfo, ""),
+            };
+            username = user.replace('@', "%40");
+            password = pass.replace('@', "%40");
+        }
         let (hostpart, parsed_port) = parse_host_port(hostport);
         // M200 A200-H35: invalid port / forbidden host chars reject.
         if parsed_port.is_none() {
@@ -346,13 +390,15 @@ pub fn parse_url(input: &str) -> Result<VeyraUrl, UrlError> {
     let mut url = VeyraUrl {
         raw: String::new(),
         scheme,
+        username,
+        password,
         host,
         port,
         path,
         query,
         fragment,
     };
-    url.raw = url.to_href();
+    url.raw = url.to_href_stripped();
     Ok(url)
 }
 
@@ -685,6 +731,22 @@ mod tests {
             local.resolve("c").unwrap().to_display(),
             "http://127.0.0.1:8080/a/c"
         );
+    }
+
+    #[test]
+    fn m241_userinfo_kept_href_display_stripped() {
+        let u = parse_url("http://user:pass@example.com:8080/p?q=1#f").unwrap();
+        assert_eq!(u.username, "user");
+        assert_eq!(u.password, "pass");
+        assert_eq!(u.to_href(), "http://user:pass@example.com:8080/p?q=1#f");
+        assert_eq!(u.to_display(), "http://example.com:8080/p?q=1");
+        assert_eq!(u.raw, "http://example.com:8080/p?q=1#f");
+        assert_eq!(u.serialize_origin(), "http://example.com:8080");
+        let bare = parse_url("https://example.com/").unwrap();
+        assert_eq!((bare.username.as_str(), bare.password.as_str()), ("", ""));
+        // Relative resolution inherits userinfo from the base.
+        let rel = u.resolve("/other").unwrap();
+        assert_eq!(rel.to_href(), "http://user:pass@example.com:8080/other");
     }
 
     #[test]
