@@ -159,7 +159,7 @@ try {
       text: document.createTextNode('x') instanceof Node,
       comment: document.createComment('c') instanceof Node,
       plainObject: ({} instanceof Node),
-      protoIsNodeProto: Object.getPrototypeOf(document.createTextNode('x')) === Node.prototype,
+      protoIsNodeProto: Object.getPrototypeOf(document.createTextNode('x')) === Text.prototype,
     };
   `);
   assert(instanceofChecks.document === true, `document instanceof Node: ${JSON.stringify(instanceofChecks)}`);
@@ -168,7 +168,7 @@ try {
   assert(instanceofChecks.text === true, `text instanceof Node: ${JSON.stringify(instanceofChecks)}`);
   assert(instanceofChecks.comment === true, `comment instanceof Node: ${JSON.stringify(instanceofChecks)}`);
   assert(instanceofChecks.plainObject === false, `plain object is not instanceof Node: ${JSON.stringify(instanceofChecks)}`);
-  assert(instanceofChecks.protoIsNodeProto === true, `text node proto is Node.prototype: ${JSON.stringify(instanceofChecks)}`);
+  assert(instanceofChecks.protoIsNodeProto === true, `text node proto is Text.prototype (M242): ${JSON.stringify(instanceofChecks)}`);
 
   // 3. Traversal accessors on the live fixture.
   const traversal = await evaluate(`

@@ -81,7 +81,7 @@ use veyra_dom::{
     Namespace, Node, NodeKind, NodeRef, ShadowMode,
 };
 use veyra_html::parse_fragment;
-use veyra_style::{matches_selector_str, ComputedStyle, PropertyId};
+use veyra_style::{matches_selector_str, PropertyId};
 
 use crate::collection_bindings::{
     cached_collection, fresh_collection, static_node_list, CollectionFilter, CollectionKind,
@@ -1618,7 +1618,16 @@ fn prototype_for(node: &NodeRef, ctx: &mut Context, state: &Rc<RefCell<HostState
     let key = {
         let borrowed = node.borrow();
         match &borrowed.kind {
-            NodeKind::Document => "__document_proto".to_string(),
+            NodeKind::Document => {
+                if borrowed.html_document {
+                    "__html_document_proto".to_string()
+                } else {
+                    "__document_proto".to_string()
+                }
+            }
+            NodeKind::Text(_) => "__text_proto".to_string(),
+            NodeKind::Comment(_) => "__comment_proto".to_string(),
+            NodeKind::DocumentType { .. } => "__document_type_proto".to_string(),
             NodeKind::DocumentFragment => "__document_fragment_proto".to_string(),
             NodeKind::ShadowRoot { .. } => "__shadow_root_proto".to_string(),
             NodeKind::Element(_) => match borrowed.namespace() {
@@ -2260,8 +2269,12 @@ pub(crate) fn install_parent_node_methods(
 fn build_node_proto(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
+    event_target_proto: &JsObject,
 ) -> Result<JsObject, JsError> {
-    let proto = JsObject::with_object_proto(ctx.intrinsics());
+    // M242: Node : EventTarget — the chain was putus here
+    // (Object.prototype parent), so `el instanceof
+    // EventTarget` read false.
+    let proto = JsObject::from_proto_and_data(Some(event_target_proto.clone()), ());
 
     // M233: compareDocumentPosition/normalize/isEqualNode/
     // isSameNode + ChildNode before/after/replaceWith.
@@ -2987,26 +3000,28 @@ fn build_node_proto(
     });
     define_accessor(&proto, "namespaceURI", Some(get), None, ctx)?;
 
-    // `CharacterData.data` (M23): getter + setter for TEXT nodes
-    // only. Other node kinds read `undefined` and ignore the set
-    // (there is no `CharacterData` for them in Veyra). The setter
-    // changes the text in place and records a characterData
-    // record; unchanged data records nothing.
+    // `CharacterData.data` (M23; M242: Text AND Comment — the
+    // constructible Comment exposed the text-only gate). Other
+    // node kinds read `undefined` and ignore the set. The
+    // setter changes the data in place and records a
+    // characterData record; unchanged data records nothing.
     let get = native_fn(ctx, "get data", 0, state, |this, _args, _state, _ctx| {
         let node = this_node(this)?;
         // Named borrow (the file's usual pattern): a temporary in a
         // tail-position match does not live long enough here.
         let borrowed = node.borrow();
         match &borrowed.kind {
-            NodeKind::Text(data) => Ok(js_str(data)),
+            NodeKind::Text(data) | NodeKind::Comment(data) => Ok(js_str(data)),
             _ => Ok(BoaValue::undefined()),
         }
     });
     let set = native_fn(ctx, "set data", 1, state, |this, args, state, ctx| {
         let node = this_node(this)?;
         let value = arg_string(args, 0, ctx)?;
-        // `data` is text-only (M23); comment nodes ignore the set.
-        if !matches!(node.borrow().kind, NodeKind::Text(_)) {
+        if !matches!(
+            node.borrow().kind,
+            NodeKind::Text(_) | NodeKind::Comment(_)
+        ) {
             return Ok(BoaValue::undefined());
         }
         set_character_data(&node, &value, state, ctx);
@@ -6907,74 +6922,56 @@ fn build_element_proto(
     });
     define_accessor(&proto, "classList", Some(get), None, ctx)?;
 
-    // `Element.attributes` (M29): a minimal NamedNodeMap —
-    // snapshot, not live. `.length` + indexed `[i]` objects
-    // `{name, value}` + `getNamedItem(name)`; that is all
-    // `previewNode` reads. An element without attributes has
-    // `length === 0`. (Non-elements never reach this proto, so
-    // their `attributes` stays `undefined`.)
+    // `Element.attributes` (M29 snapshot; M242 live
+    // NamedNodeMap of real Attr objects — see
+    // `attr_bindings::element_attributes`). Identity holds
+    // (`el.attributes === el.attributes`); non-elements
+    // never reach this proto.
     let get = native_fn(ctx, "get attributes", 0, state, |this, _args, state, ctx| {
         let node = this_node(this)?;
-        let attrs: Vec<(String, String)> = match &node.borrow().kind {
-            NodeKind::Element(data) => data.attributes.clone(),
-            _ => return Ok(BoaValue::undefined()),
-        };
-        // Build the `{name, value}` items first: an
-        // `ObjectInitializer` borrows `ctx` mutably, so a nested
-        // initializer cannot be built while the outer one lives.
-        let mut items: Vec<JsObject> = Vec::with_capacity(attrs.len());
-        for (name, value) in &attrs {
-            let mut item = ObjectInitializer::new(ctx);
-            item.property(js_string!("name"), js_str(name), Attribute::ENUMERABLE);
-            item.property(js_string!("value"), js_str(value), Attribute::ENUMERABLE);
-            items.push(item.build());
+        if !matches!(node.borrow().kind, NodeKind::Element(_)) {
+            return Ok(BoaValue::undefined());
         }
-        let mut map = ObjectInitializer::new(ctx);
-        map.property(
-            js_string!("length"),
-            BoaValue::from(attrs.len() as f64),
-            Attribute::ENUMERABLE,
-        );
-        for (i, item) in items.into_iter().enumerate() {
-            map.property(
-                JsString::from(i.to_string()),
-                BoaValue::from(item),
-                Attribute::ENUMERABLE,
-            );
-        }
-        let map_obj = map.build();
-        // `getNamedItem(name)` — linear scan of the same snapshot
-        // (attribute names are stored lowercased for HTML elements,
-        // matching `get_attribute`).
-        let snapshot = attrs;
-        set_method(
-            &map_obj,
-            ctx,
-            state,
-            "getNamedItem",
-            1,
-            move |_this, args, _state, ctx| {
-                let name = match args.first() {
-                    Some(value) => value.to_string(ctx)?.to_std_string_lossy(),
-                    None => return Ok(BoaValue::null()),
-                };
-                let name = name.to_ascii_lowercase();
-                match snapshot.iter().find(|(n, _)| *n == name) {
-                    Some((name, value)) => {
-                        let mut item = ObjectInitializer::new(ctx);
-                        item.property(js_string!("name"), js_str(name), Attribute::ENUMERABLE);
-                        item.property(js_string!("value"), js_str(value), Attribute::ENUMERABLE);
-                        Ok(BoaValue::from(item.build()))
-                    }
-                    None => Ok(BoaValue::null()),
-                }
-            },
-        );
-        Ok(BoaValue::from(map_obj))
+        crate::attr_bindings::element_attributes(state, &node, ctx)
     });
     define_accessor(&proto, "attributes", Some(get), None, ctx)?;
 
     Ok(proto)
+}
+
+/// `DocumentType` members (M242): name/publicId/systemId
+/// (+ internalSubset, always "" — Veyra's parser records no
+/// internal subset). Brand: a non-doctype receiver throws.
+fn install_document_type_members(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    for prop in ["name", "publicId", "systemId", "internalSubset"] {
+        let get = native_fn(ctx, &format!("get {prop}"), 0, state, move |this, _a, _s, _c| {
+            let node = this_node(this)?;
+            let value = match &node.borrow().kind {
+                NodeKind::DocumentType {
+                    name,
+                    public_id,
+                    system_id,
+                } => match prop {
+                    "name" => name.clone(),
+                    "publicId" => public_id.clone(),
+                    "systemId" => system_id.clone(),
+                    _ => String::new(),
+                },
+                _ => {
+                    return Err(type_error(
+                        "getter called on a non-DocumentType object",
+                    ))
+                }
+            };
+            Ok(js_str(&value))
+        });
+        define_accessor(proto, prop, Some(get), None, ctx)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -7667,54 +7664,163 @@ const COMPUTED_CAMEL_PROPS: [(&str, &str); 31] = [
 ];
 
 /// Build the snapshot `CSSStyleDeclaration`-like object for
-/// `getComputedStyle`: a PLAIN OBJECT (there is no
-/// `CSSStyleDeclaration` constructor in Veyra) with one
-/// accessor per driver-read camelCase property plus
-/// `getPropertyValue(name)` for any kebab-case name. The
-/// camelCase values are resolved NOW from `style` (or the
-/// initial values when `style` is `None`) — a snapshot, not
-/// live, like `attributes` (M29). `empty` is the pseudo-element
-/// case: a non-null, non-`""` pseudo returns an EMPTY
-/// declaration (Veyra computes no pseudo style — never the
-/// element's own style).
+/// Brand data for a computed-style declaration (M242):
+/// methods/accessors on the object verify the receiver.
+pub(crate) struct ComputedStyleData {
+    node: NodeRef,
+    empty: bool,
+}
+
+unsafe impl Trace for ComputedStyleData {
+    custom_trace!(this, _mark, {});
+}
+impl Finalize for ComputedStyleData {}
+impl JsData for ComputedStyleData {}
+
+fn this_computed_style(
+    this: &BoaValue,
+) -> Result<(NodeRef, bool), BoaError> {
+    let Some(obj) = this.as_object() else {
+        return Err(type_error(
+            "method called on a non-CSSStyleProperties object",
+        ));
+    };
+    let Some(data) = obj.downcast_ref::<ComputedStyleData>() else {
+        return Err(type_error(
+            "method called on a non-CSSStyleProperties object",
+        ));
+    };
+    Ok((data.node.clone(), data.empty))
+}
+
+/// One computed property, resolved LIVE through the style
+/// hook at read time (M242: the declaration is live, not a
+/// snapshot — a later style change is visible through the
+/// same object).
+fn computed_live_value(
+    state: &Rc<RefCell<HostState>>,
+    node: &NodeRef,
+    empty: bool,
+    kebab: &str,
+) -> String {
+    if empty {
+        return String::new();
+    }
+    let hook = state.borrow().shared.borrow().style_hook.clone();
+    match hook {
+        Some(hook) => {
+            let style = hook(node);
+            computed_prop_string(style.as_deref(), kebab)
+        }
+        None => String::new(),
+    }
+}
+
+/// `getComputedStyle` declaration (M242): a live readonly
+/// `CSSStyleProperties` object chaining to
+/// `CSSStyleDeclaration.prototype`, one accessor per
+/// driver-read camelCase property resolved at read time,
+/// plus the declaration method surface. Readonly: no
+/// setters, `setProperty` is a no-op, `removeProperty`
+/// returns "". `empty` is the pseudo-element case: a
+/// non-null, non-"" pseudo returns an EMPTY declaration
+/// (Veyra computes no pseudo style — never the element's
+/// own style).
 fn computed_style_object(
-    style: Option<Rc<ComputedStyle>>,
+    node: &NodeRef,
     empty: bool,
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
 ) -> Result<JsObject, JsError> {
-    let obj = ObjectInitializer::new(ctx).build();
-    for (camel, kebab) in COMPUTED_CAMEL_PROPS {
-        let value = if empty {
-            String::new()
-        } else {
-            computed_prop_string(style.as_deref(), kebab)
-        };
-        let get = native_fn(ctx, &format!("get {camel}"), 0, state, move |_this, _args, _state, _ctx| {
-            Ok(js_str(&value))
-        });
-        define_accessor(&obj, camel, Some(get), None, ctx)?;
-    }
-    // `getPropertyValue(name)`: kebab-case, lowercased per CSS;
-    // unmodeled / unknown names → `""`.
-    let style_for_method = style.clone();
-    set_method(
-        &obj,
-        ctx,
-        state,
-        "getPropertyValue",
-        1,
-        move |_this, args, _state, ctx| {
-            if empty {
-                return Ok(js_str(""));
-            }
-            let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
-            Ok(js_str(&computed_prop_string(
-                style_for_method.as_deref(),
-                &name,
-            )))
+    let proto = get_from_refs(state, "__css_style_properties_proto", ctx)
+        .and_then(|v| v.as_object())
+        .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
+    let obj = ObjectInitializer::with_native_data_and_proto(
+        ComputedStyleData {
+            node: node.clone(),
+            empty,
         },
-    );
+        proto,
+        ctx,
+    )
+    .build();
+    for (i, (camel, kebab)) in COMPUTED_CAMEL_PROPS.iter().enumerate() {
+        let get = native_fn(
+            ctx,
+            &format!("get {camel}"),
+            0,
+            state,
+            move |this, _args, state, _ctx| {
+                let (node, empty) = this_computed_style(this)?;
+                Ok(js_str(&computed_live_value(state, &node, empty, kebab)))
+            },
+        );
+        define_accessor(&obj, camel, Some(get), None, ctx)?;
+        // Indexed getter: cs[i] is the i-th property name.
+        let name = *kebab;
+        let get = native_fn(ctx, &format!("get {i}"), 0, state, move |this, _a, _s, _c| {
+            this_computed_style(this)?;
+            Ok(js_str(name))
+        });
+        define_accessor(&obj, &i.to_string(), Some(get), None, ctx)?;
+    }
+    let get = native_fn(ctx, "get length", 0, state, |this, _a, _s, _c| {
+        this_computed_style(this)?;
+        Ok(BoaValue::from(COMPUTED_CAMEL_PROPS.len() as f64))
+    });
+    define_accessor(&obj, "length", Some(get), None, ctx)?;
+    let get = native_fn(ctx, "get cssText", 0, state, |this, _a, state, _c| {
+        let (node, empty) = this_computed_style(this)?;
+        if empty {
+            return Ok(js_str(""));
+        }
+        let mut out = String::new();
+        for (_camel, kebab) in COMPUTED_CAMEL_PROPS {
+            let value = computed_live_value(state, &node, false, kebab);
+            if !value.is_empty() {
+                out.push_str(kebab);
+                out.push_str(": ");
+                out.push_str(&value);
+                out.push_str("; ");
+            }
+        }
+        Ok(js_str(out.trim_end()))
+    });
+    define_accessor(&obj, "cssText", Some(get), None, ctx)?;
+    let get = native_fn(ctx, "get parentRule", 0, state, |this, _a, _s, _c| {
+        this_computed_style(this)?;
+        Ok(BoaValue::null())
+    });
+    define_accessor(&obj, "parentRule", Some(get), None, ctx)?;
+    set_method(&obj, ctx, state, "getPropertyValue", 1, |this, args, state, ctx| {
+        let (node, empty) = this_computed_style(this)?;
+        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        Ok(js_str(&computed_live_value(state, &node, empty, &name)))
+    });
+    set_method(&obj, ctx, state, "getPropertyPriority", 1, |this, _a, _s, _c| {
+        this_computed_style(this)?;
+        Ok(js_str(""))
+    });
+    // Readonly declaration: mutation methods are no-ops.
+    set_method(&obj, ctx, state, "setProperty", 3, |this, _a, _s, _c| {
+        this_computed_style(this)?;
+        Ok(BoaValue::undefined())
+    });
+    set_method(&obj, ctx, state, "removeProperty", 1, |this, _a, _s, _c| {
+        this_computed_style(this)?;
+        Ok(js_str(""))
+    });
+    set_method(&obj, ctx, state, "item", 1, |this, args, _s, _c| {
+        this_computed_style(this)?;
+        let idx = args.first().and_then(|v| v.as_number()).unwrap_or(f64::NAN);
+        if !idx.is_finite() || idx < 0.0 {
+            return Ok(js_str(""));
+        }
+        Ok(match COMPUTED_CAMEL_PROPS.get(idx as usize) {
+            Some((_camel, kebab)) => js_str(kebab),
+            None => js_str(""),
+        })
+    });
     Ok(obj)
 }
 
@@ -11596,7 +11702,10 @@ pub(crate) fn install_to_string_tags(
     worker: bool,
 ) {
     const CTORS: &[&str] = &[
-        "Node", "Document", "DocumentFragment", "ShadowRoot",
+        "Node", "Document", "HTMLDocument", "CharacterData",
+        "Text", "Comment", "Attr", "DocumentType",
+        "DOMTokenList", "NamedNodeMap",
+        "DocumentFragment", "ShadowRoot",
         "Element", "HTMLElement", "SVGElement", "HTMLUnknownElement",
         "NodeList", "HTMLCollection", "HTMLFormControlsCollection",
         "RadioNodeList", "Range", "Selection", "DOMRect",
@@ -11649,15 +11758,11 @@ pub(crate) fn install_to_string_tags(
             // HTMLDocument — Object.prototype.toString must
             // read [object HTMLDocument], not [object Document]
             // (audit M240). The Document constructor name stays.
-            set_to_string_tag(
-                &proto,
-                if name == "Document" && !worker {
-                    "HTMLDocument"
-                } else {
-                    name
-                },
-                ctx,
-            );
+            // M242: the main document chains to
+            // HTMLDocument.prototype (its own tag); the
+            // Document proto tag is "Document" again for
+            // `new Document()` / XHR documents.
+            set_to_string_tag(&proto, name, ctx);
         }
     }
     // Singletons: tag the instance itself.
@@ -11778,19 +11883,11 @@ pub(crate) fn build_abstract_constructor(
     name: &str,
     proto: &JsObject,
 ) -> Result<JsFunction, JsError> {
-    let native = make_native(state, |_this, _args, _state, _ctx| {
-        Err(type_error("Illegal constructor"))
-    });
-    let ctor = FunctionObjectBuilder::new(ctx.realm(), native)
-        .name(name)
-        .length(0)
-        .constructor(true)
-        .build();
-    if let Some(ctor_obj) = BoaValue::from(ctor.clone()).as_object() {
-        let _ = ctor_obj.set(js_string!("prototype"), proto.clone(), false, ctx);
-        let _ = proto.set(js_string!("constructor"), ctor.clone(), false, ctx);
-    }
-    Ok(ctor)
+    // M242: migrated to the declarative interface registry —
+    // same illegal-constructor shape, plus the WebIDL
+    // prototype descriptor, @@toStringTag, and interface-
+    // object parent chain from the table.
+    crate::interface_registry::build_illegal_constructor(ctx, state, name, proto)
 }
 
 /// The `Node` constructor (M29). `Node` is an abstract
@@ -11838,6 +11935,75 @@ fn build_node_constructor(
             let _ = ctor_obj.set(js_string!(name), BoaValue::from(value), false, ctx);
             let _ = node_proto.set(js_string!(name), BoaValue::from(value), false, ctx);
         }
+    }
+    Ok(ctor)
+}
+
+/// `new Text(data?)` / `new Comment(data?)` (M242):
+/// constructible CharacterData; node document is the
+/// realm's document (ownerDocument resolves there). Plain
+/// call throws (WebIDL constructor operation).
+fn build_character_data_constructor(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    name: &'static str,
+    proto: &JsObject,
+    comment: bool,
+) -> Result<JsFunction, JsError> {
+    let native = make_native(state, move |this, args, state, ctx| {
+        if !this_is_constructed(this) {
+            return Err(type_error(format!(
+                "Failed to construct '{name}': Please use the 'new' operator."
+            )));
+        }
+        let data = match args.first() {
+            None => String::new(),
+            Some(v) if v.is_undefined() => String::new(),
+            Some(_) => arg_string(args, 0, ctx)?,
+        };
+        let node = if comment {
+            Node::comment(&data)
+        } else {
+            Node::text(&data)
+        };
+        Ok(BoaValue::from(wrap_node(&node, ctx, state)))
+    });
+    let ctor = FunctionObjectBuilder::new(ctx.realm(), native)
+        .name(name)
+        .length(0)
+        .constructor(true)
+        .build();
+    if let Some(ctor_obj) = BoaValue::from(ctor.clone()).as_object() {
+        crate::interface_registry::wire_interface(ctx, name, proto, &ctor_obj)?;
+    }
+    Ok(ctor)
+}
+
+/// `new Document()` (M242): constructible, primary
+/// interface Document (not HTMLDocument, not XMLDocument).
+/// The fresh document has no children (spec constructor
+/// steps create an empty document).
+fn build_document_constructor(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    proto: &JsObject,
+) -> Result<JsFunction, JsError> {
+    let native = make_native(state, |this, _args, state, ctx| {
+        if !this_is_constructed(this) {
+            return Err(type_error(
+                "Failed to construct 'Document': Please use the 'new' operator.",
+            ));
+        }
+        let node = Node::plain_document();
+        Ok(BoaValue::from(wrap_node(&node, ctx, state)))
+    });
+    let ctor = FunctionObjectBuilder::new(ctx.realm(), native)
+        .name("Document")
+        .length(0)
+        .constructor(true)
+        .build();
+    if let Some(ctor_obj) = BoaValue::from(ctor.clone()).as_object() {
+        crate::interface_registry::wire_interface(ctx, "Document", proto, &ctor_obj)?;
     }
     Ok(ctor)
 }
@@ -14793,9 +14959,41 @@ pub(crate) fn install_globals(
     state.borrow_mut().refs = Some(refs.clone());
 
     // Prototypes (stored in `__veyra_refs`, hence GC-reachable).
-    let node_proto = build_node_proto(ctx, state)?;
+    // M242: EventTarget proto first — Node chains to it.
+    let event_target_proto =
+        crate::navigator_window_bindings::event_target_proto(ctx, state)?;
+    let node_proto = build_node_proto(ctx, state, &event_target_proto)?;
     let element_proto = build_element_proto(ctx, state, &node_proto)?;
     let document_proto = build_document_proto(ctx, state, &node_proto)?;
+    // M242 node-family protos (registry chains):
+    // CharacterData/Text/Comment, Attr, DocumentType,
+    // HTMLDocument. Members stay where they already live
+    // (node_proto data/nodeValue/splitText with brand
+    // checks); these protos carry the chain + tag, plus
+    // DocumentType's own name/publicId/systemId.
+    let character_data_proto =
+        JsObject::from_proto_and_data(Some(node_proto.clone()), ());
+    let text_proto =
+        JsObject::from_proto_and_data(Some(character_data_proto.clone()), ());
+    let comment_proto =
+        JsObject::from_proto_and_data(Some(character_data_proto.clone()), ());
+    let attr_proto = JsObject::from_proto_and_data(Some(node_proto.clone()), ());
+    crate::attr_bindings::install_attr_members(&attr_proto, ctx, state)?;
+    let document_type_proto =
+        JsObject::from_proto_and_data(Some(node_proto.clone()), ());
+    install_document_type_members(&document_type_proto, ctx, state)?;
+    let html_document_proto =
+        JsObject::from_proto_and_data(Some(document_proto.clone()), ());
+    for (key, proto) in [
+        ("__character_data_proto", &character_data_proto),
+        ("__text_proto", &text_proto),
+        ("__comment_proto", &comment_proto),
+        ("__attr_proto", &attr_proto),
+        ("__document_type_proto", &document_type_proto),
+        ("__html_document_proto", &html_document_proto),
+    ] {
+        store_in_refs(state, key, BoaValue::from(proto.clone()), ctx);
+    }
     let event_proto = build_event_proto(ctx, state)?;
     let custom_event_proto = build_custom_event_proto(ctx, state, &event_proto)?;
     let progress_event_proto = build_progress_event_proto(ctx, state, &event_proto)?;
@@ -14866,7 +15064,20 @@ pub(crate) fn install_globals(
     // Document` holds because `wrap_node` builds the document
     // wrapper on the same object (`prototype_for` maps
     // `NodeKind::Document` → `"__document_proto"`).
-    let document_ctor = build_abstract_constructor(ctx, state, "Document", &document_proto)?;
+    // M242: Document is constructible (was illegal); the
+    // family globals land with it.
+    let document_ctor = build_document_constructor(ctx, state, &document_proto)?;
+    let character_data_ctor =
+        build_abstract_constructor(ctx, state, "CharacterData", &character_data_proto)?;
+    let text_ctor =
+        build_character_data_constructor(ctx, state, "Text", &text_proto, false)?;
+    let comment_ctor =
+        build_character_data_constructor(ctx, state, "Comment", &comment_proto, true)?;
+    let attr_ctor = build_abstract_constructor(ctx, state, "Attr", &attr_proto)?;
+    let document_type_ctor =
+        build_abstract_constructor(ctx, state, "DocumentType", &document_type_proto)?;
+    let html_document_ctor =
+        build_abstract_constructor(ctx, state, "HTMLDocument", &html_document_proto)?;
     // M158: `NodeList` / `HTMLCollection` — abstract
     // constructors (`new` AND a plain call throw `Illegal
     // constructor`, the `Node` shape); `X.prototype` IS the
@@ -15555,6 +15766,41 @@ pub(crate) fn install_globals(
     global
         .set(js_string!("Document"), document_ctor, false, ctx)
         .map_err(|e| boa_error_to_js(&e, None))?;
+    // M242 node-family globals (descriptor normalized by
+    // the registry sweep at end of install).
+    for (name, ctor) in [
+        ("CharacterData", character_data_ctor),
+        ("Text", text_ctor),
+        ("Comment", comment_ctor),
+        ("Attr", attr_ctor),
+        ("DocumentType", document_type_ctor),
+        ("HTMLDocument", html_document_ctor),
+    ] {
+        crate::interface_registry::define_interface_global(
+            ctx,
+            name,
+            BoaValue::from(ctor),
+        )?;
+    }
+    // M242: DOMTokenList / NamedNodeMap globals over the
+    // live protos (classList/attributes instances chain to
+    // these objects).
+    let token_list_proto = crate::class_list_bindings::token_list_proto(state, ctx);
+    let dom_token_list_ctor =
+        build_abstract_constructor(ctx, state, "DOMTokenList", &token_list_proto)?;
+    crate::interface_registry::define_interface_global(
+        ctx,
+        "DOMTokenList",
+        BoaValue::from(dom_token_list_ctor),
+    )?;
+    let named_node_map_proto = crate::attr_bindings::named_node_map_proto(state, ctx);
+    let named_node_map_ctor =
+        build_abstract_constructor(ctx, state, "NamedNodeMap", &named_node_map_proto)?;
+    crate::interface_registry::define_interface_global(
+        ctx,
+        "NamedNodeMap",
+        BoaValue::from(named_node_map_ctor),
+    )?;
     global
         .set(js_string!("DOMRect"), dom_rect_ctor, false, ctx)
         .map_err(|e| boa_error_to_js(&e, None))?;
@@ -15899,10 +16145,9 @@ pub(crate) fn install_globals(
         Ok(BoaValue::from(is_secure_context(state)))
     });
     define_accessor(&global, "isSecureContext", Some(get), None, ctx)?;
-    // `window.getComputedStyle(element, pseudo?)` (M37): a
-    // SNAPSHOT of the element's computed style (never live —
-    // a later style change does not update the returned
-    // object, like `attributes` in M29). The values come from
+    // `window.getComputedStyle(element, pseudo?)` (M37;
+    // M242 live CSSStyleProperties): values resolve through
+    // the style hook at read time. The values come from
     // the engine's style hook; without a hook the runtime is
     // bare and this throws a `TypeError` (never guessed
     // values — a guessed `display` would corrupt the
@@ -15936,8 +16181,8 @@ pub(crate) fn install_globals(
                     "getComputedStyle requires a layout engine (no style hook installed)",
                 ));
             };
-            let style = hook(&node);
-            computed_style_object(style, pseudo_non_empty, ctx, state)
+            let _ = hook(&node);
+            computed_style_object(&node, pseudo_non_empty, ctx, state)
                 .map(BoaValue::from)
                 .map_err(|e| type_error(e.to_string()))
         },
@@ -16013,6 +16258,9 @@ pub(crate) fn install_globals(
     // M194 (issue 109): Symbol.toStringTag on every host
     // prototype + singleton, once all constructors exist.
     install_to_string_tags(ctx, state, false);
+    // M242: finish interface-object parent chains +
+    // global descriptors from the registry table.
+    crate::interface_registry::wire_interface_chains(ctx);
 
     Ok(())
 }

@@ -71,13 +71,13 @@ try {
     await other.close();
     return { ok: v === 'hidden|true|true|0' && fg === 'visible|0' && v2 === 'visible|0', v, fg, v2 };
   });
-  await runCheck('2 PIN text/comment/doctype [object Node] (tanpa CharacterData)', async () => {
+  await runCheck('2 text/comment/doctype tags + ctor (M242 CharacterData chain)', async () => {
     const v = await page.evaluate(() => [
       Object.prototype.toString.call(document.createTextNode('x')),
       Object.prototype.toString.call(document.createComment('y')),
       Object.prototype.toString.call(document.doctype),
       document.createTextNode('x').constructor.name].join('|'));
-    return { ok: v === '[object Node]|[object Node]|[object Node]|Node', v };
+    return { ok: v === '[object Text]|[object Comment]|[object DocumentType]|Text', v };
   });
   await runCheck('3 PIN CSS.escape lone surrogate -> U+FFFD, digit/dash/ctrl spek', async () => {
     const v = await page.evaluate(() => [

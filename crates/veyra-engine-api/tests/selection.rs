@@ -57,7 +57,13 @@ fn document_global_shape() {
     assert_eq!(eval_str(&mut engine, "typeof Document"), "function");
     assert!(eval_bool(&mut engine, "document instanceof Document"));
     assert!(eval_bool(&mut engine, "document instanceof Node"));
-    assert!(eval_bool(&mut engine, "document.constructor === Document"));
+    // M242: the main document is an HTMLDocument; its
+    // constructor is HTMLDocument, chained to Document.
+    assert!(eval_bool(
+        &mut engine,
+        "document.constructor === HTMLDocument"
+    ));
+    assert!(eval_bool(&mut engine, "document instanceof HTMLDocument"));
     assert!(eval_bool(
         &mut engine,
         "Document.prototype.constructor === Document"
@@ -75,9 +81,17 @@ fn document_global_shape() {
 #[test]
 #[cfg(feature = "js")]
 fn document_ctor_throws() {
+    // M242: Document is constructible (spec); it mints a
+    // plain Document, not an HTMLDocument. The plain call
+    // still throws, as does `new HTMLDocument()`.
     let mut engine = Engine::new(Config::default());
-    assert!(throws(&mut engine, "new Document()").starts_with("threw:TypeError:Illegal constructor"));
-    assert!(throws(&mut engine, "Document()").starts_with("threw:TypeError:Illegal constructor"));
+    assert!(eval_bool(
+        &mut engine,
+        "(() => { const d = new Document(); return d instanceof Document && !(d instanceof HTMLDocument) && d.nodeType === 9; })()"
+    ));
+    assert!(throws(&mut engine, "Document()").starts_with("threw:TypeError"));
+    assert!(throws(&mut engine, "new HTMLDocument()")
+        .starts_with("threw:TypeError:Illegal constructor"));
 }
 
 #[test]

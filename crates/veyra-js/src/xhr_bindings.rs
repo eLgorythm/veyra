@@ -230,7 +230,7 @@ fn response_xml_value(
                     // XML root, not a synthesized <html>.
                     let nodes = veyra_html::parse_fragment(text, "div");
                     if nodes.iter().any(|n| n.borrow().is_element()) {
-                        let doc = veyra_dom::Node::document();
+                        let doc = veyra_dom::Node::plain_document();
                         for node in nodes {
                             let _ = veyra_dom::append_child(&doc, node);
                         }

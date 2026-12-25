@@ -59,7 +59,7 @@ use crate::bindings::{
     get_from_refs, js_bool, js_str, native_fn, next_ref_id, parse_listener_options,
     promise_resolve, reject_deferred, reject_dom_exception, resolve_deferred, resolve_url_input,
     set_method, set_to_string_tag, store_in_refs, this_event_state, this_is_constructed,
-    throw_dom_exception, type_error, wrap_node,
+    throw_dom_exception, type_error, wrap_node, NodeData,
 };
 use crate::message_channel_bindings::PortListeners;
 use crate::runtime::{
@@ -100,6 +100,46 @@ fn this_event_target(
         Some((id, listeners)) => Ok((obj, id, listeners)),
         None => Err(type_error("method called on a non-EventTarget object")),
     }
+}
+
+/// M242 brand delegation: `EventTarget.prototype` methods
+/// called with a Node or window receiver (the chain now
+/// makes every node an EventTarget) delegate to that
+/// receiver's own listener registration — the same storage
+/// `el.addEventListener` uses — instead of throwing on the
+/// plain-EventTarget brand check. A fake receiver (neither
+/// EventTargetData, NodeData, nor the global) still throws
+/// TypeError via `this_event_target`. Returns `Some(result)`
+/// when delegated.
+fn delegate_event_target_method(
+    this: &BoaValue,
+    name: &str,
+    args: &[BoaValue],
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+) -> Option<Result<BoaValue, BoaError>> {
+    let obj = this.as_object()?;
+    if obj.downcast_ref::<EventTargetData>().is_some() {
+        return None;
+    }
+    let is_node = obj.downcast_ref::<NodeData>().is_some();
+    let is_global = JsObject::equals(&obj, &ctx.global_object());
+    if !is_node && !is_global {
+        return None;
+    }
+    // Node: the method on Node.prototype. Window: its own
+    // method on the global object.
+    let holder = if is_node {
+        get_from_refs(state, "__node_proto", ctx).and_then(|v| v.as_object())?
+    } else {
+        ctx.global_object()
+    };
+    let method = holder
+        .get(boa_engine::JsString::from(name), ctx)
+        .ok()?
+        .as_object()
+        .and_then(JsFunction::from_object)?;
+    Some(method.call(this, args, ctx))
 }
 
 fn et_add_listener(
@@ -183,13 +223,14 @@ fn et_remove_listener(
 /// `new EventTarget()` instances and the small singleton
 /// objects that chain to it (permission status, connection,
 /// screen orientation, visual viewport).
-fn event_target_proto(ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> Result<JsObject, JsError> {
+pub(crate) fn event_target_proto(ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> Result<JsObject, JsError> {
     if let Some(p) = get_from_refs(state, "__event_target_proto", ctx).and_then(|v| v.as_object()) {
         return Ok(p);
     }
     let proto = ObjectInitializer::new(ctx).build();
     set_to_string_tag(&proto, "EventTarget", ctx);
     set_method(&proto, ctx, state, "addEventListener", 2, |this, args, state, ctx| {
+        if let Some(r) = delegate_event_target_method(this, "addEventListener", args, state, ctx) { return r; }
         let (_obj, _id, listeners) = this_event_target(this)?;
         let event_type = arg_string(args, 0, ctx)?;
         // WebIDL: a null callback is a no-op; an object with
@@ -206,6 +247,7 @@ fn event_target_proto(ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> Resu
         Ok(BoaValue::undefined())
     });
     set_method(&proto, ctx, state, "removeEventListener", 2, |this, args, state, ctx| {
+        if let Some(r) = delegate_event_target_method(this, "removeEventListener", args, state, ctx) { return r; }
         let (_obj, _id, listeners) = this_event_target(this)?;
         let event_type = arg_string(args, 0, ctx)?;
         let Some(callback) = args.get(1).and_then(|v| v.as_object()) else {
@@ -216,6 +258,7 @@ fn event_target_proto(ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> Resu
         Ok(BoaValue::undefined())
     });
     set_method(&proto, ctx, state, "dispatchEvent", 1, |this, args, state, ctx| {
+        if let Some(r) = delegate_event_target_method(this, "dispatchEvent", args, state, ctx) { return r; }
         let (obj, id, listeners) = this_event_target(this)?;
         let Some(arg) = args.first() else {
             return Err(type_error("dispatchEvent requires an Event argument"));
@@ -1379,7 +1422,7 @@ pub(crate) fn fire_idle_callbacks(
 // Constructors: EventTarget / Image / Audio / Option
 // ---------------------------------------------------------------------------
 
-fn install_event_target_ctor(
+pub(crate) fn install_event_target_ctor(
     global: &JsObject,
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
@@ -1407,12 +1450,9 @@ fn install_event_target_ctor(
         .constructor(true)
         .build();
     if let Some(ctor_obj) = BoaValue::from(ctor.clone()).as_object() {
-        let _ = ctor_obj.set(js_string!("prototype"), proto.clone(), false, ctx);
-        let _ = proto.set(js_string!("constructor"), ctor.clone(), false, ctx);
+        crate::interface_registry::wire_interface(ctx, "EventTarget", &proto, &ctor_obj)?;
     }
-    global
-        .set(js_string!("EventTarget"), ctor, false, ctx)
-        .map_err(|e| boa_error_to_js(&e, None))?;
+    crate::interface_registry::define_interface_global(ctx, "EventTarget", BoaValue::from(ctor))?;
     Ok(())
 }
 

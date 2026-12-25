@@ -152,12 +152,12 @@ try {
   eq(await evalValue('typeof Document'), 'function', '1 typeof Document');
   eq(await evalValue('document instanceof Document'), true, '1 document instanceof Document');
   eq(await evalValue('document instanceof Node'), true, '1 document instanceof Node');
-  eq(await evalValue('document.constructor === Document'), true, '1 document.constructor');
+  eq(await evalValue('document.constructor === HTMLDocument'), true, '1 document.constructor');
   eq(await evalValue('Document.prototype.constructor === Document'), true, '1 Document.prototype.constructor');
   eq(
-    await evalValue(`(() => { try { new Document(); return 'no-throw'; } catch (e) { return e.constructor.name + ':' + e.message; } })()`),
+    await evalValue(`(() => { try { new HTMLDocument(); return 'no-throw'; } catch (e) { return e.constructor.name + ':' + e.message; } })()`),
     'TypeError:Illegal constructor',
-    '1 new Document() throws',
+    '1 new HTMLDocument() throws (Document constructible M242)',
   );
 
   // 2. DOMRect: instanceof + numbers from the live layout,

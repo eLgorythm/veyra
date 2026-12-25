@@ -2393,7 +2393,9 @@ pub(crate) fn install_cssom(
     {
         Some(existing) => existing,
         None => {
-            let proto = JsObject::from_proto_and_data(None, ());
+            // M242: parent Object.prototype (was null — no
+            // toString in the chain).
+            let proto = JsObject::with_object_proto(ctx.intrinsics());
             set_to_string_tag(&proto, "CSSStyleDeclaration", ctx);
             store_in_refs(
                 state,
@@ -2410,7 +2412,26 @@ pub(crate) fn install_cssom(
         BoaValue::from(decl_proto.clone()),
         ctx,
     );
-    protos.insert("CSSStyleDeclaration", decl_proto);
+    protos.insert("CSSStyleDeclaration", decl_proto.clone());
+    // M242: CSSStyleProperties : CSSStyleDeclaration —
+    // getComputedStyle's live readonly declaration chains
+    // here, so `instanceof CSSStyleDeclaration` holds.
+    let props_proto =
+        JsObject::from_proto_and_data(Some(decl_proto), ());
+    set_to_string_tag(&props_proto, "CSSStyleProperties", ctx);
+    store_in_refs(
+        state,
+        "__css_style_properties_proto",
+        BoaValue::from(props_proto.clone()),
+        ctx,
+    );
+    store_in_refs(
+        state,
+        "__cssom_proto_CSSStyleProperties",
+        BoaValue::from(props_proto.clone()),
+        ctx,
+    );
+    protos.insert("CSSStyleProperties", props_proto);
 
     install_style_sheet_members(&protos["StyleSheet"], ctx, state).map_err(|e| boa_error_to_js(&e, None))?;
     install_css_style_sheet_members(&protos["CSSStyleSheet"], ctx, state).map_err(|e| boa_error_to_js(&e, None))?;
@@ -2439,6 +2460,7 @@ pub(crate) fn install_cssom(
         "CSSRuleList",
         "MediaList",
         "CSSStyleDeclaration",
+        "CSSStyleProperties",
     ] {
         let ctor = build_abstract_constructor(ctx, state, name, &protos[name])?;
         let _ = global.set(JsString::from(name), ctor, false, ctx);

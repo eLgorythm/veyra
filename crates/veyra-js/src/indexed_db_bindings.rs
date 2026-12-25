@@ -59,10 +59,11 @@ use boa_engine::JsData;
 use boa_gc::{custom_trace, Finalize, Trace};
 
 use crate::bindings::{
-    arg_string, call_stored_callback_thrown, construct_dom_exception, define_accessor, define_data,
-    get_from_refs, js_bool, js_str, native_fn, next_ref_id, promise_resolve, refs_object,
-    set_method, store_in_refs, this_event_state, throw_dom_exception, type_error, wrap_event,
-    EventState,
+    arg_string, build_abstract_constructor, call_stored_callback_thrown, construct_dom_exception,
+    define_accessor, define_data, get_from_refs, js_bool, js_str, make_native, native_fn,
+    next_ref_id, parse_event_init, promise_resolve, refs_object, set_method, store_in_refs,
+    this_event_state, this_is_constructed, throw_dom_exception, type_error, wrap_event,
+    wrap_event_with_proto, EventState,
 };
 use crate::indexed_db::{
     value_to_key, IdbIndex, IdbKey, IdbKeyRange, IdbOpError, IdbOrigin, IdbValue, KeyPath,
@@ -1442,7 +1443,33 @@ fn idb_event_object(
         borrowed.is_trusted = true;
         borrowed.composed_path_target = Some(target.clone());
     }
-    let event_obj = wrap_event(event_state.clone(), ctx, state);
+    // M242: versionchange + upgradeneeded events are
+    // IDBVersionChangeEvent instances (spec); blocked and
+    // the rest stay plain Event.
+    let event_obj = if matches!(event_type, "versionchange" | "upgradeneeded") {
+        match get_from_refs(state, "__idb_version_change_proto", ctx)
+            .and_then(|v| v.as_object())
+        {
+            Some(proto) => {
+                let obj = wrap_event_with_proto(event_state.clone(), &proto, ctx);
+                for (name, value) in extra {
+                    let _ = define_data(
+                        &obj,
+                        &format!("__{name}"),
+                        value.clone(),
+                        true,
+                        false,
+                        true,
+                        ctx,
+                    );
+                }
+                obj
+            }
+            None => wrap_event(event_state.clone(), ctx, state),
+        }
+    } else {
+        wrap_event(event_state.clone(), ctx, state)
+    };
     let _ = define_data(&event_obj, "target", target.clone(), true, true, true, ctx);
     let _ = define_data(
         &event_obj,
@@ -1485,6 +1512,7 @@ fn new_idb_request(
     upgrade: Option<(u64, u64, Rc<RefCell<IdbTxState>>)>,
     cursor_held: bool,
     source_key: Option<String>,
+    open_request: bool,
 ) -> Result<(JsObject, Rc<RefCell<IdbRequestState>>), BoaError> {
     let id = next_ref_id(state);
     let req_state = Rc::new(RefCell::new(IdbRequestState {
@@ -1503,7 +1531,16 @@ fn new_idb_request(
         cursor_held,
         source_key,
     }));
-    let proto = idb_proto(state, "__idb_request_proto", ctx)?;
+    // M242: open/delete requests are IDBOpenDBRequest.
+    let proto = idb_proto(
+        state,
+        if open_request {
+            "__idb_open_request_proto"
+        } else {
+            "__idb_request_proto"
+        },
+        ctx,
+    )?;
     let obj = ObjectInitializer::with_native_data_and_proto(
         IdbRequestData {
             state: req_state.clone(),
@@ -1610,7 +1647,17 @@ fn new_idb_cursor_object(
     state: &Rc<RefCell<HostState>>,
     cursor_state: Rc<RefCell<IdbCursorState>>,
 ) -> Result<JsObject, BoaError> {
-    let proto = idb_proto(state, "__idb_cursor_proto", ctx)?;
+    // M242: openCursor → IDBCursorWithValue, openKeyCursor
+    // → IDBCursor.
+    let proto = idb_proto(
+        state,
+        if cursor_state.borrow().key_only {
+            "__idb_cursor_proto"
+        } else {
+            "__idb_cursor_with_value_proto"
+        },
+        ctx,
+    )?;
     let obj = ObjectInitializer::with_native_data_and_proto(
         IdbCursorData {
             state: cursor_state,
@@ -2535,8 +2582,9 @@ fn bubble_idb_event_to_db(
 fn build_idb_factory(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
+    parent: &JsObject,
 ) -> Result<JsObject, JsError> {
-    let factory = ObjectInitializer::new(ctx).build();
+    let factory = JsObject::from_proto_and_data(Some(parent.clone()), ());
     set_method(&factory, ctx, state, "open", 2, move |_this, args, state, ctx| {
         idb_open(args, state, ctx)
     });
@@ -2632,6 +2680,7 @@ fn idb_open(
         None,
         false,
         None,
+        true,
     )?;
     let req_id = req_state.borrow().id;
     let db_obj = new_idb_db_object(ctx, state, &name, req_id)?;
@@ -2718,6 +2767,7 @@ fn idb_delete_database(
         None,
         false,
         None,
+        true,
     )?;
     let req_id = req_state.borrow().id;
     // M231: with other established connections open (or a
@@ -2761,8 +2811,11 @@ fn idb_delete_database(
 fn build_idb_request_proto(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
+    parent: &JsObject,
 ) -> Result<JsObject, JsError> {
-    let proto = ObjectInitializer::new(ctx).build();
+    // M242: IDBRequest/IDBDatabase/IDBTransaction :
+    // EventTarget.
+    let proto = JsObject::from_proto_and_data(Some(parent.clone()), ());
 
     let get = native_fn(ctx, "get result", 0, state, |this, _args, state, ctx| {
         let req = this_request(this)?;
@@ -2945,8 +2998,11 @@ fn upgrade_tx_for(
 fn build_idb_db_proto(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
+    parent: &JsObject,
 ) -> Result<JsObject, JsError> {
-    let proto = ObjectInitializer::new(ctx).build();
+    // M242: IDBRequest/IDBDatabase/IDBTransaction :
+    // EventTarget.
+    let proto = JsObject::from_proto_and_data(Some(parent.clone()), ());
 
     let get = native_fn(ctx, "get name", 0, state, |this, _args, _state, _ctx| {
         let db = this_db(this)?;
@@ -3287,8 +3343,11 @@ fn build_idb_db_proto(
 fn build_idb_tx_proto(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
+    parent: &JsObject,
 ) -> Result<JsObject, JsError> {
-    let proto = ObjectInitializer::new(ctx).build();
+    // M242: IDBRequest/IDBDatabase/IDBTransaction :
+    // EventTarget.
+    let proto = JsObject::from_proto_and_data(Some(parent.clone()), ());
 
     let get = native_fn(ctx, "get db", 0, state, |this, _args, state, ctx| {
         let tx = this_tx(this)?;
@@ -3540,6 +3599,7 @@ fn store_request(
         None,
         false,
         source_key,
+        false,
     )?;
     let req_id = req_state.borrow().id;
     schedule_idb_completion(ctx, state, req_id);
@@ -3970,11 +4030,15 @@ fn build_idb_store_proto(
         Ok(BoaValue::from(req_obj))
     });
 
+    // M242: openKeyCursor existed only on IDBIndex; the
+    // store surface gets it too (key-only cursor →
+    // IDBCursor, not IDBCursorWithValue).
+    for (method, key_only) in [("openCursor", false), ("openKeyCursor", true)] {
     set_method(
         &proto,
         ctx,
         state,
-        "openCursor",
+        method,
         2,
         move |this, args, state, ctx| {
             let store_data = this_store(this)?;
@@ -4016,11 +4080,12 @@ fn build_idb_store_proto(
                 None,
                 entries,
                 direction,
-                false,
+                key_only,
             )?;
             Ok(BoaValue::from(req_obj))
         },
     );
+    }
 
     set_method(
         &proto,
@@ -4261,6 +4326,7 @@ fn new_cursor_request(
         None,
         true,
         None,
+        false,
     )?;
     let req_id = req_state.borrow().id;
     let mut cursor_state = IdbCursorState {
@@ -4841,14 +4907,31 @@ fn build_idb_keyrange_proto(
         Ok(BoaValue::from(range.upper.map(|(_, open)| open).unwrap_or(false)))
     });
     define_accessor(&proto, "upperOpen", Some(get), None, ctx)?;
+    // M242: IDBKeyRange.prototype.includes(key).
+    set_method(&proto, ctx, state, "includes", 1, |this, args, _state, ctx| {
+        let range = this_range(this)?;
+        let Some(key_arg) = args.first() else {
+            return Err(named_error(ctx, "TypeError", "includes requires a key"));
+        };
+        let key = boa_to_idb_key(key_arg, ctx)?;
+        Ok(BoaValue::from(range.contains(&key)))
+    });
     Ok(proto)
 }
 
 fn build_idb_keyrange_ctor(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
+    proto: &JsObject,
 ) -> Result<JsObject, JsError> {
-    let ctor = ObjectInitializer::new(ctx).build();
+    // M242: a real interface object (function, illegal
+    // constructor) carrying the statics — was a plain
+    // object, so `typeof IDBKeyRange` read "object" and
+    // instances had no constructor chain.
+    let ctor_fn = build_abstract_constructor(ctx, state, "IDBKeyRange", proto)?;
+    let ctor = BoaValue::from(ctor_fn)
+        .as_object()
+        .expect("interface object is an object");
     set_method(&ctor, ctx, state, "only", 1, move |_this, args, _state, ctx| {
         let Some(key_arg) = args.first() else {
             return Err(named_error(ctx, "TypeError", "only requires a key"));
@@ -4931,22 +5014,158 @@ pub(crate) fn install_indexed_db(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
 ) -> Result<(), JsError> {
-    let factory = build_idb_factory(ctx, state)?;
-    store_in_refs(state, "__idb_factory", BoaValue::from(factory), ctx);
-    for (key, proto) in [
-        ("__idb_request_proto", build_idb_request_proto(ctx, state)?),
-        ("__idb_db_proto", build_idb_db_proto(ctx, state)?),
-        ("__idb_tx_proto", build_idb_tx_proto(ctx, state)?),
-        ("__idb_store_proto", build_idb_store_proto(ctx, state)?),
-        ("__idb_index_proto", build_idb_index_proto(ctx, state)?),
-        ("__idb_cursor_proto", build_idb_cursor_proto(ctx, state)?),
-        ("__idb_keyrange_proto", build_idb_keyrange_proto(ctx, state)?),
+    // M242: registry chains — request/database/transaction
+    // : EventTarget, open request : request, cursor with
+    // value : cursor, version-change event : Event; every
+    // IDB* interface object lands on the global (illegal
+    // constructors, IDBKeyRange statics, the one
+    // constructible IDBVersionChangeEvent).
+    let event_target_proto =
+        crate::navigator_window_bindings::event_target_proto(ctx, state)?;
+    let request_proto = build_idb_request_proto(ctx, state, &event_target_proto)?;
+    let open_request_proto =
+        JsObject::from_proto_and_data(Some(request_proto.clone()), ());
+    let db_proto = build_idb_db_proto(ctx, state, &event_target_proto)?;
+    let tx_proto = build_idb_tx_proto(ctx, state, &event_target_proto)?;
+    let store_proto = build_idb_store_proto(ctx, state)?;
+    let index_proto = build_idb_index_proto(ctx, state)?;
+    let cursor_proto = build_idb_cursor_proto(ctx, state)?;
+    let cursor_with_value_proto =
+        JsObject::from_proto_and_data(Some(cursor_proto.clone()), ());
+    let keyrange_proto = build_idb_keyrange_proto(ctx, state)?;
+    let factory_proto = ObjectInitializer::new(ctx).build();
+    let event_proto = get_from_refs(state, "__event_proto", ctx)
+        .and_then(|v| v.as_object())
+        .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
+    let version_change_proto =
+        JsObject::from_proto_and_data(Some(event_proto), ());
+    for (prop, key, default_null) in [
+        ("oldVersion", "__oldVersion", false),
+        ("newVersion", "__newVersion", true),
     ] {
-        store_in_refs(state, key, BoaValue::from(proto), ctx);
+        let get = native_fn(
+            ctx,
+            &format!("get {prop}"),
+            0,
+            state,
+            move |this, _args, _state, ctx| {
+                let Some(obj) = this.as_object() else {
+                    return Err(type_error(
+                        "getter called on a non-IDBVersionChangeEvent object",
+                    ));
+                };
+                // Brand: only objects carrying the hidden
+                // version slots (ctor/dispatch minted).
+                match obj.get(JsString::from(key), ctx) {
+                    Ok(v) if !v.is_undefined() => Ok(v),
+                    _ if default_null => Ok(BoaValue::null()),
+                    _ => Ok(BoaValue::from(0.0)),
+                }
+            },
+        );
+        define_accessor(&version_change_proto, prop, Some(get), None, ctx)?;
     }
-    let keyrange = build_idb_keyrange_ctor(ctx, state)?;
+    for (key, proto) in [
+        ("__idb_request_proto", &request_proto),
+        ("__idb_open_request_proto", &open_request_proto),
+        ("__idb_db_proto", &db_proto),
+        ("__idb_tx_proto", &tx_proto),
+        ("__idb_store_proto", &store_proto),
+        ("__idb_index_proto", &index_proto),
+        ("__idb_cursor_proto", &cursor_proto),
+        ("__idb_cursor_with_value_proto", &cursor_with_value_proto),
+        ("__idb_keyrange_proto", &keyrange_proto),
+        ("__idb_factory_proto", &factory_proto),
+        ("__idb_version_change_proto", &version_change_proto),
+    ] {
+        store_in_refs(state, key, BoaValue::from(proto.clone()), ctx);
+    }
+    let factory = build_idb_factory(ctx, state, &factory_proto)?;
+    store_in_refs(state, "__idb_factory", BoaValue::from(factory), ctx);
+    // Illegal-constructor interface objects.
+    for (name, proto) in [
+        ("IDBFactory", &factory_proto),
+        ("IDBRequest", &request_proto),
+        ("IDBOpenDBRequest", &open_request_proto),
+        ("IDBDatabase", &db_proto),
+        ("IDBTransaction", &tx_proto),
+        ("IDBObjectStore", &store_proto),
+        ("IDBIndex", &index_proto),
+        ("IDBCursor", &cursor_proto),
+        ("IDBCursorWithValue", &cursor_with_value_proto),
+    ] {
+        let ctor = build_abstract_constructor(ctx, state, name, proto)?;
+        crate::interface_registry::define_interface_global(
+            ctx,
+            name,
+            BoaValue::from(ctor),
+        )?;
+    }
+    let keyrange = build_idb_keyrange_ctor(ctx, state, &keyrange_proto)?;
+    crate::interface_registry::define_interface_global(
+        ctx,
+        "IDBKeyRange",
+        BoaValue::from(keyrange),
+    )?;
+    // IDBVersionChangeEvent: the one constructible IDB
+    // interface. Init dict {oldVersion = 0, newVersion =
+    // null} over EventInit.
+    let native = make_native(state, |this, args, state, ctx| {
+        if !this_is_constructed(this) {
+            return Err(type_error(
+                "Failed to construct 'IDBVersionChangeEvent': Please use the 'new' operator.",
+            ));
+        }
+        if args.is_empty() {
+            return Err(type_error(
+                "IDBVersionChangeEvent constructor requires a type argument",
+            ));
+        }
+        let event_type = arg_string(args, 0, ctx)?;
+        let (bubbles, cancelable, composed) = parse_event_init(args.get(1), ctx);
+        let (mut old_version, mut new_version) = (BoaValue::from(0.0), BoaValue::null());
+        if let Some(init) = args.get(1).and_then(|v| v.as_object()) {
+            if let Ok(v) = init.get(js_string!("oldVersion"), ctx) {
+                if !v.is_undefined() {
+                    old_version = v;
+                }
+            }
+            if let Ok(v) = init.get(js_string!("newVersion"), ctx) {
+                if !v.is_undefined() {
+                    new_version = v;
+                }
+            }
+        }
+        let proto = get_from_refs(state, "__idb_version_change_proto", ctx)
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| type_error("IDBVersionChangeEvent prototype not installed"))?;
+        let event_state = Rc::new(RefCell::new(EventState::new(
+            event_type, bubbles, cancelable, composed,
+        )));
+        let obj = wrap_event_with_proto(event_state, &proto, ctx);
+        let _ = define_data(&obj, "__oldVersion", old_version, true, false, true, ctx);
+        let _ = define_data(&obj, "__newVersion", new_version, true, false, true, ctx);
+        Ok(BoaValue::from(obj))
+    });
+    let ctor = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), native)
+        .name("IDBVersionChangeEvent")
+        .length(1)
+        .constructor(true)
+        .build();
+    if let Some(ctor_obj) = BoaValue::from(ctor.clone()).as_object() {
+        crate::interface_registry::wire_interface(
+            ctx,
+            "IDBVersionChangeEvent",
+            &version_change_proto,
+            &ctor_obj,
+        )?;
+    }
+    crate::interface_registry::define_interface_global(
+        ctx,
+        "IDBVersionChangeEvent",
+        BoaValue::from(ctor),
+    )?;
     let global = ctx.global_object();
-    define_data(&global, "IDBKeyRange", BoaValue::from(keyrange), true, false, true, ctx)?;
     let get = native_fn(ctx, "get indexedDB", 0, state, |_this, _args, state, ctx| {
         idb_factory(state, ctx)
     });

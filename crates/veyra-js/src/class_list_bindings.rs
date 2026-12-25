@@ -350,17 +350,13 @@ pub(crate) fn element_token_list(
     Ok(BoaValue::from(proxy))
 }
 
-/// Build one classList proxy: the shared (empty) proto from
-/// `__veyra_refs`, a target carrying the trap data + the
-/// methods and two accessors as own properties (each closing
-/// over this element's node), and the six traps.
-fn build_class_list_proxy(
+/// The shared DOMTokenList prototype (M242: also the
+/// `DOMTokenList.prototype` interface object target).
+pub(crate) fn token_list_proto(
     state: &Rc<RefCell<HostState>>,
-    node: &NodeRef,
     ctx: &mut Context,
-    attr: &'static str,
-) -> Result<JsObject, BoaError> {
-    let proto = match get_from_refs(state, "__element_class_list_proto", ctx)
+) -> JsObject {
+    match get_from_refs(state, "__element_class_list_proto", ctx)
         .and_then(|v| v.as_object())
     {
         Some(p) => p,
@@ -376,7 +372,20 @@ fn build_class_list_proxy(
             );
             p
         }
-    };
+    }
+}
+
+/// Build one classList proxy: the shared (empty) proto from
+/// `__veyra_refs`, a target carrying the trap data + the
+/// methods and two accessors as own properties (each closing
+/// over this element's node), and the six traps.
+fn build_class_list_proxy(
+    state: &Rc<RefCell<HostState>>,
+    node: &NodeRef,
+    ctx: &mut Context,
+    attr: &'static str,
+) -> Result<JsObject, BoaError> {
+    let proto = token_list_proto(state, ctx);
     let target = ObjectInitializer::with_native_data_and_proto(
         ClassListTrapData {
             state: state.clone(),

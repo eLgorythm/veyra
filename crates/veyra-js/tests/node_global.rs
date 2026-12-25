@@ -88,9 +88,23 @@ fn node_typeof_name() {
 #[test]
 fn node_prototype_identity() {
     let mut rt = new_rt();
+    // M242: text nodes chain Text → CharacterData → Node
+    // → EventTarget (was directly Node.prototype).
     assert!(eval_bool(
         &mut rt,
-        "Object.getPrototypeOf(document.createTextNode('x')) === Node.prototype"
+        "Object.getPrototypeOf(document.createTextNode('x')) === Text.prototype"
+    ));
+    assert!(eval_bool(
+        &mut rt,
+        "Object.getPrototypeOf(Text.prototype) === CharacterData.prototype"
+    ));
+    assert!(eval_bool(
+        &mut rt,
+        "Object.getPrototypeOf(Node.prototype) === EventTarget.prototype"
+    ));
+    assert!(eval_bool(
+        &mut rt,
+        "document.createElement('div') instanceof EventTarget"
     ));
     assert!(eval_bool(
         &mut rt,

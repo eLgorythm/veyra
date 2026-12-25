@@ -104,12 +104,12 @@ const t = (x) => Object.prototype.toString.call(x);
     && t(localStorage) === '[object Storage]'
     && t(IDBKeyRange.only(1)) === '[object IDBKeyRange]';
 }
-// 5 tag descriptor + honest text-node pin
+// 5 tag descriptor + text-node tag (M242: [object Text])
 {
   const desc = Object.getOwnPropertyDescriptor(HTMLDivElement.prototype, Symbol.toStringTag);
   out.tagDescriptor = !!desc && desc.value === 'HTMLDivElement'
     && desc.writable === false && desc.enumerable === false && desc.configurable === true
-    && t(document.createTextNode('x')) === '[object Node]';
+    && t(document.createTextNode('x')) === '[object Text]';
 }
 // 6 unhandledrejection basic
 {

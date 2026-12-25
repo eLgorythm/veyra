@@ -102,19 +102,19 @@ try {
   eq(await page.evaluate(() => typeof Document), 'function', '1 typeof Document');
   eq(await page.evaluate(() => document instanceof Document), true, '1 document instanceof Document');
   eq(await page.evaluate(() => document instanceof Node), true, '1 document instanceof Node');
-  eq(await page.evaluate(() => document.constructor === Document), true, '1 document.constructor');
+  eq(await page.evaluate(() => document.constructor === HTMLDocument), true, '1 document.constructor');
   eq(await page.evaluate(() => Document.prototype.constructor === Document), true, '1 Document.prototype.constructor');
   eq(
     await page.evaluate(() => {
       try {
-        new Document();
+        new HTMLDocument();
         return 'no-throw';
       } catch (e) {
         return e.constructor.name + ':' + e.message;
       }
     }),
     'TypeError:Illegal constructor',
-    '1 new Document() throws',
+    '1 new HTMLDocument() throws (Document constructible M242)',
   );
 
   // 2. DOMRect: instanceof + numbers from the live layout,

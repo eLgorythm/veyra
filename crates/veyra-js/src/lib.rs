@@ -52,6 +52,14 @@
 
 #[cfg(feature = "js")]
 mod bindings;
+/// M242: declarative per-realm interface registry (name →
+/// parent → constructibility) driving interface/prototype
+/// wiring for the DOM/CSSOM/IDB families.
+#[cfg(feature = "js")]
+mod interface_registry;
+/// M242: real Attr + live NamedNodeMap.
+#[cfg(feature = "js")]
+mod attr_bindings;
 /// CORS Tier 1 (M138): safelist predicates, the §4.10 CORS
 /// check, preflight build/validate, the §4.9 preflight cache,
 /// and response-header filtering — pure functions + one cache

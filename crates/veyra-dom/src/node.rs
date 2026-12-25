@@ -305,6 +305,11 @@ pub struct Node {
     /// type-erased). Cascade order: after this root's own
     /// style/link sheets.
     pub adopted_sheets: Option<Rc<dyn std::any::Any>>,
+    /// M242: a Document node whose primary interface is
+    /// HTMLDocument (parsed/main document) vs plain Document
+    /// (`new Document()`, XHR responseXML). Only meaningful
+    /// for `NodeKind::Document`.
+    pub html_document: bool,
 }
 
 impl fmt::Debug for Node {
@@ -331,10 +336,21 @@ impl Node {
             dialog_top_seq: 0,
             sheet_state: None,
             adopted_sheets: None,
+            html_document: false,
         }))
     }
 
+    /// A parsed/main document: primary interface
+    /// HTMLDocument (M242).
     pub fn document() -> NodeRef {
+        let node = Self::new(NodeKind::Document);
+        node.borrow_mut().html_document = true;
+        node
+    }
+
+    /// A plain Document (`new Document()`, XHR responseXML):
+    /// primary interface Document, not HTMLDocument (M242).
+    pub fn plain_document() -> NodeRef {
         Self::new(NodeKind::Document)
     }
 
@@ -972,6 +988,7 @@ pub fn clone_node(node: &NodeRef, deep: bool) -> NodeRef {
         other => other.clone(),
     };
     let cloned = Node::new(kind);
+    cloned.borrow_mut().html_document = borrowed.html_document;
     if deep {
         drop(borrowed);
         for child in node.borrow().children.iter() {
