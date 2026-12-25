@@ -1609,6 +1609,53 @@ pub(crate) fn call_listener_callback(
 // DOM wrappers
 // ---------------------------------------------------------------------------
 
+/// M243: is this node's tree rooted in an HTML document?
+/// Drives the tagName/nodeName ASCII-uppercase rule (DOM:
+/// uppercase iff HTML namespace AND node document is an
+/// HTML document — an XHTML DOMParser document keeps the
+/// qualified name's case). A detached subtree (root is not
+/// a Document) keeps the pre-M243 uppercase behavior:
+/// nodes minted by the main document stay HTML-shaped.
+pub(crate) fn in_html_document(node: &NodeRef) -> bool {
+    let root = root_of(node, true);
+    let borrowed = root.borrow();
+    match borrowed.kind {
+        NodeKind::Document => borrowed.html_document,
+        _ => true,
+    }
+}
+
+/// M243: is this document root a browsing-context document
+/// (the realm's main document or a registered frame
+/// document)? DOMParser / `new Document()` / responseXML
+/// documents are not: their `defaultView` and `location`
+/// are null (spec), never the window.
+pub(crate) fn is_browsing_document(state: &Rc<RefCell<HostState>>, root: &NodeRef) -> bool {
+    let shared = state.borrow().shared.clone();
+    if Rc::ptr_eq(&shared.borrow().document_root, root) {
+        return true;
+    }
+    let registry = shared.borrow().frames.clone();
+    if let Some(registry) = registry {
+        let registry = registry.borrow();
+        if registry
+            .top_doc_root
+            .as_ref()
+            .is_some_and(|top| Rc::ptr_eq(top, root))
+        {
+            return true;
+        }
+        if registry
+            .frames
+            .values()
+            .any(|entry| Rc::ptr_eq(&entry.doc_root, root))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn prototype_for(node: &NodeRef, ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> JsObject {
     // One borrow for the kind + tag + namespace: a second
     // `node.borrow()` inside the match would panic (already borrowed).
@@ -1627,6 +1674,10 @@ fn prototype_for(node: &NodeRef, ctx: &mut Context, state: &Rc<RefCell<HostState
             }
             NodeKind::Text(_) => "__text_proto".to_string(),
             NodeKind::Comment(_) => "__comment_proto".to_string(),
+            NodeKind::CdataSection(_) => "__cdata_section_proto".to_string(),
+            NodeKind::ProcessingInstruction { .. } => {
+                "__processing_instruction_proto".to_string()
+            }
             NodeKind::DocumentType { .. } => "__document_type_proto".to_string(),
             NodeKind::DocumentFragment => "__document_fragment_proto".to_string(),
             NodeKind::ShadowRoot { .. } => "__shadow_root_proto".to_string(),
@@ -1904,7 +1955,10 @@ fn set_text_content(
     }
     // M236: character-data textContent sets the data itself
     // (spec) through the replace-data path.
-    if matches!(node.borrow().kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
+    if matches!(node.borrow().kind, NodeKind::Text(_)
+            | NodeKind::Comment(_)
+            | NodeKind::CdataSection(_)
+            | NodeKind::ProcessingInstruction { .. }) {
         set_character_data(node, value, state, ctx);
         return;
     }
@@ -1995,7 +2049,10 @@ fn set_character_data(
     ctx: &mut Context,
 ) {
     let old = match &node.borrow().kind {
-        NodeKind::Text(data) | NodeKind::Comment(data) => Some(data.clone()),
+        NodeKind::Text(data)
+            | NodeKind::Comment(data)
+            | NodeKind::CdataSection(data)
+            | NodeKind::ProcessingInstruction { data, .. } => Some(data.clone()),
         _ => None,
     };
     let Some(old) = old else {
@@ -2009,7 +2066,10 @@ fn set_character_data(
             veyra_dom::live_range::utf16_len(&old),
             veyra_dom::live_range::utf16_len(value),
         );
-        if let NodeKind::Text(data) | NodeKind::Comment(data) = &mut node.borrow_mut().kind {
+        if let NodeKind::Text(data)
+            | NodeKind::Comment(data)
+            | NodeKind::CdataSection(data)
+            | NodeKind::ProcessingInstruction { data, .. } = &mut node.borrow_mut().kind {
             *data = value.to_string();
         }
         mark_mutated(state);
@@ -2038,7 +2098,10 @@ fn replace_data_range(
     ctx: &mut Context,
 ) -> Result<(), BoaError> {
     let old = match &node.borrow().kind {
-        NodeKind::Text(d) | NodeKind::Comment(d) => d.clone(),
+        NodeKind::Text(d)
+            | NodeKind::Comment(d)
+            | NodeKind::CdataSection(d)
+            | NodeKind::ProcessingInstruction { data: d, .. } => d.clone(),
         _ => return Err(type_error("CharacterData method on a non-character-data node")),
     };
     let len = veyra_dom::live_range::utf16_len(&old);
@@ -2058,7 +2121,10 @@ fn replace_data_range(
         count,
         veyra_dom::live_range::utf16_len(data),
     );
-    if let NodeKind::Text(d) | NodeKind::Comment(d) = &mut node.borrow_mut().kind {
+    if let NodeKind::Text(d)
+            | NodeKind::Comment(d)
+            | NodeKind::CdataSection(d)
+            | NodeKind::ProcessingInstruction { data: d, .. } = &mut node.borrow_mut().kind {
         *d = new_value;
     }
     mark_mutated(state);
@@ -2732,6 +2798,8 @@ fn build_node_proto(
             NodeKind::DocumentType { .. } => 10,
             NodeKind::Element(_) => 1,
             NodeKind::Text(_) => 3,
+            NodeKind::CdataSection(_) => 4,
+            NodeKind::ProcessingInstruction { .. } => 7,
             NodeKind::Comment(_) => 8,
             NodeKind::DocumentFragment | NodeKind::ShadowRoot { .. } => 11,
         };
@@ -2749,13 +2817,20 @@ fn build_node_proto(
             // namespace; foreign elements keep the stored form.
             NodeKind::Element(_) => {
                 let tag = borrowed.tag_name().unwrap_or("");
-                if borrowed.namespace() == Some(Namespace::Html) {
+                // M243: uppercase iff HTML namespace AND the
+                // node document is an HTML document (XHTML
+                // DOMParser documents keep qualified case).
+                if borrowed.namespace() == Some(Namespace::Html)
+                    && in_html_document(&node)
+                {
                     tag.to_ascii_uppercase()
                 } else {
                     tag.to_string()
                 }
             }
             NodeKind::Text(_) => "#text".to_string(),
+            NodeKind::CdataSection(_) => "#cdata-section".to_string(),
+            NodeKind::ProcessingInstruction { target, .. } => target.clone(),
             NodeKind::Comment(_) => "#comment".to_string(),
             NodeKind::DocumentFragment | NodeKind::ShadowRoot { .. } => {
                 "#document-fragment".to_string()
@@ -3011,7 +3086,10 @@ fn build_node_proto(
         // tail-position match does not live long enough here.
         let borrowed = node.borrow();
         match &borrowed.kind {
-            NodeKind::Text(data) | NodeKind::Comment(data) => Ok(js_str(data)),
+            NodeKind::Text(data)
+            | NodeKind::Comment(data)
+            | NodeKind::CdataSection(data)
+            | NodeKind::ProcessingInstruction { data, .. } => Ok(js_str(data)),
             _ => Ok(BoaValue::undefined()),
         }
     });
@@ -3020,7 +3098,10 @@ fn build_node_proto(
         let value = arg_string(args, 0, ctx)?;
         if !matches!(
             node.borrow().kind,
-            NodeKind::Text(_) | NodeKind::Comment(_)
+            NodeKind::Text(_)
+            | NodeKind::Comment(_)
+            | NodeKind::CdataSection(_)
+            | NodeKind::ProcessingInstruction { .. }
         ) {
             return Ok(BoaValue::undefined());
         }
@@ -3037,7 +3118,10 @@ fn build_node_proto(
         let node = this_node(this)?;
         let borrowed = node.borrow();
         match &borrowed.kind {
-            NodeKind::Text(data) | NodeKind::Comment(data) => Ok(js_str(data)),
+            NodeKind::Text(data)
+            | NodeKind::Comment(data)
+            | NodeKind::CdataSection(data)
+            | NodeKind::ProcessingInstruction { data, .. } => Ok(js_str(data)),
             _ => Ok(BoaValue::null()),
         }
     });
@@ -3058,7 +3142,10 @@ fn build_node_proto(
         let node = this_node(this)?;
         let borrowed = node.borrow();
         match &borrowed.kind {
-            NodeKind::Text(data) | NodeKind::Comment(data) => {
+            NodeKind::Text(data)
+            | NodeKind::Comment(data)
+            | NodeKind::CdataSection(data)
+            | NodeKind::ProcessingInstruction { data, .. } => {
                 Ok(BoaValue::from(veyra_dom::live_range::utf16_len(data) as f64))
             }
             _ => Ok(BoaValue::undefined()),
@@ -3068,7 +3155,10 @@ fn build_node_proto(
     set_method(&proto, ctx, state, "substringData", 2, |this, args, _state, ctx| {
         let node = this_node(this)?;
         let data = match &node.borrow().kind {
-            NodeKind::Text(d) | NodeKind::Comment(d) => d.clone(),
+            NodeKind::Text(d)
+            | NodeKind::Comment(d)
+            | NodeKind::CdataSection(d)
+            | NodeKind::ProcessingInstruction { data: d, .. } => d.clone(),
             _ => return Err(type_error("substringData on a non-character-data node")),
         };
         let offset = char_data_arg_offset(args, 0);
@@ -3086,7 +3176,10 @@ fn build_node_proto(
         let node = this_node(this)?;
         let data = arg_string(args, 0, ctx)?;
         let len = match &node.borrow().kind {
-            NodeKind::Text(d) | NodeKind::Comment(d) => veyra_dom::live_range::utf16_len(d),
+            NodeKind::Text(d)
+            | NodeKind::Comment(d)
+            | NodeKind::CdataSection(d)
+            | NodeKind::ProcessingInstruction { data: d, .. } => veyra_dom::live_range::utf16_len(d),
             _ => return Err(type_error("appendData on a non-character-data node")),
         };
         replace_data_range(&node, len, 0, &data, state, ctx)?;
@@ -3334,7 +3427,15 @@ fn build_node_proto(
         if matches!(node.borrow().kind, NodeKind::Document) {
             return Ok(BoaValue::null());
         }
-        let doc = state.borrow().shared.borrow().document_root.clone();
+        // M243: a node inside a DOMParser/responseXML
+        // document reports THAT document; only a detached
+        // subtree falls back to the realm document.
+        let root = root_of(&node, true);
+        let doc = if matches!(root.borrow().kind, NodeKind::Document) {
+            root
+        } else {
+            state.borrow().shared.borrow().document_root.clone()
+        };
         Ok(BoaValue::from(wrap_node(&doc, ctx, state)))
     });
     define_accessor(&proto, "ownerDocument", Some(get), None, ctx)?;
@@ -6792,12 +6893,15 @@ fn build_element_proto(
 
     let get = native_fn(ctx, "get tagName", 0, state, |this, _args, _state, _ctx| {
         let node = this_node(this)?;
+        // M243: uppercase iff HTML namespace AND node
+        // document is an HTML document.
+        let html_doc = in_html_document(&node);
         let borrowed = node.borrow();
         // M86 §0.4: upper-cased iff the element is in the HTML
         // namespace; foreign elements keep the stored qualified
         // name (`foreignObject`, `x:rect`).
         let tag = borrowed.tag_name().unwrap_or("");
-        let tag = if borrowed.namespace() == Some(Namespace::Html) {
+        let tag = if borrowed.namespace() == Some(Namespace::Html) && html_doc {
             tag.to_ascii_uppercase()
         } else {
             tag.to_string()
@@ -7054,6 +7158,106 @@ fn build_document_proto(
         });
         define_accessor(&proto, "baseURI", Some(get), None, ctx)?;
     }
+    // M243: `document.contentType` / `characterSet` /
+    // `compatMode` / `origin` — absent before (audit M240
+    // Document batch); DOMParser makes contentType load-
+    // bearing (the requested type, stamped on the root).
+    // Defaults: HTML document text/html, plain Document
+    // application/xml (the `new Document()` spec value).
+    {
+        let get = native_fn(ctx, "get contentType", 0, state, |this, _args, _state, _ctx| {
+            let root = this_node(this)?;
+            let borrowed = root.borrow();
+            let content_type = borrowed
+                .document_content_type
+                .clone()
+                .unwrap_or_else(|| {
+                    if borrowed.html_document {
+                        "text/html".to_string()
+                    } else {
+                        "application/xml".to_string()
+                    }
+                });
+            Ok(js_str(&content_type))
+        });
+        define_accessor(&proto, "contentType", Some(get), None, ctx)?;
+        let get = native_fn(ctx, "get characterSet", 0, state, |this, _args, _state, _ctx| {
+            let _root = this_node(this)?;
+            // The engine decodes as UTF-8 (lossy) on every
+            // path; DOMParser encoding is UTF-8 by spec.
+            Ok(js_str("UTF-8"))
+        });
+        define_accessor(&proto, "characterSet", Some(get), None, ctx)?;
+        let get = native_fn(ctx, "get compatMode", 0, state, |this, _args, _state, _ctx| {
+            let root = this_node(this)?;
+            Ok(js_str(if root.borrow().quirks_mode {
+                "BackCompat"
+            } else {
+                "CSS1Compat"
+            }))
+        });
+        define_accessor(&proto, "compatMode", Some(get), None, ctx)?;
+        let get = native_fn(ctx, "get origin", 0, state, |this, _args, state, _ctx| {
+            // Inherited with the URL: a DOMParser document
+            // reports the caller's origin.
+            let root = this_node(this)?;
+            let url = crate::frame_bindings::document_url_for(state, &root);
+            let origin = match parse_url(&url) {
+                Ok(parsed)
+                    if matches!(
+                        parsed.scheme.as_str(),
+                        "http" | "https" | "ws" | "wss" | "ftp"
+                    ) && !parsed.host.is_empty() =>
+                {
+                    parsed.serialize_origin()
+                }
+                _ => "null".to_string(),
+            };
+            Ok(js_str(&origin))
+        });
+        define_accessor(&proto, "origin", Some(get), None, ctx)?;
+    }
+    // M243: `document.importNode(node, deep)` /
+    // `adoptNode(node)` — the adoption half of DOMParser
+    // (plan B): import clones into this document, adopt
+    // detaches and moves the same node. A Document or
+    // ShadowRoot argument is NotSupportedError (spec).
+    // ownerDocument follows the tree root (root walk), so
+    // an adopted-but-unappended node reports the realm
+    // document until appended — recorded remainder.
+    set_method(&proto, ctx, state, "importNode", 1, |this, args, state, ctx| {
+        let _root = this_node(this)?;
+        let node = arg_node(args, 0)?;
+        if matches!(
+            node.borrow().kind,
+            NodeKind::Document | NodeKind::ShadowRoot { .. }
+        ) {
+            return Err(throw_dom_exception(
+                ctx,
+                "NotSupportedError",
+                "importNode: node is a Document or ShadowRoot",
+            ));
+        }
+        let deep = args.get(1).map(|v| v.to_boolean()).unwrap_or(false);
+        let cloned = clone_node(&node, deep);
+        Ok(BoaValue::from(wrap_node(&cloned, ctx, state)))
+    });
+    set_method(&proto, ctx, state, "adoptNode", 1, |this, args, state, ctx| {
+        let _root = this_node(this)?;
+        let node = arg_node(args, 0)?;
+        if matches!(node.borrow().kind, NodeKind::Document) {
+            return Err(throw_dom_exception(
+                ctx,
+                "NotSupportedError",
+                "adoptNode: node is a Document",
+            ));
+        }
+        if let Some(parent) = parent_node(&node) {
+            let _ = remove_child(&parent, &node);
+            mark_mutated(state);
+        }
+        Ok(BoaValue::from(wrap_node(&node, ctx, state)))
+    });
     set_method(&proto, ctx, state, "getElementById", 1, |this, args, state, ctx| {
         let root = this_node(this)?;
         let id = arg_string(args, 0, ctx)?;
@@ -7411,7 +7615,13 @@ fn build_document_proto(
     // is stored in `__veyra_refs` as `__location` at runtime
     // setup (the M58 `__selection` pattern); a missing entry
     // is a host bug, not a page error.
-    let get = native_fn(ctx, "get location", 0, state, |_this, _args, state, ctx| {
+    let get = native_fn(ctx, "get location", 0, state, |this, _args, state, ctx| {
+        // M243: location is null without a browsing context
+        // (DOMParser documents, WPT DOMParser url tests).
+        let root = this_node(this)?;
+        if !is_browsing_document(state, &root) {
+            return Ok(BoaValue::null());
+        }
         match get_from_refs(state, "__location", ctx).and_then(|v| v.as_object()) {
             Some(obj) => Ok(BoaValue::from(obj)),
             None => Err(type_error("Location not installed")),
@@ -7525,8 +7735,16 @@ fn build_document_proto(
     // by construction. Read-only; without it, Playwright's
     // `getElementComputedStyle` returns `undefined` and the
     // whole visible-state path degrades to "assume visible".
-    let get = native_fn(ctx, "get defaultView", 0, state, |_this, _args, _state, ctx| {
-        Ok(BoaValue::from(ctx.global_object()))
+    let get = native_fn(ctx, "get defaultView", 0, state, |this, _args, state, ctx| {
+        // M243: a document without a browsing context
+        // (DOMParser, new Document(), responseXML) has a
+        // null defaultView.
+        let root = this_node(this)?;
+        if is_browsing_document(state, &root) {
+            Ok(BoaValue::from(ctx.global_object()))
+        } else {
+            Ok(BoaValue::null())
+        }
     });
     define_accessor(&proto, "defaultView", Some(get), None, ctx)?;
 
@@ -11703,7 +11921,8 @@ pub(crate) fn install_to_string_tags(
 ) {
     const CTORS: &[&str] = &[
         "Node", "Document", "HTMLDocument", "CharacterData",
-        "Text", "Comment", "Attr", "DocumentType",
+        "Text", "Comment", "CDATASection", "ProcessingInstruction",
+        "Attr", "DocumentType", "DOMParser",
         "DOMTokenList", "NamedNodeMap",
         "DocumentFragment", "ShadowRoot",
         "Element", "HTMLElement", "SVGElement", "HTMLUnknownElement",
@@ -14977,6 +15196,29 @@ pub(crate) fn install_globals(
         JsObject::from_proto_and_data(Some(character_data_proto.clone()), ());
     let comment_proto =
         JsObject::from_proto_and_data(Some(character_data_proto.clone()), ());
+    // M243: CDATASection extends Text, ProcessingInstruction
+    // extends CharacterData (registry chains); PI carries
+    // its own `target` accessor.
+    let cdata_section_proto =
+        JsObject::from_proto_and_data(Some(text_proto.clone()), ());
+    let processing_instruction_proto =
+        JsObject::from_proto_and_data(Some(character_data_proto.clone()), ());
+    {
+        let get = native_fn(ctx, "get target", 0, state, |this, _args, _state, _ctx| {
+            let node = this_node(this)?;
+            let target = match &node.borrow().kind {
+                NodeKind::ProcessingInstruction { target, .. } => Some(target.clone()),
+                _ => None,
+            };
+            match target {
+                Some(target) => Ok(js_str(&target)),
+                _ => Err(type_error(
+                    "target getter called on a non-ProcessingInstruction object",
+                )),
+            }
+        });
+        define_accessor(&processing_instruction_proto, "target", Some(get), None, ctx)?;
+    }
     let attr_proto = JsObject::from_proto_and_data(Some(node_proto.clone()), ());
     crate::attr_bindings::install_attr_members(&attr_proto, ctx, state)?;
     let document_type_proto =
@@ -14988,6 +15230,8 @@ pub(crate) fn install_globals(
         ("__character_data_proto", &character_data_proto),
         ("__text_proto", &text_proto),
         ("__comment_proto", &comment_proto),
+        ("__cdata_section_proto", &cdata_section_proto),
+        ("__processing_instruction_proto", &processing_instruction_proto),
         ("__attr_proto", &attr_proto),
         ("__document_type_proto", &document_type_proto),
         ("__html_document_proto", &html_document_proto),
@@ -15073,6 +15317,14 @@ pub(crate) fn install_globals(
         build_character_data_constructor(ctx, state, "Text", &text_proto, false)?;
     let comment_ctor =
         build_character_data_constructor(ctx, state, "Comment", &comment_proto, true)?;
+    let cdata_section_ctor =
+        build_abstract_constructor(ctx, state, "CDATASection", &cdata_section_proto)?;
+    let processing_instruction_ctor = build_abstract_constructor(
+        ctx,
+        state,
+        "ProcessingInstruction",
+        &processing_instruction_proto,
+    )?;
     let attr_ctor = build_abstract_constructor(ctx, state, "Attr", &attr_proto)?;
     let document_type_ctor =
         build_abstract_constructor(ctx, state, "DocumentType", &document_type_proto)?;
@@ -15556,6 +15808,9 @@ pub(crate) fn install_globals(
         )
         .map_err(|e| boa_error_to_js(&e, None))?;
 
+    // M243: `DOMParser` (1b) — window realm only.
+    crate::dom_parser_bindings::install_dom_parser(ctx, state)?;
+
     let mo_ctor = build_mutation_observer_constructor(ctx, state)?;
     global
         .set(js_string!("MutationObserver"), mo_ctor, false, ctx)
@@ -15772,6 +16027,8 @@ pub(crate) fn install_globals(
         ("CharacterData", character_data_ctor),
         ("Text", text_ctor),
         ("Comment", comment_ctor),
+        ("CDATASection", cdata_section_ctor),
+        ("ProcessingInstruction", processing_instruction_ctor),
         ("Attr", attr_ctor),
         ("DocumentType", document_type_ctor),
         ("HTMLDocument", html_document_ctor),

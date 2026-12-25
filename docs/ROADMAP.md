@@ -1833,3 +1833,4 @@ sendiri.
 - M240 canvas2d core completion DONE 2026-12-25 (gate READY; antrean tier-1 audit M231 bersih total).
 - M241 sisa refleksi IDL + salah-perilaku mikro + flush scroll DONE 2026-12-25 (gate READY; tier-1 #1/#2/#7-scroll audit M240).
 - M242 registry interface + rantai instanceof (1a) DONE 2026-12-25 (gate READY; tier-1 #3 + separuh #8 audit M240; DOMParser 1b parkir).
+- M243 DOMParser 1b (text/html inert + subset XML jujur + parsererror) — builder selesai, verdict parent ditunggu (tier-1 #4 audit M240).

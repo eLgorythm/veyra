@@ -60,6 +60,9 @@ mod interface_registry;
 /// M242: real Attr + live NamedNodeMap.
 #[cfg(feature = "js")]
 mod attr_bindings;
+/// M243: DOMParser (1b) over the HTML + XML-subset parsers.
+#[cfg(feature = "js")]
+mod dom_parser_bindings;
 /// CORS Tier 1 (M138): safelist predicates, the §4.10 CORS
 /// check, preflight build/validate, the §4.9 preflight cache,
 /// and response-header filtering — pure functions + one cache

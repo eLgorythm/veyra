@@ -90,6 +90,14 @@ pub(crate) const INTERFACES: &[InterfaceDef] = &[
     illegal("CharacterData", Some("Node")),
     constructible("Text", Some("CharacterData")),
     constructible("Comment", Some("CharacterData")),
+    // M243: CDATASection extends Text, ProcessingInstruction
+    // extends CharacterData; neither has a constructor
+    // operation (illegal), DOMParser/XMLSerializer are
+    // constructible with no parent interface.
+    illegal("CDATASection", Some("Text")),
+    illegal("ProcessingInstruction", Some("CharacterData")),
+    constructible("DOMParser", None),
+    constructible("XMLSerializer", None),
     illegal("Attr", Some("Node")),
     illegal("DocumentType", Some("Node")),
     constructible("Document", Some("Node")),
@@ -431,13 +439,27 @@ mod tests {
             constructibility_of("HTMLInputElement"),
             Some(Constructibility::HtmlConstructor)
         );
-        assert_eq!(constructibility_of("DOMParser"), None);
+        assert_eq!(
+            constructibility_of("DOMParser"),
+            Some(Constructibility::Constructible)
+        );
+        assert_eq!(
+            constructibility_of("CDATASection"),
+            Some(Constructibility::Illegal)
+        );
+        assert_eq!(
+            constructibility_of("ProcessingInstruction"),
+            Some(Constructibility::Illegal)
+        );
     }
 
     #[test]
     fn chains_match_idl() {
         assert_eq!(parent_of("Node"), Some("EventTarget"));
         assert_eq!(parent_of("Text"), Some("CharacterData"));
+        assert_eq!(parent_of("CDATASection"), Some("Text"));
+        assert_eq!(parent_of("ProcessingInstruction"), Some("CharacterData"));
+        assert_eq!(parent_of("DOMParser"), None);
         assert_eq!(parent_of("ShadowRoot"), Some("DocumentFragment"));
         assert_eq!(parent_of("HTMLDocument"), Some("Document"));
         assert_eq!(parent_of("CSSStyleProperties"), Some("CSSStyleDeclaration"));

@@ -115,5 +115,11 @@ fn dump_node(node: &NodeRef, depth: usize, out: &mut String) {
         NodeKind::Comment(data) => {
             out.push_str(&format!("| {indent}<!-- {data} -->\n"));
         }
+        NodeKind::CdataSection(data) => {
+            out.push_str(&format!("| {indent}<![CDATA[{data}]]>\n"));
+        }
+        NodeKind::ProcessingInstruction { target, data } => {
+            out.push_str(&format!("| {indent}<?{target} {data}?>\n"));
+        }
     }
 }

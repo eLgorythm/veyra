@@ -242,11 +242,14 @@ impl Walker<'_> {
     fn walk(&mut self, node: &NodeRef, ws: &str) {
         let borrowed = node.borrow();
         match &borrowed.kind {
-            NodeKind::Text(data) => {
+            // M243: CDATA is character data (XML documents);
+            // a processing instruction renders nothing.
+            NodeKind::Text(data) | NodeKind::CdataSection(data) => {
                 let data = data.clone();
                 drop(borrowed);
                 self.append_text(&data, ws);
             }
+            NodeKind::ProcessingInstruction { .. } => {}
             NodeKind::Element(data) => {
                 let tag = data.tag.to_ascii_lowercase();
                 let children = borrowed.children.clone();

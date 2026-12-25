@@ -99,6 +99,13 @@ fn node_json(reg: &mut DomRegistry, frames: &HashMap<usize, u64>, doc_url: &str,
             true,
         ),
         NodeKind::Text(text) => (3, "#text".to_string(), String::new(), text.clone(), false),
+        // M243: CDATA / PI nodes (DOMParser XML documents).
+        NodeKind::CdataSection(text) => {
+            (4, "#cdata-section".to_string(), String::new(), text.clone(), false)
+        }
+        NodeKind::ProcessingInstruction { target, data } => {
+            (7, target.clone(), String::new(), data.clone(), false)
+        }
         NodeKind::Comment(text) => {
             (8, "#comment".to_string(), String::new(), text.clone(), false)
         }

@@ -319,8 +319,14 @@ impl<'a> XpathNode<'a> for XNode<'a> {
             | VNodeKind::DocumentFragment
             | VNodeKind::ShadowRoot { .. } => XNodeKind::Root,
             VNodeKind::Element(_) => XNodeKind::Element,
-            VNodeKind::Text(_) => XNodeKind::Text,
-            VNodeKind::Comment(_) => XNodeKind::Comment,
+            // XPath 1.0 data model: CDATA is a text node; a
+            // processing instruction has no kind in this
+            // subset and reports as a comment (doctype
+            // precedent below).
+            VNodeKind::Text(_) | VNodeKind::CdataSection(_) => XNodeKind::Text,
+            VNodeKind::Comment(_) | VNodeKind::ProcessingInstruction { .. } => {
+                XNodeKind::Comment
+            }
             // The XPath 1.0 data model has no doctype node; a doctype
             // can only be observed as a context node, where it
             // reports as a comment (see the module docs).
@@ -410,7 +416,10 @@ impl<'a> XpathNode<'a> for XNode<'a> {
         }
         let borrowed = self.node().borrow();
         match &borrowed.kind {
-            VNodeKind::Text(data) | VNodeKind::Comment(data) => data.clone(),
+            VNodeKind::Text(data)
+            | VNodeKind::Comment(data)
+            | VNodeKind::CdataSection(data)
+            | VNodeKind::ProcessingInstruction { data, .. } => data.clone(),
             // Doctype has no string-value in the XPath data model.
             VNodeKind::DocumentType { .. } => String::new(),
             VNodeKind::Document
@@ -425,7 +434,9 @@ impl<'a> XpathNode<'a> for XNode<'a> {
                 let mut stack: Vec<XNode<'a>> = vec![self];
                 while let Some(handle) = stack.pop() {
                     match &handle.node().borrow().kind {
-                        VNodeKind::Text(data) => out.push_str(data),
+                        VNodeKind::Text(data) | VNodeKind::CdataSection(data) => {
+                            out.push_str(data)
+                        }
                         VNodeKind::Document
                         | VNodeKind::Element(_)
                         | VNodeKind::DocumentFragment

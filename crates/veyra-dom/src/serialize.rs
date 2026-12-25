@@ -1,6 +1,6 @@
 //! Serialization: `outer_html` / `inner_html` / `text_content`.
 
-use crate::node::{is_void_element, text_content, NodeKind, NodeRef};
+use crate::node::{is_void_element, text_content, Namespace, NodeKind, NodeRef};
 
 /// Maximum serialization depth; deeper subtrees are cut off rather than
 /// overflowing the stack on hostile input.
@@ -79,7 +79,12 @@ fn serialize_into(node: &NodeRef, depth: usize, out: &mut String) {
             let tag = data.tag.clone();
             let attrs = data.attributes.clone();
             let children = borrowed.children.clone();
-            let raw = is_raw_text(&tag);
+            // M243: void/raw-text rules are HTML-namespace
+            // only — an XML <link> or <script> serializes with
+            // its end tag and escaped text (XMLSerializer
+            // roundtrip of a DOMParser XML document).
+            let html_ns = data.namespace == Namespace::Html;
+            let raw = html_ns && is_raw_text(&tag);
             drop(borrowed);
             out.push('<');
             out.push_str(&tag);
@@ -91,7 +96,7 @@ fn serialize_into(node: &NodeRef, depth: usize, out: &mut String) {
                 out.push('"');
             }
             out.push('>');
-            if is_void_element(&tag) {
+            if html_ns && is_void_element(&tag) {
                 return;
             }
             for child in children {
@@ -113,6 +118,20 @@ fn serialize_into(node: &NodeRef, depth: usize, out: &mut String) {
             out.push_str("<!--");
             out.push_str(data);
             out.push_str("-->");
+        }
+        NodeKind::CdataSection(data) => {
+            out.push_str("<![CDATA[");
+            out.push_str(data);
+            out.push_str("]]>");
+        }
+        NodeKind::ProcessingInstruction { target, data } => {
+            out.push_str("<?");
+            out.push_str(target);
+            if !data.is_empty() {
+                out.push(' ');
+                out.push_str(data);
+            }
+            out.push_str("?>");
         }
     }
 }

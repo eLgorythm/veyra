@@ -231,6 +231,17 @@ pub enum NodeKind {
     Element(ElementData),
     Text(String),
     Comment(String),
+    /// `CDATASection` (M243): nodeType 4, a Text subclass in
+    /// the IDL. Only the XML parser produces it (HTML parsing
+    /// treats CDATA as bogus comment outside foreign content).
+    CdataSection(String),
+    /// `ProcessingInstruction` (M243): nodeType 7, a
+    /// CharacterData subclass; `target` is the PI name,
+    /// `data` everything after the first whitespace run.
+    ProcessingInstruction {
+        target: String,
+        data: String,
+    },
     /// `DocumentFragment` (M180): nodeType 11. Children move into
     /// the parent on append/insert (DOM "insert" algorithm).
     DocumentFragment,
@@ -257,6 +268,11 @@ impl PartialEq for NodeKind {
             (Element(a), Element(b)) => a == b,
             (Text(a), Text(b)) => a == b,
             (Comment(a), Comment(b)) => a == b,
+            (CdataSection(a), CdataSection(b)) => a == b,
+            (
+                ProcessingInstruction { target: a, data: b },
+                ProcessingInstruction { target: c, data: d },
+            ) => a == c && b == d,
             (DocumentFragment, DocumentFragment) => true,
             (
                 ShadowRoot { mode: a, host: b },
@@ -310,6 +326,17 @@ pub struct Node {
     /// (`new Document()`, XHR responseXML). Only meaningful
     /// for `NodeKind::Document`.
     pub html_document: bool,
+    /// M243: a Document node's content type (`text/html` for
+    /// the parsed/main document, the DOMParser type for a
+    /// DOMParser document, `application/xml` for
+    /// `new Document()`). `None` = derive from
+    /// `html_document`. Only meaningful for
+    /// `NodeKind::Document`.
+    pub document_content_type: Option<String>,
+    /// M243: a Document node's quirks flag (`compatMode`
+    /// BackCompat). Stamped by the HTML parser; XML and
+    /// plain documents stay false (CSS1Compat).
+    pub quirks_mode: bool,
 }
 
 impl fmt::Debug for Node {
@@ -337,6 +364,8 @@ impl Node {
             sheet_state: None,
             adopted_sheets: None,
             html_document: false,
+            document_content_type: None,
+            quirks_mode: false,
         }))
     }
 
@@ -381,6 +410,17 @@ impl Node {
         Self::new(NodeKind::Comment(data.to_string()))
     }
 
+    pub fn cdata_section(data: &str) -> NodeRef {
+        Self::new(NodeKind::CdataSection(data.to_string()))
+    }
+
+    pub fn processing_instruction(target: &str, data: &str) -> NodeRef {
+        Self::new(NodeKind::ProcessingInstruction {
+            target: target.to_string(),
+            data: data.to_string(),
+        })
+    }
+
     pub fn document_fragment() -> NodeRef {
         Self::new(NodeKind::DocumentFragment)
     }
@@ -413,6 +453,8 @@ impl Node {
             NodeKind::Element(data) => data.tag.to_ascii_uppercase(),
             NodeKind::Text(_) => "#text".to_string(),
             NodeKind::Comment(_) => "#comment".to_string(),
+            NodeKind::CdataSection(_) => "#cdata-section".to_string(),
+            NodeKind::ProcessingInstruction { target, .. } => target.clone(),
             NodeKind::DocumentFragment | NodeKind::ShadowRoot { .. } => {
                 "#document-fragment".to_string()
             }
@@ -989,6 +1031,9 @@ pub fn clone_node(node: &NodeRef, deep: bool) -> NodeRef {
     };
     let cloned = Node::new(kind);
     cloned.borrow_mut().html_document = borrowed.html_document;
+    cloned.borrow_mut().document_content_type =
+        borrowed.document_content_type.clone();
+    cloned.borrow_mut().quirks_mode = borrowed.quirks_mode;
     if deep {
         drop(borrowed);
         for child in node.borrow().children.iter() {
@@ -1026,8 +1071,10 @@ pub fn next_sibling(node: &NodeRef) -> Option<NodeRef> {
 pub fn text_content(node: &NodeRef) -> String {
     let borrowed = node.borrow();
     match &borrowed.kind {
-        NodeKind::Text(data) => data.clone(),
-        NodeKind::Comment(_) | NodeKind::DocumentType { .. } => String::new(),
+        NodeKind::Text(data) | NodeKind::CdataSection(data) => data.clone(),
+        NodeKind::Comment(_)
+        | NodeKind::ProcessingInstruction { .. }
+        | NodeKind::DocumentType { .. } => String::new(),
         NodeKind::Document
         | NodeKind::Element(_)
         | NodeKind::DocumentFragment

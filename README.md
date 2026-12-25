@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M242 (2026-12-25).**
+> **Development status: work in progress, milestone M243 (2026-12-25).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -194,6 +194,7 @@ raw protocol checks, and the JS compatibility suite.
 | M240 | 2026-12-25 | canvas2d core completion |
 | M241 | 2026-12-25 | remaining IDL reflection + micro wrong-behavior + scroll flush |
 | M242 | 2026-12-25 | interface registry + instanceof chains, live computed style/attributes |
+| M243 | 2026-12-25 | DOMParser: inert text/html + honest XML subset, parsererror documents |
 
 ## Project Structure
 

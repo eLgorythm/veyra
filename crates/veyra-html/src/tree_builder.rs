@@ -2858,6 +2858,10 @@ pub fn parse_document(input: &str) -> ParseOutput {
     if !builder.saw_doctype {
         builder.doc.quirks_mode = true;
     }
+    // M243: stamp quirks on the root node too, so the JS
+    // `compatMode` accessor (which only sees the node) is
+    // honest for the main and DOMParser documents alike.
+    builder.doc.root.borrow_mut().quirks_mode = builder.doc.quirks_mode;
     // Declarative shadow DOM (M180): post-parse transform.
     attach_declarative_shadow_roots(&builder.doc.root);
     ParseOutput {

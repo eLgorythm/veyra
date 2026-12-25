@@ -345,7 +345,10 @@ pub fn slice_utf16(s: &str, from: usize, to: usize) -> String {
 /// the DOM boundary length.
 pub fn boundary_length(node: &NodeRef) -> usize {
     match &node.borrow().kind {
-        NodeKind::Text(data) | NodeKind::Comment(data) => utf16_len(data),
+        NodeKind::Text(data) | NodeKind::Comment(data) | NodeKind::CdataSection(data) => {
+            utf16_len(data)
+        }
+        NodeKind::ProcessingInstruction { data, .. } => utf16_len(data),
         NodeKind::Element(_)
         | NodeKind::Document
         | NodeKind::DocumentFragment

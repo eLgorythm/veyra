@@ -1275,4 +1275,49 @@ mod tests {
         let v = rt.eval("window.__lib", "test").unwrap();
         assert_eq!(v, JsValue::String("lib-ok".to_string()));
     }
+
+    #[test]
+    #[cfg(feature = "js")]
+    fn dom_parser_html_xml_and_parsererror() {
+        // M243: DOMParser 1b at the binding level (the gate
+        // scripts prove the same over CDP/BiDi).
+        let document = doc("<!doctype html><body><p>main</p></body>");
+        let mut rt = BoaRuntime::new(&document).unwrap();
+        let v = rt
+            .eval(
+                r#"
+                const p = new DOMParser();
+                const html = p.parseFromString(
+                    '<script>window.__ran = 1;</script><p id="x">hi</p>',
+                    'text/html');
+                const xml = p.parseFromString(
+                    '<r xmlns:p="urn:p"><p:c><![CDATA[a<b]]></p:c></r>',
+                    'text/xml');
+                const bad = p.parseFromString('<r><a></r>', 'application/xml');
+                let enumErr = 'none';
+                try { p.parseFromString('<r/>', 'text/plain'); }
+                catch (e) { enumErr = e.name; }
+                [
+                    typeof window.__ran,
+                    html.contentType, html.querySelector('#x').textContent,
+                    html instanceof HTMLDocument, String(html.defaultView),
+                    xml.contentType, xml.documentElement.tagName,
+                    xml.documentElement.firstElementChild.firstChild.data,
+                    xml.documentElement.firstElementChild.namespaceURI,
+                    bad.documentElement.localName,
+                    bad.documentElement.namespaceURI,
+                    enumErr,
+                ].join('|')
+                "#,
+                "test",
+            )
+            .unwrap();
+        assert_eq!(
+            v,
+            JsValue::String(
+                "undefined|text/html|hi|true|null|text/xml|r|a<b|urn:p|parsererror|http://www.mozilla.org/newlayout/xml/parsererror.xml|TypeError"
+                    .to_string()
+            )
+        );
+    }
 }

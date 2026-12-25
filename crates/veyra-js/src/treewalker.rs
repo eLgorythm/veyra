@@ -64,6 +64,8 @@ fn what_to_show_bit(node: &NodeRef) -> u32 {
         NodeKind::DocumentType { .. } => 0x200,
         NodeKind::Element(_) => 0x1,
         NodeKind::Text(_) => 0x4,
+        NodeKind::CdataSection(_) => 0x8,
+        NodeKind::ProcessingInstruction { .. } => 0x40,
         NodeKind::Comment(_) => 0x80,
         NodeKind::DocumentFragment | NodeKind::ShadowRoot { .. } => 0x400,
     }

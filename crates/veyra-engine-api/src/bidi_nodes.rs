@@ -494,6 +494,11 @@ impl Engine {
                     true,
                 ),
                 NodeKind::Text(text) => (3, None, Some(text.clone()), None, false),
+                // M243: CDATA / PI nodes (DOMParser XML).
+                NodeKind::CdataSection(text) => (4, None, Some(text.clone()), None, false),
+                NodeKind::ProcessingInstruction { data, .. } => {
+                    (7, None, Some(data.clone()), None, false)
+                }
                 NodeKind::Comment(text) => (8, None, Some(text.clone()), None, false),
                 NodeKind::DocumentFragment | NodeKind::ShadowRoot { .. } => {
                     (11, None, None, None, false)
