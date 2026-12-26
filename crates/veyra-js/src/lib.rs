@@ -346,7 +346,7 @@ pub use runtime::{
     HistoryAction, ImageHook, ImageState, InputEventInit, JsError, JsObjectId, JsRuntime, JsValue,
     KeyEventKind, KeyboardEventInit, LayoutHook, MouseEventInit, ObjectProperty, ReadyState, SerializedValue,
     FrameEntry, FrameRegistry, ScrollHook, SelectedFile, StyleHook, SubmitAction, TouchEventInit, TouchPoint, AwaitedStart,
-    ClipboardStore, DEFAULT_MAX_SCRIPT_BYTES, MAX_CONSOLE_ENTRIES, WorkerAction,
+    ClipboardStore, GeolocationOverride, DEFAULT_MAX_SCRIPT_BYTES, MAX_CONSOLE_ENTRIES, WorkerAction,
 };
 /// M140: the credentials mode type, defined in `veyra-core`
 /// (the ungated `FetchHook` seam needs it without the `js`

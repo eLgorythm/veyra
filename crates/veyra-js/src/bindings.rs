@@ -23,8 +23,10 @@
 //! `sessionStorage` (M49), `Element` / `HTMLElement` /
 //! `HTML*Element` + `document.createRange()` / `Range` (M54).
 //! Deliberately ABSENT: `Notification` and hardware APIs
-//! with no honest backing (share, geolocation,
-//! mediaDevices, serviceWorker, bluetooth…), and any
+//! with no honest backing (share, mediaDevices,
+//! serviceWorker, bluetooth…; geolocation exists since
+//! M250 but only ever answers from an emulation override
+//! or an honest error), and any
 //! host-OS access (`fs`, `process`, `require`, `Buffer`).
 //! Pages calling those names get a `ReferenceError`.
 //!

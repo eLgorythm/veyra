@@ -1839,3 +1839,4 @@ sendiri.
 - M247 audit API ulang lawan M246: 893/291/19 dari 1.203 (74,2%), nol regresi permukaan.
 - M248 batch perbaikan kecil antrean audit #1 (select.remove, init* legacy, relList, view, charset/CDATA/PI/caretPosition, ctor Storage/TreeWalker, on* sisa, flush scroll window) — builder selesai, verdict parent ditunggu. Audit round 1 sesudahnya 905/280/18.
 - M249 emulation BiDi 1a (store global/userContext/context; timezone/locale parsial berlabel, UA/touch/orientation/screenSettings nyata, 4 unsupported eksplisit; dispatch 58/69 dikenal) — builder selesai, verdict parent ditunggu. 1b: geolocation/mediaFeatures/network/scripting.
+- M250 emulation BiDi 1b (geolocation + navigator.geolocation nyata, mediaFeatures parsial 2/29, network offline per-tab + disconnect WebSocket, scripting per-tab; dispatch 62/69 dikenal, emulation 14/14: 7 nyata, 3 parsial, 4 unsupported) — builder selesai, verdict parent ditunggu.

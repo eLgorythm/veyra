@@ -1036,14 +1036,55 @@ pub enum EmulationFeature {
     Touch,
     Orientation,
     ScreenSettings,
+    Geolocation,
+    MediaFeatures,
+    NetworkConditions,
+    Scripting,
+}
+
+/// M250: geolocation override value (coordinates XOR error,
+/// per spec). Accuracy defaults to 1 at dispatch.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GeolocationOverride {
+    Coordinates {
+        latitude: f64,
+        longitude: f64,
+        accuracy: f64,
+        altitude: Option<f64>,
+        altitude_accuracy: Option<f64>,
+        heading: Option<f64>,
+        speed: Option<f64>,
+    },
+    PositionUnavailable,
+}
+
+/// M250: media-features override. The style engine honestly
+/// evaluates exactly two of the 29 spec features
+/// (`prefers-color-scheme`, `prefers-reduced-motion` —
+/// verified in `veyra-css/src/media.rs`); dispatch rejects
+/// any other non-null feature as `unsupported operation`
+/// all-or-nothing, so only these two can ever be stored.
+/// `None` per feature = engine/CDP default for that feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MediaFeaturesOverride {
+    pub color_scheme: Option<ColorScheme>,
+    pub reduced_motion: Option<ReducedMotion>,
 }
 
 /// M249: one emulation override value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum EmulationValue {
     Text(String),
     Touch(u32),
     ScreenArea(u32, u32),
+    Geolocation(GeolocationOverride),
+    MediaFeatures(MediaFeaturesOverride),
+    /// M250: network conditions — BiDi spec has offline
+    /// only (no latency/throughput throttling on the wire).
+    Offline(bool),
+    /// M250: scripting enabled flag (`false` stored,
+    /// `null` resets the scope; `true` is invalid per spec).
+    Scripting(bool),
 }
 
 /// M249: one scoped emulation entry set. Precedence
@@ -1051,11 +1092,21 @@ pub enum EmulationValue {
 /// that scope's entry and resolution falls back. Entries
 /// carry the owning BiDi session so session end cleans up
 /// exactly its own overrides.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ScopedEmulation<T> {
     global: Option<(T, Option<String>)>,
     by_context: HashMap<String, (T, Option<String>)>,
     by_tab: HashMap<u64, (T, Option<String>)>,
+}
+
+impl<T> Default for ScopedEmulation<T> {
+    fn default() -> Self {
+        ScopedEmulation {
+            global: None,
+            by_context: HashMap::new(),
+            by_tab: HashMap::new(),
+        }
+    }
 }
 
 impl<T: Clone> ScopedEmulation<T> {
@@ -1131,10 +1182,14 @@ pub struct EmulationStore {
     pub touch: ScopedEmulation<u32>,
     pub orientation: ScopedEmulation<String>,
     pub screen: ScopedEmulation<(u32, u32)>,
+    pub geolocation: ScopedEmulation<GeolocationOverride>,
+    pub media: ScopedEmulation<MediaFeaturesOverride>,
+    pub network: ScopedEmulation<bool>,
+    pub scripting: ScopedEmulation<bool>,
 }
 
 /// M249: resolved emulation for one tab.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct ResolvedEmulation {
     pub timezone: Option<String>,
     pub locale: Option<String>,
@@ -1142,6 +1197,10 @@ pub struct ResolvedEmulation {
     pub touch: Option<u32>,
     pub orientation: Option<String>,
     pub screen: Option<(u32, u32)>,
+    pub geolocation: Option<GeolocationOverride>,
+    pub media: Option<MediaFeaturesOverride>,
+    pub network_offline: Option<bool>,
+    pub scripting: Option<bool>,
 }
 
 impl EmulationStore {
@@ -1153,6 +1212,10 @@ impl EmulationStore {
             touch: self.touch.resolve(tab_id, context),
             orientation: self.orientation.resolve(tab_id, context),
             screen: self.screen.resolve(tab_id, context),
+            geolocation: self.geolocation.resolve(tab_id, context),
+            media: self.media.resolve(tab_id, context),
+            network_offline: self.network.resolve(tab_id, context),
+            scripting: self.scripting.resolve(tab_id, context),
         }
     }
 
@@ -1183,6 +1246,10 @@ impl EmulationStore {
         self.touch.clear_session(session);
         self.orientation.clear_session(session);
         self.screen.clear_session(session);
+        self.geolocation.clear_session(session);
+        self.media.clear_session(session);
+        self.network.clear_session(session);
+        self.scripting.clear_session(session);
     }
 
     fn prune_tab(&mut self, tab_id: u64) {
@@ -1192,6 +1259,10 @@ impl EmulationStore {
         self.touch.prune_tab(tab_id);
         self.orientation.prune_tab(tab_id);
         self.screen.prune_tab(tab_id);
+        self.geolocation.prune_tab(tab_id);
+        self.media.prune_tab(tab_id);
+        self.network.prune_tab(tab_id);
+        self.scripting.prune_tab(tab_id);
     }
 
     fn prune_context(&mut self, context: &str) {
@@ -1201,6 +1272,10 @@ impl EmulationStore {
         self.touch.prune_context(context);
         self.orientation.prune_context(context);
         self.screen.prune_context(context);
+        self.geolocation.prune_context(context);
+        self.media.prune_context(context);
+        self.network.prune_context(context);
+        self.scripting.prune_context(context);
     }
 }
 
@@ -1584,6 +1659,12 @@ pub struct Engine {
     /// media evaluator reads it from the viewport
     /// (`apply_viewport` / the external-sheet check).
     color_scheme: ColorScheme,
+    /// M250: CDP-set media preferences (the base a BiDi
+    /// media-features override layers over per tab;
+    /// `color_scheme`/`reduced_motion` hold the ACTIVE
+    /// tab's effective values for the style pass).
+    media_base_scheme: ColorScheme,
+    media_base_motion: ReducedMotion,
     /// Emulated reduced-motion preference for
     /// `prefers-reduced-motion` (CDP `Emulation.setEmulatedMedia`,
     /// M21). Default NoPreference; read from the viewport like
@@ -2006,6 +2087,8 @@ impl Engine {
             scripts_enabled: true,
             max_script_bytes: DEFAULT_MAX_SCRIPT_BYTES,
             color_scheme: ColorScheme::Light,
+            media_base_scheme: ColorScheme::Light,
+            media_base_motion: ReducedMotion::NoPreference,
             reduced_motion: ReducedMotion::NoPreference,
             init_scripts: Vec::new(),
             init_tab_owners: HashMap::new(),
@@ -2806,6 +2889,22 @@ impl Engine {
                     let v = match v { Some(EmulationValue::ScreenArea(w, h)) => Some((w, h)), _ => None };
                     store.screen.set(v, contexts.as_deref(), user_contexts.as_deref(), owner);
                 }
+                (EmulationFeature::Geolocation, v) => {
+                    let v = match v { Some(EmulationValue::Geolocation(g)) => Some(g), _ => None };
+                    store.geolocation.set(v, contexts.as_deref(), user_contexts.as_deref(), owner);
+                }
+                (EmulationFeature::MediaFeatures, v) => {
+                    let v = match v { Some(EmulationValue::MediaFeatures(m)) => Some(m), _ => None };
+                    store.media.set(v, contexts.as_deref(), user_contexts.as_deref(), owner);
+                }
+                (EmulationFeature::NetworkConditions, v) => {
+                    let v = match v { Some(EmulationValue::Offline(b)) => Some(b), _ => None };
+                    store.network.set(v, contexts.as_deref(), user_contexts.as_deref(), owner);
+                }
+                (EmulationFeature::Scripting, v) => {
+                    let v = match v { Some(EmulationValue::Scripting(b)) => Some(b), _ => None };
+                    store.scripting.set(v, contexts.as_deref(), user_contexts.as_deref(), owner);
+                }
             }
             if matches!(feature, EmulationFeature::Timezone | EmulationFeature::Locale) {
                 if let Some(ctxs) = &user_contexts {
@@ -2859,6 +2958,12 @@ impl Engine {
             return;
         };
         let resolved = self.emulation.borrow().resolve(Some(tab_id), &ctx);
+        // M250: effective offline/media computed before the
+        // tab borrow (disjoint fields, one borrow checker).
+        let offline = self.offline_tabs.contains(&tab_id)
+            || resolved.network_offline == Some(true);
+        let (scheme, motion) = self.effective_media(&resolved);
+        let is_active = tab_id == self.browser.active_tab().id;
         let Some(tab) = self.js_runtimes.get_mut(&tab_id) else {
             return;
         };
@@ -2885,12 +2990,101 @@ impl Engine {
             rt.set_locale_override(resolved.locale.as_deref());
             rt.set_screen_area_override(resolved.screen);
             rt.set_orientation_override(resolved.orientation.as_deref());
+            rt.set_geolocation_override(resolved.geolocation.as_ref().map(|g| match g {
+                GeolocationOverride::Coordinates {
+                    latitude,
+                    longitude,
+                    accuracy,
+                    altitude,
+                    altitude_accuracy,
+                    heading,
+                    speed,
+                } => veyra_js::GeolocationOverride::Coordinates {
+                    latitude: *latitude,
+                    longitude: *longitude,
+                    accuracy: *accuracy,
+                    altitude: *altitude,
+                    altitude_accuracy: *altitude_accuracy,
+                    heading: *heading,
+                    speed: *speed,
+                },
+                GeolocationOverride::PositionUnavailable => {
+                    veyra_js::GeolocationOverride::PositionUnavailable
+                }
+            }));
+            rt.set_media_preferences(scheme, motion);
+            rt.set_offline(offline);
         }
         for worker in tab.worker_runtimes.values() {
             let mut rt = worker.runtime.borrow_mut();
             rt.set_user_agent_override(resolved.user_agent.as_deref());
             rt.set_locale_override(resolved.locale.as_deref());
+            rt.set_offline(offline);
         }
+        // M250: the style pass reads the engine-global
+        // scheme/motion — keep them at the ACTIVE tab's
+        // effective values so computed style flips with
+        // the override (and only for that tab).
+        if is_active
+            && (self.color_scheme != scheme || self.reduced_motion != motion)
+        {
+            self.color_scheme = scheme;
+            self.reduced_motion = motion;
+            let vp = self.viewport();
+            self.apply_viewport(vp.width, vp.height);
+            self.mark_style_dirty();
+        }
+    }
+
+    /// M250: effective media preferences for one resolved
+    /// tab (BiDi feature override over the CDP base).
+    fn effective_media(
+        &self,
+        resolved: &ResolvedEmulation,
+    ) -> (ColorScheme, ReducedMotion) {
+        let media = resolved.media.unwrap_or_default();
+        (
+            media.color_scheme.unwrap_or(self.media_base_scheme),
+            media.reduced_motion.unwrap_or(self.media_base_motion),
+        )
+    }
+
+    /// M250: sync the engine-global scheme/motion to the
+    /// active tab's effective media (tab switches and the
+    /// style pass call this; cheap resolve, dirty only on
+    /// a real change).
+    fn sync_active_media(&mut self) {
+        let tab_id = self.browser.active_tab().id;
+        let ctx = self
+            .browser
+            .tabs()
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.browser_context_id.clone())
+            .unwrap_or_default();
+        let resolved = self.emulation.borrow().resolve(Some(tab_id), &ctx);
+        let (scheme, motion) = self.effective_media(&resolved);
+        if self.color_scheme != scheme || self.reduced_motion != motion {
+            self.color_scheme = scheme;
+            self.reduced_motion = motion;
+            self.mark_style_dirty();
+        }
+    }
+
+    /// M250: is scripting enabled for one tab (engine flag
+    /// AND no BiDi scripting override disabling it)?
+    fn scripting_enabled_for_tab(&self, tab_id: u64) -> bool {
+        if !self.scripts_enabled {
+            return false;
+        }
+        let ctx = self
+            .browser
+            .tabs()
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.browser_context_id.clone())
+            .unwrap_or_default();
+        self.emulation.borrow().scripting.resolve(Some(tab_id), &ctx) != Some(false)
     }
 
     /// M245: BiDi `browser.setDownloadBehavior`.
@@ -5130,7 +5324,10 @@ impl Engine {
             return ScriptRunOutcome::default();
         }
         tab.scripts_run = true;
-        if !self.scripts_enabled {
+        // M250: BiDi scripting override disables this tab's
+        // page scripts (automation evaluate still works —
+        // it does not route through here).
+        if !self.scripting_enabled_for_tab(self.browser.active_tab().id) {
             return ScriptRunOutcome::default();
         }
         let policy = self.tab_js().policy.clone();
@@ -7620,6 +7817,8 @@ impl Engine {
     /// Computed styles for the active document, recomputed only when
     /// the document changed or the style engine is dirty.
     pub fn computed_styles(&mut self) -> &StyleMap {
+        // M250: active tab's media override drives the pass.
+        self.sync_active_media();
         let Some(doc) = self.browser.active_tab().document.as_ref() else {
             // No document: return an empty map stored in self.
             if self.style_map.is_none() {
@@ -7888,14 +8087,23 @@ impl Engine {
     /// live runtime (dispatches online/offline on change).
     pub fn set_offline_for_tab(&mut self, target_id: u64, offline: bool) {
         if offline { self.offline_tabs.insert(target_id); } else { self.offline_tabs.remove(&target_id); }
-        if let Some(tab) = self.js_runtimes.get(&target_id) {
-            if let Some(mut runtime) = tab.runtime_mut() {
-                runtime.set_offline(offline);
-            }
-        }
+        // M250: re-apply so the runtime flag is the merged
+        // CDP-or-BiDi effective value, never one clobbering
+        // the other.
+        self.apply_emulation_to_tab(target_id);
     }
     pub fn is_offline_for_tab(&self, target_id: u64) -> bool {
-        self.offline_tabs.contains(&target_id)
+        if self.offline_tabs.contains(&target_id) {
+            return true;
+        }
+        let ctx = self
+            .browser
+            .tabs()
+            .iter()
+            .find(|t| t.id == target_id)
+            .map(|t| t.browser_context_id.clone())
+            .unwrap_or_default();
+        self.emulation.borrow().network.resolve(Some(target_id), &ctx) == Some(true)
     }
 
     /// Clear one tab's browser-context HTTP cache (M50:
@@ -8481,7 +8689,7 @@ impl Engine {
             return Err(NavigationError::UnsupportedScheme(url.scheme.clone()));
         }
         // M218: offline emulation — navigation fails honestly.
-        if self.offline_tabs.contains(&self.browser.active_tab().id) {
+        if self.is_offline_for_tab(self.browser.active_tab().id) {
             return Err(NavigationError::Network(
                 "net::ERR_INTERNET_DISCONNECTED".to_string(),
             ));
@@ -10592,7 +10800,7 @@ impl Engine {
         loaded: &LoadedResource,
         doc_url: &str,
     ) {
-        if !self.scripts_enabled {
+        if !self.scripting_enabled_for_tab(self.browser.active_tab().id) {
             return;
         }
         let entry = ScriptEntry {
@@ -11798,7 +12006,11 @@ impl Engine {
     /// scheme is unchanged, and harmless with no document
     /// loaded). The layout viewport size is untouched.
     pub fn set_color_scheme(&mut self, scheme: ColorScheme) {
+        self.media_base_scheme = scheme;
+        self.sync_active_media();
         if self.color_scheme == scheme {
+            let vp = self.viewport();
+            self.apply_viewport(vp.width, vp.height);
             return;
         }
         self.color_scheme = scheme;
@@ -11811,7 +12023,11 @@ impl Engine {
     /// `prefers-reduced-motion` (CDP `Emulation.setEmulatedMedia`,
     /// M21). Same dirtying contract as `set_color_scheme`.
     pub fn set_reduced_motion(&mut self, preference: ReducedMotion) {
+        self.media_base_motion = preference;
+        self.sync_active_media();
         if self.reduced_motion == preference {
+            let vp = self.viewport();
+            self.apply_viewport(vp.width, vp.height);
             return;
         }
         self.reduced_motion = preference;
@@ -11879,11 +12095,30 @@ impl Engine {
                 .with_color_scheme(self.color_scheme)
                 .with_reduced_motion(self.reduced_motion),
         );
-        for tab in self.js_runtimes.values_mut() {
+        let tab_media: Vec<(u64, ColorScheme, ReducedMotion)> = self
+            .browser
+            .tabs()
+            .iter()
+            .map(|t| {
+                let resolved = self
+                    .emulation
+                    .borrow()
+                    .resolve(Some(t.id), &t.browser_context_id);
+                let (scheme, motion) = self.effective_media(&resolved);
+                (t.id, scheme, motion)
+            })
+            .collect();
+        for (tab_id, tab) in self.js_runtimes.iter_mut() {
             if let Some(mut rt) = tab.runtime_mut() {
                 rt.set_viewport(width, height);
-                // M232: matchMedia preferences.
-                rt.set_media_preferences(self.color_scheme, self.reduced_motion);
+                // M232/M250: matchMedia preferences, per tab
+                // (BiDi override over the CDP base).
+                let (scheme, motion) = tab_media
+                    .iter()
+                    .find(|(id, _, _)| id == tab_id)
+                    .map(|(_, s, m)| (*s, *m))
+                    .unwrap_or((self.color_scheme, self.reduced_motion));
+                rt.set_media_preferences(scheme, motion);
             }
         }
     }

@@ -41,7 +41,8 @@ use veyra_devtools::TargetInfo;
 use veyra_engine_api::{
     content_type_of, decode_base64, epoch_now, status_text, BidiDisownHandle, BidiLocator,
     BidiNodeError, BidiStartNode, CallArgument, CookieInput, CookieView, InnerTextMatch,
-    EmulationFeature, EmulationValue, FrameInfo, InterceptDecision, InterceptPhase, JsError, JsObjectId, JsValue, NetworkEvent,
+    ColorScheme, EmulationFeature, EmulationValue, GeolocationOverride,
+    MediaFeaturesOverride, ReducedMotion, FrameInfo, InterceptDecision, InterceptPhase, JsError, JsObjectId, JsValue, NetworkEvent,
     NetworkKind, InitScriptOwner, FRAME_ID_BASE,
 };
 
@@ -189,11 +190,14 @@ pub async fn dispatch(
         "browsingContext.setViewport" => {
             (browsing_context_set_viewport(state, params).await, Vec::new())
         }
-        // M249: emulation 1a — store-backed overrides plus
-        // four explicit unsupported commands. The remaining
-        // four (geolocation/mediaFeatures/network/scripting)
-        // are 1b and stay unknown method until then.
-        "emulation.setTimezoneOverride"
+        // M249/M250: emulation 1a+1b — all 14 commands
+        // known (store-backed, partial-labelled, or
+        // explicit unsupported).
+        "emulation.setGeolocationOverride"
+        | "emulation.setMediaFeaturesOverride"
+        | "emulation.setNetworkConditions"
+        | "emulation.setScriptingEnabled"
+        | "emulation.setTimezoneOverride"
         | "emulation.setLocaleOverride"
         | "emulation.setUserAgentOverride"
         | "emulation.setTouchOverride"
@@ -6379,6 +6383,7 @@ async fn emulation_set(
             | "emulation.setLocaleOverride"
             | "emulation.setScreenOrientationOverride"
             | "emulation.setScreenSettingsOverride"
+            | "emulation.setScriptingEnabled"
     );
     if required_scope && contexts.is_none() && user_contexts.is_none() {
         return Err(BidiError::invalid_argument(format!(
@@ -6566,6 +6571,203 @@ async fn emulation_set(
                 }
             };
             (EmulationFeature::ScreenSettings, value)
+        }
+        "emulation.setGeolocationOverride" => {
+            // Spec: coordinates XOR error; coordinates null
+            // resets the scope. Ranges validated; accuracy
+            // defaults to 1.
+            let has_coords = params.get("coordinates").is_some();
+            let has_error = params.get("error").is_some();
+            if has_coords == has_error {
+                return Err(BidiError::invalid_argument(
+                    "setGeolocationOverride needs exactly one of coordinates or error",
+                ));
+            }
+            if has_error {
+                let kind = params
+                    .get("error")
+                    .and_then(|e| e.get("type"))
+                    .and_then(|v| v.as_str());
+                if kind != Some("positionUnavailable") {
+                    return Err(BidiError::invalid_argument(
+                        "params.error.type must be positionUnavailable",
+                    ));
+                }
+                (
+                    EmulationFeature::Geolocation,
+                    Some(EmulationValue::Geolocation(
+                        GeolocationOverride::PositionUnavailable,
+                    )),
+                )
+            } else {
+                match params.get("coordinates") {
+                    Some(Value::Null) => (EmulationFeature::Geolocation, None),
+                    Some(obj) => {
+                        let num = |name: &str| obj.get(name).and_then(|v| v.as_f64());
+                        let opt_num = |name: &str| -> Result<Option<f64>, BidiError> {
+                            match obj.get(name) {
+                                None | Some(Value::Null) => Ok(None),
+                                Some(v) => v.as_f64().map(Some).ok_or_else(|| {
+                                    BidiError::invalid_argument(format!(
+                                        "params.coordinates.{name} must be a number or null"
+                                    ))
+                                }),
+                            }
+                        };
+                        let (Some(latitude), Some(longitude)) =
+                            (num("latitude"), num("longitude"))
+                        else {
+                            return Err(BidiError::invalid_argument(
+                                "params.coordinates needs numeric latitude and longitude",
+                            ));
+                        };
+                        let accuracy = match obj.get("accuracy") {
+                            None => 1.0,
+                            Some(v) => v.as_f64().ok_or_else(|| {
+                                BidiError::invalid_argument(
+                                    "params.coordinates.accuracy must be a number",
+                                )
+                            })?,
+                        };
+                        if !(-90.0..=90.0).contains(&latitude)
+                            || !(-180.0..=180.0).contains(&longitude)
+                            || accuracy < 0.0
+                            || !latitude.is_finite()
+                            || !longitude.is_finite()
+                            || !accuracy.is_finite()
+                        {
+                            return Err(BidiError::invalid_argument(
+                                "params.coordinates out of range (latitude -90..90, longitude -180..180, accuracy >= 0)",
+                            ));
+                        }
+                        (
+                            EmulationFeature::Geolocation,
+                            Some(EmulationValue::Geolocation(
+                                GeolocationOverride::Coordinates {
+                                    latitude,
+                                    longitude,
+                                    accuracy,
+                                    altitude: opt_num("altitude")?,
+                                    altitude_accuracy: opt_num("altitudeAccuracy")?,
+                                    heading: opt_num("heading")?,
+                                    speed: opt_num("speed")?,
+                                },
+                            )),
+                        )
+                    }
+                    _ => {
+                        return Err(BidiError::invalid_argument(
+                            "params.coordinates must be an object or null",
+                        ))
+                    }
+                }
+            }
+        }
+        "emulation.setMediaFeaturesOverride" => {
+            // Spec: features is a map replaced whole (null
+            // resets the scope); one unsupported feature =
+            // unsupported operation, all-or-nothing. The
+            // engine honestly evaluates exactly 2 of the 29
+            // (prefers-color-scheme, prefers-reduced-motion).
+            const KNOWN: &[&str] = &[
+                "any-hover", "any-pointer", "color", "color-gamut",
+                "color-index", "display-mode", "dynamic-range",
+                "environment-blending", "forced-colors", "grid",
+                "horizontal-viewport-segments", "hover",
+                "inverted-colors", "monochrome", "nav-controls",
+                "overflow-block", "overflow-inline", "pointer",
+                "prefers-color-scheme", "prefers-contrast",
+                "prefers-reduced-data", "prefers-reduced-motion",
+                "prefers-reduced-transparency", "scan", "scripting",
+                "update", "vertical-viewport-segments",
+                "video-color-gamut", "video-dynamic-range",
+            ];
+            match params.get("features") {
+                Some(Value::Null) => (EmulationFeature::MediaFeatures, None),
+                Some(Value::Object(map)) => {
+                    let mut media = MediaFeaturesOverride::default();
+                    for (name, value) in map {
+                        if !KNOWN.contains(&name.as_str()) {
+                            return Err(BidiError::invalid_argument(format!(
+                                "unknown media feature: {name:?}"
+                            )));
+                        }
+                        if value.is_null() {
+                            continue;
+                        }
+                        match (name.as_str(), value.as_str()) {
+                            ("prefers-color-scheme", Some("light")) => {
+                                media.color_scheme = Some(ColorScheme::Light)
+                            }
+                            ("prefers-color-scheme", Some("dark")) => {
+                                media.color_scheme = Some(ColorScheme::Dark)
+                            }
+                            ("prefers-reduced-motion", Some("reduce")) => {
+                                media.reduced_motion = Some(ReducedMotion::Reduce)
+                            }
+                            ("prefers-reduced-motion", Some("no-preference")) => {
+                                media.reduced_motion =
+                                    Some(ReducedMotion::NoPreference)
+                            }
+                            ("prefers-color-scheme", _) | ("prefers-reduced-motion", _) => {
+                                return Err(BidiError::invalid_argument(format!(
+                                    "invalid value for media feature {name:?}"
+                                )));
+                            }
+                            _ => {
+                                return Err(unsupported(&format!(
+                                    "media feature {name} override"
+                                )));
+                            }
+                        }
+                    }
+                    (
+                        EmulationFeature::MediaFeatures,
+                        Some(EmulationValue::MediaFeatures(media)),
+                    )
+                }
+                _ => {
+                    return Err(BidiError::invalid_argument(
+                        "params.features must be an object or null",
+                    ))
+                }
+            }
+        }
+        "emulation.setNetworkConditions" => {
+            // Spec: offline only — BiDi has no latency or
+            // throughput throttling on the wire.
+            match params.get("networkConditions") {
+                Some(Value::Null) => (EmulationFeature::NetworkConditions, None),
+                Some(obj)
+                    if obj.get("type").and_then(|v| v.as_str()) == Some("offline") =>
+                {
+                    (
+                        EmulationFeature::NetworkConditions,
+                        Some(EmulationValue::Offline(true)),
+                    )
+                }
+                _ => {
+                    return Err(BidiError::invalid_argument(
+                        "params.networkConditions must be {type: offline} or null",
+                    ))
+                }
+            }
+        }
+        "emulation.setScriptingEnabled" => {
+            // Spec: enabled is false or null (true invalid);
+            // scope required (checked above).
+            match params.get("enabled") {
+                Some(Value::Null) => (EmulationFeature::Scripting, None),
+                Some(Value::Bool(false)) => (
+                    EmulationFeature::Scripting,
+                    Some(EmulationValue::Scripting(false)),
+                ),
+                _ => {
+                    return Err(BidiError::invalid_argument(
+                        "params.enabled must be false or null",
+                    ))
+                }
+            }
         }
         "emulation.setScrollbarTypeOverride" => {
             match params.get("scrollbarType") {

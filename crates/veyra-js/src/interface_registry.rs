@@ -164,6 +164,11 @@ pub(crate) const INTERFACES: &[InterfaceDef] = &[
     illegal("Storage", None),
     illegal("TreeWalker", None),
     illegal("CaretPosition", None),
+    // M250 geolocation interfaces.
+    illegal("Geolocation", None),
+    illegal("GeolocationPosition", None),
+    illegal("GeolocationCoordinates", None),
+    illegal("GeolocationPositionError", None),
 ];
 
 pub(crate) fn interface_def(name: &str) -> Option<&'static InterfaceDef> {

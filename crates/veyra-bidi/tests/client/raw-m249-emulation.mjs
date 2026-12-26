@@ -157,7 +157,9 @@ try {
       JSON.stringify({ vals, other, reset }));
   } catch (e) { record('6 touch/orientation/screenSettings + change event', false, e.message); }
 
-  // 7 unsupported explicit + 1b unknown
+  // 7 unsupported explicit + 1b known since M250 (pin
+  // updated in M250: geolocation/mediaFeatures were
+  // 'unknown method' until emulation 1b landed)
   try {
     const sb = await send('emulation.setScrollbarTypeOverride', { scrollbarType: 'overlay' });
     const tl = await send('emulation.setTextLayoutModeOverride', { textLayoutMode: 'mobile' });
@@ -166,12 +168,12 @@ try {
     const badShape = await send('emulation.setScrollbarTypeOverride', { scrollbarType: 'weird' });
     const geo = await send('emulation.setGeolocationOverride', { coordinates: { latitude: 0, longitude: 0 }, contexts: [ctx] });
     const media = await send('emulation.setMediaFeaturesOverride', { features: {}, contexts: [ctx] });
-    record('7 four unsupported explicit, 1b unknown',
+    record('7 four unsupported explicit, 1b known (M250)',
       [sb, tl, fc, vm].every(r => r.error === 'unsupported operation') &&
       badShape.error === 'invalid argument' &&
-      geo.error === 'unknown method' && media.error === 'unknown method',
+      geo.type === 'success' && media.type === 'success',
       JSON.stringify({ sb, tl, fc, vm, badShape, geo, media }));
-  } catch (e) { record('7 four unsupported explicit, 1b unknown', false, e.message); }
+  } catch (e) { record('7 four unsupported explicit, 1b known (M250)', false, e.message); }
 
   // 8 old surface + session cleanup
   try {

@@ -6,11 +6,13 @@
 //! either measured from the host/engine, a spec legacy
 //! constant, or an explicitly documented default. Hardware
 //! APIs with no backing (share/canShare, getBattery,
-//! geolocation, mediaDevices, serviceWorker, bluetooth/usb/
+//! mediaDevices, serviceWorker, bluetooth/usb/
 //! serial/hid/xr/gpu, wakeLock, credentials, keyboard,
 //! getGamepads, requestMIDIAccess, …) stay ABSENT — a
 //! script feature-detecting them gets `undefined`, never a
-//! fake implementation.
+//! fake implementation. (`navigator.geolocation` landed
+//! in M250: override coordinates or an honest error,
+//! never fabricated.)
 //!
 //! Notable semantics:
 //! - `language`/`languages` come from `LC_ALL`/`LANG`
@@ -705,8 +707,25 @@ fn permissions_query(
                 "prompt"
             }
         }
+        // M250: geolocation with a coordinates override is
+        // granted; without one there is no provider (denied,
+        // like the other no-backing capabilities below).
+        "geolocation" => {
+            let over = state
+                .borrow()
+                .shared
+                .borrow()
+                .geolocation_override
+                .borrow()
+                .clone();
+            match over {
+                Some(crate::runtime::GeolocationOverride::Coordinates { .. }) => "granted",
+                Some(crate::runtime::GeolocationOverride::PositionUnavailable) => "prompt",
+                None => "denied",
+            }
+        }
         // No backing capability: honestly denied.
-        "notifications" | "geolocation" | "camera" | "microphone" | "persistent-storage"
+        "notifications" | "camera" | "microphone" | "persistent-storage"
         | "screen-wake-lock" | "midi" | "background-sync" | "ambient-light-sensor"
         | "accelerometer" | "gyroscope" | "magnetometer" | "payment-handler" => "denied",
         _ => {
@@ -1186,6 +1205,11 @@ fn augment_navigator(
     })?;
     nav_getter(nav, ctx, state, "cookieEnabled", |_state, _ctx| {
         Ok(js_bool(true))
+    })?;
+    nav_getter(nav, ctx, state, "geolocation", |state, ctx| {
+        build_geolocation(ctx, state)
+            .map(BoaValue::from)
+            .map_err(|e| type_error(e.message))
     })?;
     nav_getter(nav, ctx, state, "hardwareConcurrency", |_state, _ctx| {
         Ok(BoaValue::from(
@@ -2947,6 +2971,531 @@ fn augment_performance(
     let _ = performance.set(js_string!("navigation"), navigation, false, ctx);
 }
 
+
+// ---------------------------------------------------------------------------
+// navigator.geolocation (M250)
+// ---------------------------------------------------------------------------
+
+/// Coordinates payload (plain Rust data; empty Trace sound).
+#[derive(Debug, Clone)]
+struct GeoCoordsData {
+    latitude: f64,
+    longitude: f64,
+    accuracy: f64,
+    altitude: Option<f64>,
+    altitude_accuracy: Option<f64>,
+    heading: Option<f64>,
+    speed: Option<f64>,
+}
+unsafe impl Trace for GeoCoordsData {
+    custom_trace!(this, _mark, {});
+}
+impl Finalize for GeoCoordsData {}
+impl JsData for GeoCoordsData {}
+
+#[derive(Debug)]
+struct GeoPositionData {
+    coords: GeoCoordsData,
+    timestamp: f64,
+}
+unsafe impl Trace for GeoPositionData {
+    custom_trace!(this, _mark, {});
+}
+impl Finalize for GeoPositionData {}
+impl JsData for GeoPositionData {}
+
+#[derive(Debug)]
+struct GeoErrorData {
+    code: u8,
+    message: String,
+}
+unsafe impl Trace for GeoErrorData {
+    custom_trace!(this, _mark, {});
+}
+impl Finalize for GeoErrorData {}
+impl JsData for GeoErrorData {}
+
+#[derive(Debug, Default)]
+struct GeolocationData {
+    watches: RefCell<std::collections::HashMap<i64, ()>>,
+    next_watch: std::cell::Cell<i64>,
+}
+unsafe impl Trace for GeolocationData {
+    custom_trace!(this, _mark, {});
+}
+impl Finalize for GeolocationData {}
+impl JsData for GeolocationData {}
+
+fn geo_proto(
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+    key: &str,
+) -> Result<JsObject, BoaError> {
+    get_from_refs(state, key, ctx)
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| type_error("geolocation prototype not installed"))
+}
+
+fn make_geo_position(
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+    coords: GeoCoordsData,
+) -> Result<JsObject, BoaError> {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0);
+    let proto = geo_proto(state, ctx, "__geolocation_position_proto")?;
+    Ok(ObjectInitializer::with_native_data_and_proto(
+        GeoPositionData { coords, timestamp },
+        proto,
+        ctx,
+    )
+    .build())
+}
+
+fn make_geo_error(
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+    code: u8,
+    message: &str,
+) -> Result<JsObject, BoaError> {
+    let proto = geo_proto(state, ctx, "__geolocation_position_error_proto")?;
+    Ok(ObjectInitializer::with_native_data_and_proto(
+        GeoErrorData {
+            code,
+            message: message.to_string(),
+        },
+        proto,
+        ctx,
+    )
+    .build())
+}
+
+/// Resolve one geolocation request against permission state
+/// + override. Honest outcomes only: explicit denied (or an
+/// insecure context) is PERMISSION_DENIED; an error override
+/// or no override/provider is POSITION_UNAVAILABLE; only an
+/// override's coordinates ever succeed — coordinates are
+/// never fabricated.
+fn geo_outcome(
+    state: &Rc<RefCell<HostState>>,
+) -> Result<GeoCoordsData, (u8, &'static str)> {
+    use crate::runtime::GeolocationOverride;
+    if !crate::bindings::is_secure_context(state) {
+        return Err((1, "geolocation requires a secure context"));
+    }
+    let shared_rc = state.borrow().shared.clone();
+    let explicit: Option<String> = {
+        let shared = shared_rc.borrow();
+        let origin = shared.document_url.as_deref().and_then(origin_of);
+        shared.clipboard.as_ref().and_then(|store| {
+            store
+                .borrow()
+                .permission_state("geolocation", origin.as_deref())
+                .map(|s| s.to_string())
+        })
+    };
+    let over = shared_rc
+        .borrow()
+        .geolocation_override
+        .borrow()
+        .clone();
+    if explicit.as_deref() == Some("denied") {
+        return Err((1, "geolocation permission denied"));
+    }
+    match over {
+        Some(GeolocationOverride::Coordinates {
+            latitude,
+            longitude,
+            accuracy,
+            altitude,
+            altitude_accuracy,
+            heading,
+            speed,
+        }) => Ok(GeoCoordsData {
+            latitude,
+            longitude,
+            accuracy,
+            altitude,
+            altitude_accuracy,
+            heading,
+            speed,
+        }),
+        Some(GeolocationOverride::PositionUnavailable) => {
+            Err((2, "position unavailable (emulated error)"))
+        }
+        None => Err((2, "position unavailable: no geolocation provider")),
+    }
+}
+
+/// Deliver a geolocation callback asynchronously (GenericJob,
+/// the queueMicrotask vehicle — callbacks never fire
+/// synchronously inside getCurrentPosition/watchPosition).
+fn schedule_geo_delivery(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    success: JsObject,
+    error: Option<JsObject>,
+    outcome: Result<GeoCoordsData, (u8, &'static str)>,
+) {
+    let state2 = state.clone();
+    let realm = ctx.realm().clone();
+    ctx.enqueue_job(
+        boa_engine::job::GenericJob::new(
+            move |ctx: &mut Context| {
+                match &outcome {
+                    Ok(coords) => {
+                        if let Ok(pos) =
+                            make_geo_position(&state2, ctx, coords.clone())
+                        {
+                            if let Some(f) = JsFunction::from_object(success.clone()) {
+                                let _ = f.call(
+                                    &BoaValue::undefined(),
+                                    &[BoaValue::from(pos)],
+                                    ctx,
+                                );
+                            }
+                        }
+                    }
+                    Err((code, message)) => {
+                        if let Some(error) = &error {
+                            if let Ok(err) =
+                                make_geo_error(&state2, ctx, *code, message)
+                            {
+                                if let Some(f) = JsFunction::from_object(error.clone()) {
+                                    let _ = f.call(
+                                        &BoaValue::undefined(),
+                                        &[BoaValue::from(err)],
+                                        ctx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                state2.borrow_mut().host_jobs_run += 1;
+                Ok(BoaValue::undefined())
+            },
+            realm,
+        )
+        .into(),
+    );
+}
+
+fn geo_callbacks(
+    args: &[BoaValue],
+    method: &str,
+) -> Result<(JsObject, Option<JsObject>), BoaError> {
+    let success = args
+        .first()
+        .and_then(|v| v.as_object())
+        .filter(|o| JsFunction::from_object(o.clone()).is_some())
+        .ok_or_else(|| {
+            type_error(format!(
+                "Failed to execute '{method}' on 'Geolocation': parameter 1 is not of type 'Function'."
+            ))
+        })?;
+    let error = match args.get(1) {
+        None => None,
+        Some(v) if v.is_null() || v.is_undefined() => None,
+        Some(v) => Some(
+            v.as_object()
+                .filter(|o| JsFunction::from_object(o.clone()).is_some())
+                .ok_or_else(|| {
+                    type_error(format!(
+                        "Failed to execute '{method}' on 'Geolocation': parameter 2 is not of type 'Function'."
+                    ))
+                })?,
+        ),
+    };
+    Ok((success, error))
+}
+
+fn build_geolocation(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<JsObject, JsError> {
+    if let Some(obj) = get_from_refs(state, "__geolocation", ctx).and_then(|v| v.as_object()) {
+        return Ok(obj);
+    }
+    let proto = geo_proto(state, ctx, "__geolocation_proto")
+        .map_err(|e| crate::runtime::JsError::new(e.to_string()))?;
+    let obj = ObjectInitializer::with_native_data_and_proto(
+        GeolocationData::default(),
+        proto,
+        ctx,
+    )
+    .build();
+    store_in_refs(state, "__geolocation", BoaValue::from(obj.clone()), ctx);
+    Ok(obj)
+}
+
+/// Install Geolocation interface globals through the
+/// registry (all illegal constructors) + protos.
+fn install_geolocation_interfaces(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    // GeolocationCoordinates proto: getters over native data.
+    let coords_proto = JsObject::with_object_proto(ctx.intrinsics());
+    for (name, pick) in [
+        ("latitude", 0usize),
+        ("longitude", 1),
+        ("accuracy", 2),
+        ("altitude", 3),
+        ("altitudeAccuracy", 4),
+        ("heading", 5),
+        ("speed", 6),
+    ] {
+        let get = native_fn(
+            ctx,
+            &format!("get {name}"),
+            0,
+            state,
+            move |this, _args, _state, _ctx| {
+                let Some(obj) = this.as_object() else {
+                    return Err(type_error("called on a non-GeolocationCoordinates object"));
+                };
+                let Some(data) = obj.downcast_ref::<GeoCoordsData>() else {
+                    return Err(type_error("called on a non-GeolocationCoordinates object"));
+                };
+                let value = match pick {
+                    0 => Some(data.latitude),
+                    1 => Some(data.longitude),
+                    2 => Some(data.accuracy),
+                    3 => data.altitude,
+                    4 => data.altitude_accuracy,
+                    5 => data.heading,
+                    _ => data.speed,
+                };
+                Ok(match value {
+                    Some(v) => BoaValue::from(v),
+                    None => BoaValue::null(),
+                })
+            },
+        );
+        define_accessor(&coords_proto, name, Some(get), None, ctx)?;
+    }
+    store_in_refs(
+        state,
+        "__geolocation_coordinates_proto",
+        BoaValue::from(coords_proto.clone()),
+        ctx,
+    );
+    let ctor = crate::interface_registry::build_illegal_constructor(
+        ctx,
+        state,
+        "GeolocationCoordinates",
+        &coords_proto,
+    )?;
+    crate::interface_registry::define_interface_global(
+        ctx,
+        "GeolocationCoordinates",
+        BoaValue::from(ctor),
+    )?;
+
+    // GeolocationPosition proto.
+    let position_proto = JsObject::with_object_proto(ctx.intrinsics());
+    let get = native_fn(ctx, "get coords", 0, state, |this, _args, state, ctx| {
+        let Some(obj) = this.as_object() else {
+            return Err(type_error("called on a non-GeolocationPosition object"));
+        };
+        let coords = {
+            let Some(data) = obj.downcast_ref::<GeoPositionData>() else {
+                return Err(type_error("called on a non-GeolocationPosition object"));
+            };
+            data.coords.clone()
+        };
+        let proto = geo_proto(state, ctx, "__geolocation_coordinates_proto")?;
+        Ok(BoaValue::from(
+            ObjectInitializer::with_native_data_and_proto(coords, proto, ctx).build(),
+        ))
+    });
+    define_accessor(&position_proto, "coords", Some(get), None, ctx)?;
+    let get = native_fn(ctx, "get timestamp", 0, state, |this, _args, _state, _ctx| {
+        let Some(obj) = this.as_object() else {
+            return Err(type_error("called on a non-GeolocationPosition object"));
+        };
+        let Some(data) = obj.downcast_ref::<GeoPositionData>() else {
+            return Err(type_error("called on a non-GeolocationPosition object"));
+        };
+        Ok(BoaValue::from(data.timestamp))
+    });
+    define_accessor(&position_proto, "timestamp", Some(get), None, ctx)?;
+    store_in_refs(
+        state,
+        "__geolocation_position_proto",
+        BoaValue::from(position_proto.clone()),
+        ctx,
+    );
+    let ctor = crate::interface_registry::build_illegal_constructor(
+        ctx,
+        state,
+        "GeolocationPosition",
+        &position_proto,
+    )?;
+    crate::interface_registry::define_interface_global(
+        ctx,
+        "GeolocationPosition",
+        BoaValue::from(ctor),
+    )?;
+
+    // GeolocationPositionError proto + constants.
+    let error_proto = JsObject::with_object_proto(ctx.intrinsics());
+    for (name, code) in [
+        ("PERMISSION_DENIED", 1.0),
+        ("POSITION_UNAVAILABLE", 2.0),
+        ("TIMEOUT", 3.0),
+    ] {
+        crate::bindings::define_data(
+            &error_proto,
+            name,
+            BoaValue::from(code),
+            false,
+            true,
+            false,
+            ctx,
+        )?;
+    }
+    let get = native_fn(ctx, "get code", 0, state, |this, _args, _state, _ctx| {
+        let Some(obj) = this.as_object() else {
+            return Err(type_error("called on a non-GeolocationPositionError object"));
+        };
+        let Some(data) = obj.downcast_ref::<GeoErrorData>() else {
+            return Err(type_error("called on a non-GeolocationPositionError object"));
+        };
+        Ok(BoaValue::from(f64::from(data.code)))
+    });
+    define_accessor(&error_proto, "code", Some(get), None, ctx)?;
+    let get = native_fn(ctx, "get message", 0, state, |this, _args, _state, _ctx| {
+        let Some(obj) = this.as_object() else {
+            return Err(type_error("called on a non-GeolocationPositionError object"));
+        };
+        let Some(data) = obj.downcast_ref::<GeoErrorData>() else {
+            return Err(type_error("called on a non-GeolocationPositionError object"));
+        };
+        Ok(js_str(&data.message))
+    });
+    define_accessor(&error_proto, "message", Some(get), None, ctx)?;
+    store_in_refs(
+        state,
+        "__geolocation_position_error_proto",
+        BoaValue::from(error_proto.clone()),
+        ctx,
+    );
+    let ctor = crate::interface_registry::build_illegal_constructor(
+        ctx,
+        state,
+        "GeolocationPositionError",
+        &error_proto,
+    )?;
+    // Constants also on the constructor (spec).
+    if let Some(ctor_obj) = BoaValue::from(ctor.clone()).as_object() {
+        for (name, code) in [
+            ("PERMISSION_DENIED", 1.0),
+            ("POSITION_UNAVAILABLE", 2.0),
+            ("TIMEOUT", 3.0),
+        ] {
+            crate::bindings::define_data(
+                &ctor_obj,
+                name,
+                BoaValue::from(code),
+                false,
+                true,
+                false,
+                ctx,
+            )?;
+        }
+    }
+    crate::interface_registry::define_interface_global(
+        ctx,
+        "GeolocationPositionError",
+        BoaValue::from(ctor),
+    )?;
+
+    // Geolocation proto: the three methods.
+    let geo_proto_obj = JsObject::with_object_proto(ctx.intrinsics());
+    set_method(
+        &geo_proto_obj,
+        ctx,
+        state,
+        "getCurrentPosition",
+        1,
+        |_this, args, state, ctx| {
+            let (success, error) = geo_callbacks(args, "getCurrentPosition")?;
+            let outcome = geo_outcome(state);
+            schedule_geo_delivery(ctx, state, success, error, outcome);
+            Ok(BoaValue::undefined())
+        },
+    );
+    set_method(
+        &geo_proto_obj,
+        ctx,
+        state,
+        "watchPosition",
+        1,
+        |this, args, state, ctx| {
+            let (success, error) = geo_callbacks(args, "watchPosition")?;
+            let id = {
+                let Some(obj) = this.as_object() else {
+                    return Err(type_error("called on a non-Geolocation object"));
+                };
+                let Some(data) = obj.downcast_ref::<GeolocationData>() else {
+                    return Err(type_error("called on a non-Geolocation object"));
+                };
+                let id = data.next_watch.get() + 1;
+                data.next_watch.set(id);
+                data.watches.borrow_mut().insert(id, ());
+                id
+            };
+            // One delivery per watch registration; override
+            // changes do not re-notify existing watches
+            // (recorded remainder).
+            let outcome = geo_outcome(state);
+            schedule_geo_delivery(ctx, state, success, error, outcome);
+            Ok(BoaValue::from(id as f64))
+        },
+    );
+    set_method(
+        &geo_proto_obj,
+        ctx,
+        state,
+        "clearWatch",
+        1,
+        |this, args, _state, ctx| {
+            let id = args
+                .first()
+                .and_then(|v| v.to_number(ctx).ok())
+                .unwrap_or(0.0) as i64;
+            if let Some(obj) = this.as_object() {
+                if let Some(data) = obj.downcast_ref::<GeolocationData>() {
+                    data.watches.borrow_mut().remove(&id);
+                }
+            }
+            Ok(BoaValue::undefined())
+        },
+    );
+    store_in_refs(
+        state,
+        "__geolocation_proto",
+        BoaValue::from(geo_proto_obj.clone()),
+        ctx,
+    );
+    let ctor = crate::interface_registry::build_illegal_constructor(
+        ctx,
+        state,
+        "Geolocation",
+        &geo_proto_obj,
+    )?;
+    crate::interface_registry::define_interface_global(
+        ctx,
+        "Geolocation",
+        BoaValue::from(ctor),
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // install
 // ---------------------------------------------------------------------------
@@ -2959,6 +3508,7 @@ pub(crate) fn install_navigator_window(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
 ) -> Result<(), JsError> {
+    install_geolocation_interfaces(ctx, state)?;
     // navigator + performance augmentation.
     if let Some(nav) = global
         .get(js_string!("navigator"), ctx)

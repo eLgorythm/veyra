@@ -1542,6 +1542,22 @@ pub enum WorkerAction {
 /// the load finishes. A failed navigation leaves the old
 /// runtime — and its old state — in place; the engine never
 /// fakes `Complete` on a failed load.
+/// M250: geolocation override delivered to
+/// `navigator.geolocation` (engine store resolution).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GeolocationOverride {
+    Coordinates {
+        latitude: f64,
+        longitude: f64,
+        accuracy: f64,
+        altitude: Option<f64>,
+        altitude_accuracy: Option<f64>,
+        heading: Option<f64>,
+        speed: Option<f64>,
+    },
+    PositionUnavailable,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadyState {
     #[default]
@@ -1922,6 +1938,11 @@ pub struct SharedDocState {
     pub(crate) locale_override: RefCell<Option<String>>,
     pub(crate) orientation_override: RefCell<Option<String>>,
     pub(crate) screen_area_override: Cell<Option<(u32, u32)>>,
+    /// M250: BiDi geolocation override for this tab
+    /// (`None` = no override and no real provider — the
+    /// binding answers an honest error, never fabricated
+    /// coordinates).
+    pub(crate) geolocation_override: RefCell<Option<GeolocationOverride>>,
     /// Navigation-history length (M52): `window.history.length`
     /// reads this cell — the tab's history length at the time
     /// this runtime was built for the current document (the
@@ -2234,6 +2255,7 @@ impl Default for SharedDocState {
             locale_override: RefCell::new(None),
             orientation_override: RefCell::new(None),
             screen_area_override: Cell::new(None),
+            geolocation_override: RefCell::new(None),
             history_length: Cell::new(0),
             history_index: Cell::new(0),
             history_state: None,
@@ -3016,6 +3038,14 @@ impl BoaRuntime {
             old != offline
         };
         #[cfg(feature = "js")]
+        if _changed && offline {
+            // M250: going offline disconnects live
+            // WebSockets in this realm (spec network
+            // conditions: error + close 1006), before the
+            // `offline` event so handlers see final states.
+            crate::ws_bindings::disconnect_all_ws(&mut self.context, &self.state);
+        }
+        #[cfg(feature = "js")]
         if _changed {
             use crate::bindings::{wrap_event, EventState};
             let kind = if offline { "offline" } else { "online" };
@@ -3041,6 +3071,10 @@ impl BoaRuntime {
     pub fn set_locale_override(&mut self, locale: Option<&str>) {
         *self.state.borrow().shared.borrow_mut().locale_override.borrow_mut() =
             locale.map(|s| s.to_string());
+    }
+
+    pub fn set_geolocation_override(&mut self, geo: Option<GeolocationOverride>) {
+        *self.state.borrow().shared.borrow_mut().geolocation_override.borrow_mut() = geo;
     }
 
     pub fn set_screen_area_override(&mut self, area: Option<(u32, u32)>) {

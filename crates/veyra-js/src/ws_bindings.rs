@@ -478,6 +478,42 @@ fn schedule_ws_delivery(
     );
 }
 
+/// M250: disconnect every live socket (offline emulation
+/// going on): fail each CONNECTING/OPEN connection —
+/// `error` then `close` 1006 via the normal delivery job,
+/// outbound closed so the thread exits. Already-closing
+/// sockets finish their own handshake.
+pub(crate) fn disconnect_all_ws(ctx: &mut Context, state: &Rc<RefCell<HostState>>) {
+    let live: Vec<Rc<RefCell<WsState>>> = state
+        .borrow()
+        .ws_poll
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .collect();
+    for ws_state in live {
+        let should_fail = {
+            let mut s = ws_state.borrow_mut();
+            if s.ready_state > 1 {
+                false
+            } else {
+                if let Some(outbound) = s.outbound.take() {
+                    let _ = outbound.try_send(WsOutbound::Close(None));
+                }
+                s.pending_outbound.clear();
+                true
+            }
+        };
+        if should_fail {
+            schedule_ws_delivery(
+                ctx,
+                state,
+                &ws_state,
+                WsInbound::Failed("offline".to_string()),
+            );
+        }
+    }
+}
+
 /// Poll every live socket's inbound channel (called from
 /// `BoaRuntime::tick`, the M32 pump — driven by the shared
 /// `EngineActor` loop on every 10 ms `recv_timeout`, so idle
