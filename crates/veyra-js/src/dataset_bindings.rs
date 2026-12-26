@@ -402,6 +402,9 @@ fn dataset_trap_set(
             .to_string(ctx)?
             .to_std_string_lossy();
         write_data_attr(&state, &node, ctx, &key_str, &value);
+        // M251: attributeChangedCallback for custom elements
+        // (proxy traps bypass the native-call wrapper drain).
+        crate::custom_elements::process_all(&state, ctx);
         return Ok(BoaValue::from(true));
     }
     let value = args.get(2).cloned().unwrap_or_default();
@@ -426,6 +429,7 @@ fn dataset_trap_delete(
     let pkey = key.to_property_key(ctx)?;
     if let Some(key_str) = trap_key_string(&pkey) {
         remove_data_attr(&state, &node, ctx, &key_str);
+        crate::custom_elements::process_all(&state, ctx);
         return Ok(BoaValue::from(true));
     }
     let ok = target.delete_property_or_throw(pkey, ctx)?;

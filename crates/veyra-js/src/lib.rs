@@ -52,6 +52,9 @@
 
 #[cfg(feature = "js")]
 mod bindings;
+/// M251: autonomous custom elements Tier 1.
+#[cfg(feature = "js")]
+mod custom_elements;
 /// M242: declarative per-realm interface registry (name →
 /// parent → constructibility) driving interface/prototype
 /// wiring for the DOM/CSSOM/IDB families.

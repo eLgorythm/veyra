@@ -188,7 +188,7 @@ try {
       document.createEvent('MouseEvents') instanceof MouseEvent].join(',');
     o.known = [typeof fetch, typeof customElements].join(',');
     const ok = o.chain === 'true,true,true,x,true'
-      && o.known === 'function,undefined';
+      && o.known === 'function,object';
     return { ok, o };
   }));
 } catch (e) { console.error('[m248] FATAL ' + String(e?.stack ?? e)); code = 1; }

@@ -85,7 +85,14 @@ pub(crate) const INTERFACES: &[InterfaceDef] = &[
     constructible("EventTarget", None),
     illegal("Node", Some("EventTarget")),
     illegal("Element", Some("Node")),
-    illegal("HTMLElement", Some("Element")),
+    // M251: HTMLElement is [HTMLConstructor] — super() during
+    // custom-element construction returns the element.
+    InterfaceDef {
+        name: "HTMLElement",
+        parent: Some("Element"),
+        constructibility: Constructibility::HtmlConstructor,
+    },
+    illegal("CustomElementRegistry", None),
     illegal("SVGElement", Some("Element")),
     illegal("CharacterData", Some("Node")),
     constructible("Text", Some("CharacterData")),
@@ -421,7 +428,7 @@ mod tests {
         for name in [
             "Node",
             "Element",
-            "HTMLElement",
+            "CustomElementRegistry",
             "CharacterData",
             "Attr",
             "DocumentType",
@@ -450,6 +457,12 @@ mod tests {
         }
         assert_eq!(
             constructibility_of("HTMLInputElement"),
+            Some(Constructibility::HtmlConstructor)
+        );
+        // M251: HTMLElement is [HTMLConstructor] for
+        // custom-element super().
+        assert_eq!(
+            constructibility_of("HTMLElement"),
             Some(Constructibility::HtmlConstructor)
         );
         assert_eq!(

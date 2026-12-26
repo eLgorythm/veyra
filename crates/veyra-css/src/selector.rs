@@ -35,6 +35,7 @@ pub enum PseudoClass {
     Root,
     Empty,
     Modal,
+    Defined,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +211,7 @@ impl CompoundSelector {
                 PseudoClass::Root => "root".to_string(),
                 PseudoClass::Empty => "empty".to_string(),
                 PseudoClass::Modal => "modal".to_string(),
+                PseudoClass::Defined => "defined".to_string(),
             });
         }
         if let Some(pe) = &self.pseudo_element {
@@ -550,6 +552,7 @@ impl SelParser {
                         "root" => comp.pseudo_classes.push(PseudoClass::Root),
                         "empty" => comp.pseudo_classes.push(PseudoClass::Empty),
                         "modal" => comp.pseudo_classes.push(PseudoClass::Modal),
+                        "defined" => comp.pseudo_classes.push(PseudoClass::Defined),
                         "nth-child" | "nth-last-child" | "nth-of-type" => {
                             self.skip_ws();
                             if self.bump() != Some('(') {

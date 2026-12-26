@@ -566,8 +566,19 @@ where
         + 'static,
 {
     let state = state.clone();
-    let closure =
-        move |this: &BoaValue, args: &[BoaValue], ctx: &mut Context| f(this, args, &state, ctx);
+    let closure = move |this: &BoaValue, args: &[BoaValue], ctx: &mut Context| {
+        // M251: custom-element reactions drain synchronously
+        // after the native call that caused them.
+        if state.borrow().ce_active.get() {
+            let prev = crate::custom_elements::install_sink(&state);
+            let result = f(this, args, &state, ctx);
+            crate::custom_elements::process_all(&state, ctx);
+            crate::custom_elements::restore_sink(prev);
+            result
+        } else {
+            f(this, args, &state, ctx)
+        }
+    };
     // SAFETY: see the doc comment above — the closure captures only
     // `Rc<RefCell<HostState>>`, which holds no GC-managed values.
     unsafe { NativeFunction::from_closure(closure) }
@@ -589,7 +600,15 @@ where
 {
     let state = state.clone();
     let closure = move |this: &BoaValue, args: &[BoaValue], ctx: &mut Context| {
-        f(this, args, &state, id, ctx)
+        if state.borrow().ce_active.get() {
+            let prev = crate::custom_elements::install_sink(&state);
+            let result = f(this, args, &state, id, ctx);
+            crate::custom_elements::process_all(&state, ctx);
+            crate::custom_elements::restore_sink(prev);
+            result
+        } else {
+            f(this, args, &state, id, ctx)
+        }
     };
     // SAFETY: see `make_native` — the closure captures only
     // `Rc<RefCell<HostState>>` and a plain `u64`.
@@ -1745,6 +1764,23 @@ pub(crate) fn is_browsing_document(state: &Rc<RefCell<HostState>>, root: &NodeRe
 }
 
 fn prototype_for(node: &NodeRef, ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> JsObject {
+    // M251: defined custom elements wrap with the constructor's
+    // prototype (instanceof X / HTMLElement chain).
+    if state.borrow().ce_active.get() {
+        let tag = {
+            let b = node.borrow();
+            if matches!(b.namespace(), Some(Namespace::Html)) {
+                b.tag_name_lower()
+            } else {
+                None
+            }
+        };
+        if let Some(tag) = tag {
+            if let Some(proto) = crate::custom_elements::custom_proto_for(state, &tag, ctx) {
+                return proto;
+            }
+        }
+    }
     // One borrow for the kind + tag + namespace: a second
     // `node.borrow()` inside the match would panic (already borrowed).
     // Namespace dispatches FIRST (M86): a parsed `<svg>` is an
@@ -7374,6 +7410,8 @@ fn build_document_proto(
             let _ = remove_child(&parent, &node);
             mark_mutated(state);
         }
+        // M251: adoptedCallback for custom elements.
+        crate::custom_elements::on_adopt(state, ctx, &node);
         Ok(BoaValue::from(wrap_node(&node, ctx, state)))
     });
     set_method(&proto, ctx, state, "getElementById", 1, |this, args, state, ctx| {
@@ -7525,6 +7563,10 @@ fn build_document_proto(
             return Err(type_error(format!("invalid tag name {tag:?}")));
         }
         let element = Node::element(&tag);
+        // M251: defined custom element — run its constructor.
+        if let Some(obj) = crate::custom_elements::create_element_hook(state, ctx, &element) {
+            return Ok(BoaValue::from(obj));
+        }
         Ok(BoaValue::from(wrap_node(&element, ctx, state)))
     });
     // `document.createDocumentFragment()` (M180).
@@ -7572,6 +7614,9 @@ fn build_document_proto(
                     )
                 })?;
         let element = Node::element_ns(&qualified_name, namespace.unwrap_or(Namespace::None));
+        if let Some(obj) = crate::custom_elements::create_element_hook(state, ctx, &element) {
+            return Ok(BoaValue::from(obj));
+        }
         Ok(BoaValue::from(wrap_node(&element, ctx, state)))
     });
     set_method(&proto, ctx, state, "createTextNode", 1, |this, args, state, ctx| {
@@ -15544,8 +15589,13 @@ pub(crate) fn install_globals(
     // `prototype`).
     let html_element_proto = build_html_element_proto(&element_proto)?;
     let element_ctor = build_abstract_constructor(ctx, state, "Element", &element_proto)?;
-    let html_element_ctor =
-        build_abstract_constructor(ctx, state, "HTMLElement", &html_element_proto)?;
+    // M251: [HTMLConstructor] — super() during custom-element
+    // construction returns the element being constructed.
+    let html_element_ctor = crate::custom_elements::build_html_element_constructor(
+        ctx,
+        state,
+        &html_element_proto,
+    )?;
     // M67: `SVGElement` — the driver needs the global to
     // exist: Puppeteer's `isIntersectingViewport` (hence every
     // `page.click`) evaluates `element instanceof SVGElement`.
@@ -16725,6 +16775,9 @@ pub(crate) fn install_globals(
     // Storage/Close/Animation/Transition/BeforeUnload/
     // Submit/FormData/Toggle).
     crate::event_ctors::install_event_ctors(&global, ctx, state)?;
+
+    // M251: autonomous custom elements registry.
+    crate::custom_elements::install_custom_elements(&global, ctx, state)?;
 
     // M194 (issue 109): Symbol.toStringTag on every host
     // prototype + singleton, once all constructors exist.

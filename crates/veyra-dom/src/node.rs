@@ -919,6 +919,8 @@ fn is_ancestor(possible_ancestor: &NodeRef, node: &NodeRef) -> bool {
 
 /// Detach `child` from its current parent, if any.
 pub fn detach(child: &NodeRef) {
+    let had_parent = parent_node(child).is_some();
+    let was_connected = crate::reactions::is_connected(child);
     if let Some(parent) = parent_node(child) {
         // M236: pre-remove live-range step (move = remove +
         // insert; boundaries inside the moved subtree relocate
@@ -936,6 +938,12 @@ pub fn detach(child: &NodeRef) {
         parent.children.retain(|c| !Rc::ptr_eq(c, child));
     }
     child.borrow_mut().parent = None;
+    if had_parent {
+        crate::reactions::emit(crate::reactions::ReactionEvent::Removed(
+            child.clone(),
+            was_connected,
+        ));
+    }
 }
 
 /// M207 A200-M23: pre-validate every child of a fragment before
@@ -987,7 +995,9 @@ pub fn append_child(parent: &NodeRef, child: NodeRef) -> Result<(), DomError> {
     detach(&child);
     child.borrow_mut().parent = Some(Rc::downgrade(parent));
     crate::live_range::on_insert(parent, parent.borrow().children.len(), 1);
-    parent.borrow_mut().children.push(child);
+    parent.borrow_mut().children.push(child.clone());
+    let connected = crate::reactions::is_connected(&child);
+    crate::reactions::emit(crate::reactions::ReactionEvent::Inserted(child, connected));
     Ok(())
 }
 
@@ -1038,7 +1048,9 @@ pub fn insert_before(
         .position(|c| Rc::ptr_eq(c, reference))
         .unwrap_or(index.min(parent.borrow().children.len()));
     crate::live_range::on_insert(parent, index, 1);
-    parent.borrow_mut().children.insert(index, child);
+    parent.borrow_mut().children.insert(index, child.clone());
+    let connected = crate::reactions::is_connected(&child);
+    crate::reactions::emit(crate::reactions::ReactionEvent::Inserted(child, connected));
     Ok(())
 }
 
@@ -1051,8 +1063,13 @@ pub fn remove_child(parent: &NodeRef, child: &NodeRef) -> Result<NodeRef, DomErr
         .position(|c| Rc::ptr_eq(c, child))
         .ok_or(DomError::NotAChild)?;
     crate::live_range::on_pre_remove(parent, index, child);
+    let was_connected = crate::reactions::is_connected(child);
     let removed = parent.borrow_mut().children.remove(index);
     removed.borrow_mut().parent = None;
+    crate::reactions::emit(crate::reactions::ReactionEvent::Removed(
+        removed.clone(),
+        was_connected,
+    ));
     Ok(removed)
 }
 

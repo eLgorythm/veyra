@@ -2605,6 +2605,14 @@ pub(crate) struct HostState {
     /// M234: next lock request id.
     #[cfg(feature = "js")]
     pub next_lock_id: u64,
+    /// M251: custom-elements registry state for this realm
+    /// (per-realm isolation: another realm/tab has its own).
+    #[cfg(feature = "js")]
+    pub ce: crate::custom_elements::CeState,
+    /// M251: cheap gate for the native-call reaction drain —
+    /// false until the first successful define().
+    #[cfg(feature = "js")]
+    pub ce_active: std::cell::Cell<bool>,
 }
 
 /// M234: one pending `requestIdleCallback`.
@@ -2755,6 +2763,10 @@ impl HostState {
             lock_requests: std::collections::HashMap::new(),
             #[cfg(feature = "js")]
             next_lock_id: 1,
+            #[cfg(feature = "js")]
+            ce: crate::custom_elements::CeState::default(),
+            #[cfg(feature = "js")]
+            ce_active: std::cell::Cell::new(false),
         }
     }
 }

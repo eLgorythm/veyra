@@ -8,6 +8,7 @@ pub mod event;
 pub mod live_range;
 pub mod names;
 pub mod node;
+pub mod reactions;
 pub mod serialize;
 pub mod traversal;
 

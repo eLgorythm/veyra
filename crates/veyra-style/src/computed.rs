@@ -1493,6 +1493,9 @@ fn sharing_sensitivity(compiled: &[CompiledRule]) -> u8 {
                 PseudoClass::Not(inner) => scan_compound(inner, bits),
                 PseudoClass::Modal => *bits |= 16,
                 PseudoClass::Root => {}
+                // :defined depends on upgrade state (M251):
+                // bit 32 adds it to the sharing key.
+                PseudoClass::Defined => *bits |= 32,
             }
         }
     }
@@ -1571,7 +1574,7 @@ fn sharing_key(
     use crate::matching::{sibling_position, type_position};
     let mut h = FxHasher::default();
     h.write_u64(parent_key);
-    let borrowed = node.borrow();
+    let mut borrowed = node.borrow();
     h.write(borrowed.tag_name().unwrap_or("").as_bytes());
     if let veyra_dom::NodeKind::Element(data) = &borrowed.kind {
         feed_attrs(&mut h, &data.attributes);
@@ -1586,6 +1589,11 @@ fn sharing_key(
     }
     if sens & 16 != 0 {
         h.write_u8(borrowed.dialog_modal as u8);
+    }
+    if sens & 32 != 0 {
+        drop(borrowed);
+        h.write_u8(veyra_dom::reactions::is_defined(node) as u8);
+        borrowed = node.borrow();
     }
     if sens & 8 != 0 {
         let has_kids = borrowed

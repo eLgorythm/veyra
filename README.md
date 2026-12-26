@@ -202,6 +202,7 @@ raw protocol checks, and the JS compatibility suite.
 | M248 | 2026-12-26 | audit small-fix batch: select.remove, legacy init* events, relList, UIEvent view, charset/CDATA/PI, caretPositionFromPoint, Storage/TreeWalker ctors, on* remainder, window scroll flush |
 | M249 | 2026-12-26 | BiDi emulation 1a: scoped store (global/userContext/context), timezone/locale partial, UA, touch, orientation, screenSettings, 4 explicit unsupported (58/69 commands known: 4 real, 2 partial, 4 unsupported of 10 emulation) |
 | M250 | 2026-12-26 | BiDi emulation 1b: geolocation (+ navigator.geolocation API), mediaFeatures partial (2/29), network offline per tab + WebSocket disconnect, scripting per tab (62/69 commands known; emulation 14/14 known: 7 real, 3 partial, 4 unsupported) |
+| M251 | 2026-12-27 | customElements autonomous Tier 1: registry define/get/getName/whenDefined/upgrade, lifecycle connected/disconnected/attributeChanged/adopted, parser upgrade, :defined; customized built-ins/form-associated explicit NotSupportedError, ElementInternals absent |
 
 ## Project Structure
 

@@ -281,6 +281,7 @@ fn matches_pseudo(node: &NodeRef, pc: &PseudoClass, ctx: &mut MatchContext) -> b
             let b = node.borrow();
             b.dialog_modal && b.get_attribute("open").is_some()
         }
+        PseudoClass::Defined => veyra_dom::reactions::is_defined(node),
         PseudoClass::Not(inner) => !matches_compound(node, inner, ctx),
     }
 }

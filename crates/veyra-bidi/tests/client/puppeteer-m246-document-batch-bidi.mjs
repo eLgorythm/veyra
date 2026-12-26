@@ -320,7 +320,7 @@ try {
       new DOMParser().parseFromString('<x/>', 'text/xml').documentElement.tagName].join(',');
     o.known = [typeof fetch, typeof MutationObserver, typeof customElements].join(',');
     const ok = o.chain === 'true,true,true,true,true,true,x'
-      && o.known === 'function,function,undefined';
+      && o.known === 'function,function,object';
     return { ok, o };
   }));
 } catch (e) { console.error('[m246] FATAL ' + String(e?.stack ?? e)); code = 1; }
