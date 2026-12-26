@@ -347,7 +347,9 @@ async function main() {
         arguments: [{ type: 'string', value: 'a' }],
       }),
       'addPreloadScript (arguments)',
-      'unsupported operation',
+      // M245: non-channel argument is invalid argument now
+      // (one channel argument registers for script.message).
+      'invalid argument',
     );
     expectError(
       await call('script.addPreloadScript', {

@@ -339,7 +339,7 @@ pub use import_map::ImportMap;
 pub use loader::{resolve_specifier, same_origin, ModuleFetchHook};
 pub use runtime::{
     AsyncFetchHook, AsyncFetchRequest, BoaRuntime, CallArgument, ConsoleEntry, ConsoleLevel,
-    FetchHook, WsCookieHook, DocumentCookieHook, FetchResult, HitTestHook,
+    FetchHook, PromptHook, WsCookieHook, DocumentCookieHook, FetchResult, HitTestHook,
     HistoryAction, ImageHook, ImageState, InputEventInit, JsError, JsObjectId, JsRuntime, JsValue,
     KeyEventKind, KeyboardEventInit, LayoutHook, MouseEventInit, ObjectProperty, ReadyState, SerializedValue,
     FrameEntry, FrameRegistry, ScrollHook, SelectedFile, StyleHook, SubmitAction, TouchEventInit, TouchPoint, AwaitedStart,

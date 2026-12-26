@@ -220,6 +220,7 @@ pub fn run_resource_fuzz(iterations: usize, seed: u64) -> i32 {
                 module_credentials: None,
                 referrer_policy: None,
                 top_level: None,
+                headers: Vec::new(),
             };
             let outcome = loader.fetch(&req);
             let stats = loader.stats();

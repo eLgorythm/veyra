@@ -665,7 +665,30 @@ fn permissions_query(
         .and_then(|v| v.to_string(ctx).ok())
         .map(|s| s.to_std_string_lossy())
         .unwrap_or_default();
-    let state_str: &str = match name.as_str() {
+    // M245: an explicit state set via BiDi
+    // `permissions.setPermission` wins over the defaults.
+    let explicit: Option<String> = {
+        let borrowed = state.borrow();
+        let shared = borrowed.shared.borrow();
+        let origin = shared
+            .document_url
+            .as_deref()
+            .and_then(origin_of);
+        shared
+            .clipboard
+            .as_ref()
+            .and_then(|store| {
+                store
+                    .borrow()
+                    .permission_state(&name, origin.as_deref())
+                    .map(|s| s.to_string())
+            })
+    };
+    let state_owned: String;
+    let state_str: &str = if let Some(explicit) = explicit {
+        state_owned = explicit;
+        &state_owned
+    } else { match name.as_str() {
         "clipboard-read" | "clipboard-write" => {
             let (store, doc_url) = {
                 let borrowed = state.borrow();
@@ -694,7 +717,7 @@ fn permissions_query(
             let value = err.into_opaque(ctx)?;
             return crate::bindings::promise_reject(ctx, value);
         }
-    };
+    } };
     let proto = event_target_sub_proto(ctx, state, "PermissionStatus")
         .map_err(|e| type_error(e.message))?;
     let (obj, _listeners) = build_event_target_object(ctx, state, &proto);
@@ -702,6 +725,28 @@ fn permissions_query(
     let _ = obj.set(js_string!("state"), js_str(state_str), false, ctx);
     let _ = obj.set(js_string!("onchange"), BoaValue::null(), false, ctx);
     promise_resolve(ctx, BoaValue::from(obj))
+}
+
+/// M245: the dialog message argument as a string.
+fn dialog_message(args: &[BoaValue], ctx: &mut Context) -> String {
+    match args.first() {
+        Some(v) if !v.is_undefined() => {
+            v.to_string(ctx).map(|s| s.to_std_string_lossy()).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+/// M245: consult the prompt hook without holding any
+/// RefCell borrow across the (possibly blocking) call.
+fn run_prompt_hook(
+    state: &Rc<RefCell<HostState>>,
+    kind: &str,
+    message: &str,
+    default: Option<&str>,
+) -> Option<(bool, Option<String>)> {
+    let hook = state.borrow().shared.borrow().prompt_hook.clone()?;
+    hook(kind, message, default)
 }
 
 fn build_permissions(
@@ -2937,16 +2982,39 @@ pub(crate) fn install_navigator_window(
     });
     define_accessor(global, "status", Some(get), Some(set), ctx)?;
 
-    // Dialogs: immediately dismissed (headless auto-dismiss;
-    // no dialog UI / automation interception yet).
-    set_method(global, ctx, state, "alert", 0, |_this, _args, _state, _ctx| {
+    // Dialogs (M245): when a BiDi session is handling user
+    // prompts, the prompt hook blocks this thread until
+    // `browsingContext.handleUserPrompt` (or its bound)
+    // decides; with no handler the hook returns `None` and
+    // the dialog auto-dismisses exactly as before
+    // (confirm -> false, prompt -> null).
+    set_method(global, ctx, state, "alert", 0, |_this, args, state, ctx| {
+        let message = dialog_message(args, ctx);
+        let _ = run_prompt_hook(state, "alert", &message, None);
         Ok(BoaValue::undefined())
     });
-    set_method(global, ctx, state, "confirm", 0, |_this, _args, _state, _ctx| {
-        Ok(js_bool(false))
+    set_method(global, ctx, state, "confirm", 0, |_this, args, state, ctx| {
+        let message = dialog_message(args, ctx);
+        let accepted = run_prompt_hook(state, "confirm", &message, None)
+            .map(|(accepted, _)| accepted)
+            .unwrap_or(false);
+        Ok(js_bool(accepted))
     });
-    set_method(global, ctx, state, "prompt", 0, |_this, _args, _state, _ctx| {
-        Ok(BoaValue::null())
+    set_method(global, ctx, state, "prompt", 0, |_this, args, state, ctx| {
+        let message = dialog_message(args, ctx);
+        let default = match args.get(1) {
+            Some(v) if !v.is_undefined() => {
+                Some(v.to_string(ctx).map(|s| s.to_std_string_lossy()).unwrap_or_default())
+            }
+            _ => None,
+        };
+        match run_prompt_hook(state, "prompt", &message, default.as_deref()) {
+            Some((true, user_text)) => Ok(js_str(
+                user_text.as_deref().or(default.as_deref()).unwrap_or(""),
+            )),
+            Some((false, _)) => Ok(BoaValue::null()),
+            None => Ok(BoaValue::null()),
+        }
     });
     set_method(global, ctx, state, "print", 0, |_this, _args, _state, _ctx| {
         Ok(BoaValue::undefined())

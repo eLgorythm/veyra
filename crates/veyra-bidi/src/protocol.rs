@@ -38,6 +38,8 @@ pub mod error_code {
     pub const NO_SUCH_HANDLE: &str = "no such handle";
     pub const NO_SUCH_INTERCEPT: &str = "no such intercept";
     pub const NO_SUCH_REQUEST: &str = "no such request";
+    pub const NO_SUCH_ALERT: &str = "no such alert";
+    pub const NO_SUCH_NETWORK_DATA: &str = "no such network data";
     pub const NO_SUCH_SCRIPT: &str = "no such script";
     pub const NO_SUCH_USER_CONTEXT: &str = "no such user context";
     pub const SESSION_NOT_CREATED: &str = "session not created";

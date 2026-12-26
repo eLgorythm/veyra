@@ -195,6 +195,7 @@ raw protocol checks, and the JS compatibility suite.
 | M241 | 2026-12-25 | remaining IDL reflection + micro wrong-behavior + scroll flush |
 | M242 | 2026-12-25 | interface registry + instanceof chains, live computed style/attributes |
 | M243 | 2026-12-25 | DOMParser: inert text/html + honest XML subset, parsererror documents |
+| M245 | 2026-12-26 | BiDi remaining surface: user prompts, extra headers, data collectors, permissions, downloads, fragment/failed/aborted navigation, script.message (48/69 commands, 24/24 events) |
 
 ## Project Structure
 

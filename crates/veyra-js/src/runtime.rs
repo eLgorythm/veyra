@@ -266,6 +266,15 @@ pub type WsCookieHook = Rc<dyn Fn(&str, Option<&str>) -> Option<String>>;
 /// cookie jar in the engine.
 pub type DocumentCookieHook = Rc<dyn Fn(&str, Option<&str>) -> String>;
 
+/// M245: user-prompt hook (BiDi `handleUserPrompt`): called
+/// with (type, message, default value) from alert/confirm/
+/// prompt; returns (accepted, user text). `None` from the
+/// hook = no automation handler — the binding auto-dismisses
+/// exactly as before M245. The hook may BLOCK the JS thread
+/// waiting for the automation decision (the network-pause
+/// model); it must bound that wait itself.
+pub type PromptHook = Rc<dyn Fn(&str, &str, Option<&str>) -> Option<(bool, Option<String>)>>;
+
 pub type FetchHook = Rc<
     dyn Fn(
             &str,
@@ -1325,6 +1334,75 @@ pub(crate) const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 /// `(permission, origin)` pairs — permission is the web
 /// name (`clipboard-read` / `clipboard-write`), origin the
 /// serialized origin or `"*"` for all origins.
+/// M245: a Boa value as a BiDi RemoteValue JSON shape for
+/// `script.message` channel data. Primitives exact; arrays
+/// and plain objects recursively (depth-capped); anything
+/// else degrades to its string form — channel data is
+/// automation payload, never page-observable.
+#[cfg(feature = "js")]
+fn remote_value_json(value: &BoaValue, ctx: &mut Context, depth: usize) -> serde_json::Value {
+    if value.is_undefined() {
+        return serde_json::json!({"type": "undefined"});
+    }
+    if value.is_null() {
+        return serde_json::json!({"type": "null"});
+    }
+    if let Some(b) = value.as_boolean() {
+        return serde_json::json!({"type": "boolean", "value": b});
+    }
+    if let Some(n) = value.as_number() {
+        return if n.is_finite() {
+            serde_json::json!({"type": "number", "value": n})
+        } else {
+            serde_json::json!({"type": "number", "value": n.to_string()})
+        };
+    }
+    if let Some(s) = value.as_string() {
+        return serde_json::json!({"type": "string", "value": s.to_std_string_lossy()});
+    }
+    if let Some(big) = value.as_bigint() {
+        return serde_json::json!({"type": "bigint", "value": big.to_string()});
+    }
+    if depth < 8 {
+        if let Some(obj) = value.as_object() {
+            if obj.is_array() {
+                let len = obj
+                    .get(boa_engine::js_string!("length"), ctx)
+                    .ok()
+                    .and_then(|v| v.as_number())
+                    .unwrap_or(0.0) as usize;
+                let items: Vec<serde_json::Value> = (0..len.min(1024))
+                    .map(|i| {
+                        obj.get(i as u32, ctx)
+                            .map(|v| remote_value_json(&v, ctx, depth + 1))
+                            .unwrap_or_else(|_| serde_json::json!({"type": "undefined"}))
+                    })
+                    .collect();
+                return serde_json::json!({"type": "array", "value": items});
+            }
+            if let Ok(keys) = obj.own_property_keys(ctx) {
+                let mut pairs = Vec::new();
+                for key in keys {
+                    if let boa_engine::property::PropertyKey::String(name) = key {
+                        let name = name.to_std_string_lossy();
+                        if let Ok(v) = obj.get(boa_engine::JsString::from(name.as_str()), ctx) {
+                            pairs.push(serde_json::json!([
+                                name,
+                                remote_value_json(&v, ctx, depth + 1)
+                            ]));
+                        }
+                    }
+                }
+                return serde_json::json!({"type": "object", "value": pairs});
+            }
+        }
+    }
+    serde_json::json!({
+        "type": "string",
+        "value": value.to_string(ctx).map(|s| s.to_std_string_lossy()).unwrap_or_default()
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct ClipboardStore {
     pub text: String,
@@ -1332,6 +1410,10 @@ pub struct ClipboardStore {
     /// / unknown writer, or nothing written yet).
     pub writer_origin: Option<String>,
     granted: std::collections::HashSet<(String, String)>,
+    /// M245: explicit permission states set via BiDi
+    /// `permissions.setPermission`: (name, origin) -> state
+    /// ("granted"/"denied"/"prompt"); origin "*" = all.
+    states: std::collections::HashMap<(String, String), String>,
 }
 
 impl ClipboardStore {
@@ -1352,6 +1434,35 @@ impl ClipboardStore {
     /// Drop every grant (CDP `Browser.resetPermissions`).
     pub fn reset_permissions(&mut self) {
         self.granted.clear();
+        self.states.clear();
+    }
+
+    /// M245: set one permission state (BiDi
+    /// `permissions.setPermission`). "granted" also records
+    /// the grant so clipboard enforcement agrees; other
+    /// states drop any grant for the pair.
+    pub fn set_permission_state(&mut self, permission: &str, origin: Option<&str>, state: &str) {
+        let origin = origin.unwrap_or("*").to_string();
+        self.states
+            .insert((permission.to_string(), origin.clone()), state.to_string());
+        if state == "granted" {
+            self.granted.insert((permission.to_string(), origin));
+        } else {
+            self.granted.remove(&(permission.to_string(), origin));
+        }
+    }
+
+    /// M245: the explicit state for (permission, origin), if
+    /// set — exact origin wins over the "*" entry.
+    pub fn permission_state(&self, permission: &str, origin: Option<&str>) -> Option<&str> {
+        if let Some(o) = origin {
+            if let Some(state) = self.states.get(&(permission.to_string(), o.to_string())) {
+                return Some(state);
+            }
+        }
+        self.states
+            .get(&(permission.to_string(), "*".to_string()))
+            .map(|s| s.as_str())
     }
 
     pub fn has_grant(&self, permission: &str, origin: Option<&str>) -> bool {
@@ -1730,6 +1841,8 @@ pub struct SharedDocState {
     /// (`BoaRuntime::set_fetch_hook`). `None` means `fetch()` is
     /// unavailable and rejects with a `TypeError`.
     pub(crate) fetch_hook: Option<FetchHook>,
+    /// M245: user-prompt hook (`BoaRuntime::set_prompt_hook`).
+    pub(crate) prompt_hook: Option<PromptHook>,
     /// M220 A200-M7: WebSocket handshake cookie hook.
     pub(crate) ws_cookie_hook: Option<WsCookieHook>,
     /// M233: `document.cookie` host hook.
@@ -2083,6 +2196,7 @@ impl Default for SharedDocState {
             mutated: false,
             mutation_generation: Rc::new(Cell::new(0)),
             fetch_hook: None,
+            prompt_hook: None,
             ws_cookie_hook: None,
             document_cookie_hook: None,
             async_fetch_hook: None,
@@ -3331,6 +3445,53 @@ impl BoaRuntime {
     /// engine's HTTP client. Without a hook, `fetch()` rejects.
     pub fn set_fetch_hook(&mut self, hook: FetchHook) {
         self.state.borrow().shared.borrow_mut().fetch_hook = Some(hook);
+    }
+
+    /// Install the user-prompt hook (M245, BiDi dialog).
+    pub fn set_prompt_hook(&mut self, hook: PromptHook) {
+        self.state.borrow().shared.borrow_mut().prompt_hook = Some(hook);
+    }
+
+    /// M245: install the BiDi preload-script channel send
+    /// function as `globalThis.__veyra_bidi_channel` for one
+    /// preload run. The dispatch-wrapped preload source
+    /// captures and deletes the global before page scripts
+    /// run; the closure keeps working when the preload stores
+    /// the send function. `callback` receives the channel
+    /// name and the data as a BiDi RemoteValue JSON shape.
+    pub fn install_bidi_channel(
+        &mut self,
+        channel: String,
+        callback: Rc<dyn Fn(String, serde_json::Value)>,
+    ) {
+        #[cfg(not(feature = "js"))]
+        {
+            let _ = (channel, callback);
+        }
+        #[cfg(feature = "js")]
+        {
+        let func = crate::bindings::native_fn(
+            &mut self.context,
+            "__veyra_bidi_channel",
+            1,
+            &self.state,
+            move |_this, args, _state, ctx| {
+                let data = args
+                    .first()
+                    .map(|v| remote_value_json(v, ctx, 0))
+                    .unwrap_or_else(|| serde_json::json!({"type": "undefined"}));
+                callback(channel.clone(), data);
+                Ok(BoaValue::undefined())
+            },
+        );
+        let global = self.context.global_object();
+        let _ = global.set(
+            boa_engine::js_string!("__veyra_bidi_channel"),
+            BoaValue::from(func),
+            false,
+            &mut self.context,
+        );
+        }
     }
 
     /// Install the WebSocket cookie hook (M220 A200-M7).

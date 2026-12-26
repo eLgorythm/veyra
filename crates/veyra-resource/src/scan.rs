@@ -165,6 +165,7 @@ pub fn scan_resources(html: &str, base_url: &str, context_id: &str) -> Vec<Resou
                 module_credentials: None,
                 referrer_policy: None,
                 top_level: None,
+                headers: Vec::new(),
             });
         }
     }

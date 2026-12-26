@@ -87,7 +87,8 @@ use crate::capped::{
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use veyra_core::{document_base_url, img_element_source_url, parse_url};
 use veyra_net::{FetchRequest, RequestContext, RequestKind};
@@ -763,6 +764,161 @@ impl TabJs {
 /// re-stored afterwards (`record_document_body`).
 /// The `load` milestone is NOT here: it is emitted by the
 /// actor from the navigate reply, exactly as before.
+
+/// M245: one automation-broker event (BiDi user prompt /
+/// script channel). The actor installs the sink that maps
+/// these onto its `TargetEvent` broadcast; the engine only
+/// knows tab + user-context ids.
+#[derive(Debug, Clone)]
+pub enum BrokerEvent {
+    PromptOpened {
+        tab_id: u64,
+        context_id: String,
+        kind: String,
+        message: String,
+        default_value: Option<String>,
+    },
+    PromptClosed {
+        tab_id: u64,
+        context_id: String,
+        accepted: bool,
+        user_text: Option<String>,
+    },
+    ScriptMessage {
+        tab_id: u64,
+        context_id: String,
+        channel: String,
+        data: serde_json::Value,
+    },
+}
+
+/// M245: shared broker between the engine thread (JS dialog
+/// bindings block here) and the BiDi server tasks
+/// (`handleUserPrompt` resolves here — it cannot go through
+/// the actor command queue, which is blocked inside the
+/// very evaluate that opened the prompt; same reason the
+/// network pause decision bypasses the queue). Prompts only
+/// block while `enabled` (a BiDi session subscribed to
+/// userPromptOpened); otherwise dialogs auto-dismiss as
+/// before. The wait is bounded so a prompt with no handler
+/// never hangs the session forever.
+pub struct AutomationBroker {
+    enabled: AtomicBool,
+    pending: Mutex<HashMap<u64, mpsc::Sender<(bool, Option<String>)>>>,
+    sink: Mutex<Option<Arc<dyn Fn(BrokerEvent) + Send + Sync>>>,
+}
+
+impl AutomationBroker {
+    pub fn new() -> Self {
+        AutomationBroker {
+            enabled: AtomicBool::new(false),
+            pending: Mutex::new(HashMap::new()),
+            sink: Mutex::new(None),
+        }
+    }
+
+    pub fn set_sink(&self, sink: Arc<dyn Fn(BrokerEvent) + Send + Sync>) {
+        *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    fn emit(&self, event: BrokerEvent) {
+        let sink = self
+            .sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// Open a prompt on `tab_id` and block for the decision.
+    /// `None` = not enabled (auto-dismiss). On timeout the
+    /// prompt is dismissed and the closed event still fires.
+    pub fn open_prompt(
+        &self,
+        tab_id: u64,
+        context_id: &str,
+        kind: &str,
+        message: &str,
+        default_value: Option<&str>,
+    ) -> Option<(bool, Option<String>)> {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tab_id, tx);
+        self.emit(BrokerEvent::PromptOpened {
+            tab_id,
+            context_id: context_id.to_string(),
+            kind: kind.to_string(),
+            message: message.to_string(),
+            default_value: default_value.map(|d| d.to_string()),
+        });
+        let decision = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or((false, None));
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&tab_id);
+        self.emit(BrokerEvent::PromptClosed {
+            tab_id,
+            context_id: context_id.to_string(),
+            accepted: decision.0,
+            user_text: decision.1.clone(),
+        });
+        Some(decision)
+    }
+
+    /// Resolve the pending prompt on `tab_id`. `false` when
+    /// no prompt is open there (BiDi `no such alert`).
+    pub fn handle_prompt(
+        &self,
+        tab_id: u64,
+        accepted: bool,
+        user_text: Option<String>,
+    ) -> bool {
+        let tx = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&tab_id);
+        match tx {
+            Some(tx) => tx.send((accepted, user_text)).is_ok(),
+            None => false,
+        }
+    }
+
+    pub fn script_message(
+        &self,
+        tab_id: u64,
+        context_id: &str,
+        channel: String,
+        data: serde_json::Value,
+    ) {
+        self.emit(BrokerEvent::ScriptMessage {
+            tab_id,
+            context_id: context_id.to_string(),
+            channel,
+            data,
+        });
+    }
+}
+
+impl Default for AutomationBroker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum NavigationMilestone {
     Started { loader_id: String, url: String },
@@ -784,6 +940,17 @@ pub enum NavigationMilestone {
     /// the variant exists so the engine can fire subresource
     /// starts without implying they are the document triplet.
     NetworkEvents { events: Vec<NetworkEvent> },
+    /// M245: a navigation became a download (attachment /
+    /// non-HTML response under an allowing download
+    /// behavior, or denied). `filepath` is where the body
+    /// was written (`None` when denied / write failed).
+    DownloadWillBegin { url: String, filename: String },
+    DownloadEnd {
+        url: String,
+        filename: String,
+        filepath: Option<String>,
+        complete: bool,
+    },
 }
 
 /// A navigation-milestone sink, installed by a shell around
@@ -820,6 +987,110 @@ pub enum AutomationEvent {
         node: NodeRef,
         multiple: bool,
     },
+}
+
+/// M245: extra request headers by scope. Later scopes win
+/// per header name (navigable > userContext > global).
+#[derive(Debug, Default)]
+pub struct ExtraHeaders {
+    pub global: Vec<(String, String)>,
+    pub by_context: HashMap<String, Vec<(String, String)>>,
+    pub by_tab: HashMap<u64, Vec<(String, String)>>,
+}
+
+impl ExtraHeaders {
+    pub fn resolve(&self, tab_id: Option<u64>, context: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut apply = |headers: &[(String, String)]| {
+            for (name, value) in headers {
+                out.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+                out.push((name.clone(), value.clone()));
+            }
+        };
+        apply(&self.global);
+        if let Some(h) = self.by_context.get(context) {
+            apply(h);
+        }
+        if let Some(h) = tab_id.and_then(|t| self.by_tab.get(&t)) {
+            apply(h);
+        }
+        out
+    }
+}
+
+/// M245: download filename from Content-Disposition, else
+/// the URL's last path segment, else "download". Path
+/// separators are stripped (a server must not choose where
+/// on disk the file lands).
+fn download_filename(resp: &HttpResponse) -> String {
+    if let Some(cd) = resp.header("content-disposition") {
+        for part in cd.split(';') {
+            let part = part.trim();
+            if let Some(value) = part.strip_prefix("filename=") {
+                let name = value.trim().trim_matches('"');
+                let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    let path = resp
+        .final_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&resp.final_url);
+    let last = path.rsplit('/').next().unwrap_or("");
+    if last.is_empty() {
+        "download".to_string()
+    } else {
+        last.to_string()
+    }
+}
+
+/// M245: write a download body, uniquifying the name.
+fn write_download(folder: &str, filename: &str, body: &[u8]) -> std::io::Result<String> {
+    std::fs::create_dir_all(folder)?;
+    let mut path = std::path::Path::new(folder).join(filename);
+    let mut n = 1;
+    while path.exists() {
+        let stem = std::path::Path::new(filename)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| filename.to_string());
+        let ext = std::path::Path::new(filename)
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        path = std::path::Path::new(folder).join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    std::fs::write(&path, body)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// M245: merge extra headers over a request's own headers
+/// (extra wins per name, like Puppeteer's
+/// setExtraHTTPHeaders overriding page headers).
+fn merge_extra_headers(
+    headers: &[(String, String)],
+    extra: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(n, _)| !extra.iter().any(|(e, _)| e.eq_ignore_ascii_case(n)))
+        .cloned()
+        .collect();
+    out.extend(extra.iter().cloned());
+    out
+}
+
+/// M245: one `browser.setDownloadBehavior` entry.
+#[derive(Debug, Clone)]
+pub struct DownloadBehavior {
+    /// "allowed" | "denied" | "default".
+    pub behavior: String,
+    pub destination_folder: Option<String>,
 }
 
 pub struct Engine {
@@ -1092,6 +1363,17 @@ pub struct Engine {
     /// When set, `navigate_network` and `fetch_many_logged` consult
     /// it before fetching (and `start_preload` returns early).
     interception_hook: Option<InterceptionHook>,
+    /// M245: shared automation broker (user prompts +
+    /// script channels). The actor replaces this with its
+    /// own Arc and installs the event sink.
+    automation_broker: Arc<AutomationBroker>,
+    /// M245: BiDi `network.setExtraHeaders` store, shared
+    /// with runtime hook closures so a set applies to the
+    /// next request without a navigation.
+    extra_headers: Rc<RefCell<ExtraHeaders>>,
+    /// M245: BiDi `browser.setDownloadBehavior` per user
+    /// context (`None` key = global default entry).
+    download_behaviors: HashMap<Option<String>, DownloadBehavior>,
     /// M50: tab ids with the HTTP cache disabled
     /// (`Network.setCacheDisabled { cacheDisabled: true }`).
     /// A disabled tab's document fetch uses `fetch_no_cache` and
@@ -1183,6 +1465,10 @@ pub struct InitScript {
     pub from_bidi: bool,
     pub sandbox: Option<String>,
     pub owner: InitScriptOwner,
+    /// M245: BiDi channel argument name (`script.message`);
+    /// the dispatch-wrapped source captures the send
+    /// function installed for this channel at run time.
+    pub channel: Option<String>,
 }
 
 /// Build the engine's HTTP client: the real `HyperClient` with the
@@ -1521,6 +1807,9 @@ impl Engine {
             next_nav_referrer_policy: None,
             navigation_hook: None,
             interception_hook: None,
+            automation_broker: Arc::new(AutomationBroker::new()),
+            extra_headers: Rc::new(RefCell::new(ExtraHeaders::default())),
+            download_behaviors: HashMap::new(),
             cache_disabled_tabs: HashSet::new(),
             offline_tabs: HashSet::new(),
             fallback_tree: LayoutTree { root: None, viewport: LayoutSize::zero() },
@@ -2211,6 +2500,102 @@ impl Engine {
         Ok(())
     }
 
+    /// M245: BiDi `permissions.setPermission` — set one
+    /// permission state for an origin in a user context.
+    /// Unknown context -> error.
+    pub fn set_permission(
+        &mut self,
+        context: &str,
+        origin: &str,
+        name: &str,
+        state: &str,
+    ) -> Result<(), String> {
+        if !self.context_exists(context) {
+            return Err(format!("no such browser context: {context}"));
+        }
+        let origin = origin.trim_end_matches('/');
+        let store = self
+            .clipboard_stores
+            .entry(context.to_string())
+            .or_insert_with(|| Rc::new(RefCell::new(ClipboardStore::new())))
+            .clone();
+        store
+            .borrow_mut()
+            .set_permission_state(name, Some(origin), state);
+        Ok(())
+    }
+
+    /// M245: the shared automation broker (actor installs
+    /// the sink + shares the Arc with the BiDi server).
+    pub fn automation_broker(&self) -> Arc<AutomationBroker> {
+        self.automation_broker.clone()
+    }
+
+    pub fn set_automation_broker(&mut self, broker: Arc<AutomationBroker>) {
+        self.automation_broker = broker;
+    }
+
+    /// M245: BiDi `network.setExtraHeaders`. Exactly one
+    /// scope is `Some` (validated at dispatch); an empty
+    /// header list clears that scope.
+    pub fn set_extra_headers(
+        &mut self,
+        headers: Vec<(String, String)>,
+        context: Option<&str>,
+        tab_id: Option<u64>,
+    ) {
+        let mut store = self.extra_headers.borrow_mut();
+        match (context, tab_id) {
+            (Some(ctx), _) => {
+                store.by_context.insert(ctx.to_string(), headers);
+            }
+            (_, Some(tab)) => {
+                store.by_tab.insert(tab, headers);
+            }
+            _ => store.global = headers,
+        }
+    }
+
+    /// M245: resolved extra headers for one request.
+    pub fn extra_headers_for(
+        &self,
+        tab_id: Option<u64>,
+        context: &str,
+    ) -> Vec<(String, String)> {
+        self.extra_headers.borrow().resolve(tab_id, context)
+    }
+
+    /// M245: BiDi `browser.setDownloadBehavior`.
+    pub fn set_download_behavior(
+        &mut self,
+        behavior: String,
+        destination_folder: Option<String>,
+        user_contexts: Option<Vec<String>>,
+    ) {
+        let entry = DownloadBehavior {
+            behavior,
+            destination_folder,
+        };
+        match user_contexts {
+            Some(list) => {
+                for ctx in list {
+                    self.download_behaviors
+                        .insert(Some(ctx), entry.clone());
+                }
+            }
+            None => {
+                self.download_behaviors.insert(None, entry);
+            }
+        }
+    }
+
+    fn download_behavior_for(&self, context: &str) -> Option<DownloadBehavior> {
+        self.download_behaviors
+            .get(&Some(context.to_string()))
+            .or_else(|| self.download_behaviors.get(&None))
+            .cloned()
+    }
+
     /// Delete cookies of one context matching ALL given
     /// filters (`None` = wildcard) (M42). Unknown context →
     /// error.
@@ -2621,6 +3006,15 @@ impl Engine {
         .or_insert_with(|| Rc::new(RefCell::new(ClipboardStore::new())))
         .clone();
     runtime.set_clipboard_store(clipboard_store);
+    // M245: user-prompt hook — blocks on the automation
+    // broker while a BiDi session handles dialogs.
+    {
+        let broker = self.automation_broker.clone();
+        let prompt_ctx = ctx_id.clone();
+        runtime.set_prompt_hook(Rc::new(move |kind, message, default| {
+            broker.open_prompt(tab_id, &prompt_ctx, kind, message, default)
+        }));
+    }
     // M218: offline flag survives runtime rebuilds.
     if self.offline_tabs.contains(&tab_id) { runtime.set_offline(true); }
     // M217: cross-tab window registry + this tab's identity.
@@ -2698,6 +3092,8 @@ impl Engine {
         let fetch_context_id = ctx_id.clone();
         let fetch_referrer_policy = policy.referrer_policy.clone();
         let fetch_top_level = top_level_url.clone();
+        let fetch_extra = self.extra_headers.clone();
+        let fetch_tab_id = tab_id;
         let hook: FetchHook = Rc::new(
             move |url: &str,
                   method: &str,
@@ -2710,10 +3106,16 @@ impl Engine {
                 // M140: the credentials channel — the
                 // mode the binding parsed, with the
                 // document URL as the request origin.
+                let merged = merge_extra_headers(
+                    headers,
+                    &fetch_extra
+                        .borrow()
+                        .resolve(Some(fetch_tab_id), &fetch_context_id),
+                );
                 match loader.fetch_api(
                     &fetch_context_id,
                     url,
-                    headers,
+                    &merged,
                     method,
                     body,
                     Some(FetchCredentials {
@@ -2855,6 +3257,7 @@ impl Engine {
             let async_max_resources = self.loader_max_resources;
             let async_max_bytes = self.loader_max_bytes_per_resource;
             let async_tab_id = tab_id;
+            let async_extra = self.extra_headers.clone();
             let async_hook: veyra_js::AsyncFetchHook = Rc::new(
                 move |req: veyra_js::AsyncFetchRequest| {
                     use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -2891,6 +3294,9 @@ impl Engine {
                     let context_id = async_context_id.clone();
                     let referrer_policy = async_referrer_policy.clone();
                     let top_level = async_top_level.clone();
+                    let extra = async_extra
+                        .borrow()
+                        .resolve(Some(async_tab_id), &async_context_id);
                     let thread_slots = slots.clone();
                     let spawned = std::thread::Builder::new()
                         .name("veyra-fetch".to_string())
@@ -2914,10 +3320,11 @@ impl Engine {
                             let mut loader = ResourceLoader::new(client);
                             loader.set_max_resources(async_max_resources);
                             loader.set_max_bytes_per_resource(async_max_bytes);
+                            let merged = merge_extra_headers(&req.headers, &extra);
                             let outcome = match loader.fetch_api(
                                 &context_id,
                                 &req.url,
-                                &req.headers,
+                                &merged,
                                 &req.method,
                                 req.body.as_deref(),
                                 Some(FetchCredentials {
@@ -3061,6 +3468,7 @@ impl Engine {
                 module_credentials: Some(mode),
                 referrer_policy: module_policy.referrer_policy.clone(),
                 top_level: Some(module_top_level.clone()),
+                headers: Vec::new(),
             }) {
                 Ok(loaded) => {
                     // M142: the import path's ONE CORS check
@@ -4513,6 +4921,30 @@ impl Engine {
                 .collect();
             for script in &matching {
                 let entry = to_entry(script);
+                // M245: install the channel send function for
+                // this preload run (the wrapped source captures
+                // + deletes the global).
+                if let Some(channel) = &script.channel {
+                    let broker = self.automation_broker.clone();
+                    let ctx_id = self.active_context_id();
+                    let callback: Rc<dyn Fn(String, serde_json::Value)> =
+                        Rc::new(move |channel, data| {
+                            broker.script_message(active_id, &ctx_id, channel, data);
+                        });
+                    match &script.sandbox {
+                        Some(name) => {
+                            let _ = self.ensure_sandbox_runtime(active_id, name);
+                            if let Some(mut rt) = self.tab_js().sandbox_mut(name) {
+                                rt.install_bidi_channel(channel.clone(), callback);
+                            }
+                        }
+                        None => {
+                            if let Some(mut rt) = self.tab_js().runtime_mut() {
+                                rt.install_bidi_channel(channel.clone(), callback);
+                            }
+                        }
+                    }
+                }
                 match &script.sandbox {
                     Some(name) => {
                         match self.ensure_sandbox_runtime(active_id, name) {
@@ -5233,6 +5665,7 @@ impl Engine {
                 module_credentials: None,
                 referrer_policy: worker_policy.referrer_policy.clone(),
                 top_level: Some(doc_url.clone()),
+                headers: Vec::new(),
             })
         };
         let source = match loaded {
@@ -5951,6 +6384,33 @@ impl Engine {
                 }
             }
         }
+        self.add_init_script_channel(
+            source, contexts, user_contexts, from_bidi, sandbox, owner, None,
+        )
+    }
+
+    /// M245: `add_init_script_scoped` with a BiDi channel
+    /// argument (`script.message`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_init_script_channel(
+        &mut self,
+        source: String,
+        contexts: Option<Vec<u64>>,
+        user_contexts: Option<Vec<String>>,
+        from_bidi: bool,
+        sandbox: Option<String>,
+        owner: InitScriptOwner,
+        channel: Option<String>,
+    ) -> String {
+        if contexts.is_none() && user_contexts.is_none() {
+            if let InitScriptOwner::Session(session_id) = &owner {
+                for tab_id in self.browser.tab_ids() {
+                    self.init_tab_owners
+                        .entry(tab_id)
+                        .or_insert_with(|| session_id.clone());
+                }
+            }
+        }
         self.next_init_script_id += 1;
         let identifier = format!("init-{}", veyra_core::random_token());
         self.init_scripts.push(InitScript {
@@ -5961,6 +6421,7 @@ impl Engine {
             from_bidi,
             sandbox,
             owner,
+            channel,
         });
         identifier
     }
@@ -7805,7 +8266,13 @@ impl Engine {
                             let fetch_headers = headers.unwrap_or(form_headers);
                             let mut fr = FetchRequest::new(ctx.clone(), fetch_url);
                             fr.method = method.to_string();
-                            fr.headers = fetch_headers;
+                            fr.headers = merge_extra_headers(
+                                &fetch_headers,
+                                &self.extra_headers_for(
+                                    Some(self.browser.active_tab().id),
+                                    &ctx,
+                                ),
+                            );
                             fr.body = body.map(|b| b.to_vec());
                             fr.use_cache = !cache_disabled;
                             fr.req_ctx = RequestContext::new(
@@ -7871,6 +8338,10 @@ impl Engine {
                     )];
                     fr.body = body.map(|b| b.to_vec());
                 }
+                fr.headers = merge_extra_headers(
+                    &fr.headers,
+                    &self.extra_headers_for(Some(self.browser.active_tab().id), &ctx),
+                );
                 fr.use_cache = !cache_disabled;
                 fr.req_ctx = RequestContext::new(
                     initiator.clone(),
@@ -8238,6 +8709,59 @@ impl Engine {
         let is_html = media_type == "text/html"
             || media_type == "application/xhtml+xml"
             || (media_type.is_empty() && is_html_path(&url));
+        // M245: download diversion — an attachment (or a
+        // non-HTML response) under an explicitly set
+        // download behavior becomes a download instead of a
+        // document load / MIME refusal. Without a behavior
+        // entry the old refusal stands (no silent change).
+        let disposition = resp
+            .header("content-disposition")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let is_attachment = disposition.starts_with("attachment");
+        if is_attachment || !is_html {
+            if let Some(behavior) = self.download_behavior_for(&self.active_context_id()) {
+                let filename = download_filename(&resp);
+                let loader_id = self.current_loader_id().to_string();
+                if intercepted && live {
+                    self.tab_js()
+                        .network_log
+                        .record_document_response(&resp, &loader_id, &display, method, body);
+                    let events = self.tab_js().network_log.take_pending_events();
+                    self.fire_milestone(NavigationMilestone::DocumentNetwork { events });
+                } else {
+                    self.tab_js()
+                        .network_log
+                        .record_document_ok(&resp, &loader_id, &display, method, body);
+                }
+                self.fire_milestone(NavigationMilestone::DownloadWillBegin {
+                    url: resp.final_url.clone(),
+                    filename: filename.clone(),
+                });
+                let (filepath, complete) = if behavior.behavior == "denied" {
+                    (None, false)
+                } else {
+                    let folder = behavior
+                        .destination_folder
+                        .clone()
+                        .unwrap_or_else(|| {
+                            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                            format!("{home}/Downloads")
+                        });
+                    match write_download(&folder, &filename, &resp.body) {
+                        Ok(path) => (Some(path), true),
+                        Err(_) => (None, false),
+                    }
+                };
+                self.fire_milestone(NavigationMilestone::DownloadEnd {
+                    url: resp.final_url.clone(),
+                    filename,
+                    filepath,
+                    complete,
+                });
+                return Ok(self.browser.active_tab().title.clone());
+            }
+        }
         if !is_html {
             // The fetch DID happen — record it (the events
             // describe the fetch, not the parse) before refusing
@@ -9088,9 +9612,16 @@ impl Engine {
         // touching the network (or the preload-warmed cache).
         let policy = self.tab_js().policy.clone();
         let mut owned_reqs: Vec<ResourceRequest> = reqs.to_vec();
+        let extra = self.extra_headers_for(
+            Some(self.browser.active_tab().id),
+            &self.active_context_id(),
+        );
         for r in owned_reqs.iter_mut() {
             if r.referrer_policy.is_none() {
                 r.referrer_policy = policy.referrer_policy.clone();
+            }
+            if r.headers.is_empty() {
+                r.headers = extra.clone();
             }
         }
         let reqs_owned = owned_reqs;
@@ -9584,6 +10115,7 @@ impl Engine {
                 },
                 referrer_policy: None,
                 top_level: None,
+                headers: Vec::new(),
             };
             match self.fetch_many_logged(&[req]).into_iter().next() {
                 Some(Ok(loaded)) => Ok(loaded),
@@ -10007,6 +10539,7 @@ impl Engine {
                 module_credentials: None,
                 referrer_policy: None,
                 top_level: None,
+                headers: Vec::new(),
             };
             let Some(Ok(loaded)) = self.fetch_many_logged(&[req]).into_iter().next() else {
                 continue;

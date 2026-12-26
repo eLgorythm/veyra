@@ -31,7 +31,7 @@ use veyra_engine_api::{
     ColorScheme, ConsoleEntry, CookieInput, CookieView, Engine, HistoryEntryView, JsError,
     JsObjectId, JsValue, KeyEventKind, LayoutMetrics, MouseEventKind, NavigationMilestone,
     NetworkEvent, ObjectProperty, ReducedMotion, SelectedFile, TouchEventKind, TouchPointInput,
-    AutomationEvent, FrameEvent, FrameInfo, InterceptDecision, InterceptPhase, InitScriptOwner, WorkerEvent,
+    AutomationBroker, AutomationEvent, BrokerEvent, FrameEvent, FrameInfo, InterceptDecision, InterceptPhase, InitScriptOwner, WorkerEvent,
     mint_loader_id,
 };
 
@@ -263,6 +263,56 @@ pub enum TargetEvent {
         body_len: usize,
         decision_tx: PauseDecision,
         browser_context_id: String,
+    },
+    /// M245: a user prompt opened (BiDi userPromptOpened).
+    UserPromptOpened {
+        target_id: u64,
+        browser_context_id: String,
+        kind: String,
+        message: String,
+        default_value: Option<String>,
+    },
+    /// M245: a user prompt closed (BiDi userPromptClosed).
+    UserPromptClosed {
+        target_id: u64,
+        browser_context_id: String,
+        accepted: bool,
+        user_text: Option<String>,
+    },
+    /// M245: BiDi script.message channel data.
+    ScriptMessage {
+        target_id: u64,
+        browser_context_id: String,
+        channel: String,
+        data: serde_json::Value,
+    },
+    /// M245: download events (BiDi downloadWillBegin/End).
+    DownloadWillBegin {
+        target_id: u64,
+        browser_context_id: String,
+        url: String,
+        filename: String,
+    },
+    DownloadEnd {
+        target_id: u64,
+        browser_context_id: String,
+        url: String,
+        filename: String,
+        filepath: Option<String>,
+        complete: bool,
+    },
+    /// M245: a navigation aborted as a document load
+    /// (download diversion; BiDi navigationAborted).
+    NavigationAborted {
+        target_id: u64,
+        browser_context_id: String,
+        url: String,
+    },
+    /// M245: a navigation failed (BiDi navigationFailed).
+    NavigationFailed {
+        target_id: u64,
+        browser_context_id: String,
+        url: String,
     },
     /// A dedicated worker was created (M120): its realm now
     /// exists and can be evaluated. `target_id` is the CDP
@@ -549,6 +599,28 @@ pub enum EngineCommand {
     ResetPermissions {
         browser_context_id: String,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// M245: BiDi `permissions.setPermission`.
+    SetPermission {
+        browser_context_id: String,
+        origin: String,
+        name: String,
+        state: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// M245: BiDi `network.setExtraHeaders`.
+    SetExtraHeaders {
+        headers: Vec<(String, String)>,
+        browser_context_id: Option<String>,
+        target_id: Option<u64>,
+        reply: oneshot::Sender<()>,
+    },
+    /// M245: BiDi `browser.setDownloadBehavior`.
+    SetDownloadBehavior {
+        behavior: String,
+        destination_folder: Option<String>,
+        user_contexts: Option<Vec<String>>,
+        reply: oneshot::Sender<()>,
     },
     /// BiDi `storage.deleteCookies` (M42): delete the
     /// context's cookies matching ALL given filters (`None` =
@@ -1270,6 +1342,8 @@ pub enum EngineCommand {
         /// main realm. CDP passes `None`.
         sandbox: Option<String>,
         owner: InitScriptOwner,
+        /// M245: BiDi channel argument name.
+        channel: Option<String>,
         reply: oneshot::Sender<String>,
     },
     /// Remove a script registered by `AddInitScript` (CDP
@@ -1353,6 +1427,8 @@ pub struct EngineActor {
     /// command is involved (the engine thread blocks in the
     /// hook, so a command could never reach it in time).
     interception_enabled: Arc<Mutex<HashMap<u64, usize>>>,
+    /// M245: shared automation broker (dialogs/channels).
+    automation_broker: Arc<AutomationBroker>,
     /// M165: the pause-arbitration registry. One matcher per
     /// (target, side, session): the matcher is the session's
     /// OWN arm predicate (CDP `fetch_matches` for the request
@@ -1532,6 +1608,8 @@ impl EngineActor {
         let interception_enabled = Arc::new(Mutex::new(HashMap::new()));
         let interception_for_thread = interception_enabled.clone();
         let pause_matchers = Arc::new(PauseMatcherRegistry::new());
+        let automation_broker = Arc::new(AutomationBroker::new());
+        let broker_for_thread = automation_broker.clone();
         let ws_url = browser_ws_url.clone();
         // M27 prerequisite fix: the engine thread runs ALL Boa
         // evaluation, and Boa 0.22's recursive parser/bytecode
@@ -1553,7 +1631,7 @@ impl EngineActor {
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
                 let _ = id_tx.send(thread::current().id());
-                engine_thread_main(rx, events_for_thread, ws_url, interception_for_thread);
+                engine_thread_main(rx, events_for_thread, ws_url, interception_for_thread, broker_for_thread);
             })
             .expect("engine thread spawns");
         let thread_id = id_rx.recv().expect("engine thread reports its id");
@@ -1565,6 +1643,7 @@ impl EngineActor {
                 browser_ws_url,
                 interception_enabled,
                 pause_matchers,
+                automation_broker,
             },
             handle,
         )
@@ -1648,6 +1727,11 @@ impl EngineActor {
 
     /// The broadcast channel target events arrive on. Connection
     /// tasks subscribe to this.
+    /// M245: the shared automation broker.
+    pub fn automation_broker(&self) -> Arc<AutomationBroker> {
+        self.automation_broker.clone()
+    }
+
     pub fn events(&self) -> broadcast::Receiver<TargetEvent> {
         self.events.subscribe()
     }
@@ -1793,6 +1877,79 @@ impl EngineActor {
     ) -> Option<Result<(), String>> {
         self.call(|reply| EngineCommand::ResetPermissions {
             browser_context_id,
+            reply,
+        })
+        .await
+    }
+
+    /// M245: BiDi `permissions.setPermission`.
+    pub async fn set_permission(
+        &self,
+        browser_context_id: String,
+        origin: String,
+        name: String,
+        state: String,
+    ) -> Option<Result<(), String>> {
+        self.call(|reply| EngineCommand::SetPermission {
+            browser_context_id,
+            origin,
+            name,
+            state,
+            reply,
+        })
+        .await
+    }
+
+    /// M245: BiDi `network.setExtraHeaders`.
+    pub async fn set_extra_headers(
+        &self,
+        headers: Vec<(String, String)>,
+        browser_context_id: Option<String>,
+        target_id: Option<u64>,
+    ) -> Option<()> {
+        self.call(|reply| EngineCommand::SetExtraHeaders {
+            headers,
+            browser_context_id,
+            target_id,
+            reply,
+        })
+        .await
+    }
+
+    /// M245: BiDi `browser.setDownloadBehavior`.
+    pub async fn set_download_behavior(
+        &self,
+        behavior: String,
+        destination_folder: Option<String>,
+        user_contexts: Option<Vec<String>>,
+    ) -> Option<()> {
+        self.call(|reply| EngineCommand::SetDownloadBehavior {
+            behavior,
+            destination_folder,
+            user_contexts,
+            reply,
+        })
+        .await
+    }
+
+    /// M245: add a preload script with a BiDi channel.
+    pub async fn add_init_script_with_channel(
+        &self,
+        source: String,
+        contexts: Option<Vec<u64>>,
+        user_contexts: Option<Vec<String>>,
+        sandbox: Option<String>,
+        owner: InitScriptOwner,
+        channel: Option<String>,
+    ) -> Option<String> {
+        self.call(|reply| EngineCommand::AddInitScript {
+            source,
+            contexts,
+            user_contexts,
+            from_bidi: true,
+            sandbox,
+            owner,
+            channel,
             reply,
         })
         .await
@@ -3042,6 +3199,7 @@ impl EngineActor {
             from_bidi,
             sandbox,
             owner,
+            channel: None,
             reply,
         })
         .await
@@ -3064,6 +3222,7 @@ impl EngineActor {
             from_bidi,
             sandbox,
             owner,
+            channel: None,
             reply,
         })
         .await
@@ -3386,8 +3545,44 @@ fn engine_thread_main(
     events: broadcast::Sender<TargetEvent>,
     browser_ws_url: String,
     interception_enabled: Arc<Mutex<HashMap<u64, usize>>>,
+    automation_broker: Arc<AutomationBroker>,
 ) {
     let mut engine = Engine::new(Config::default());
+    // M245: broker sink -> TargetEvent broadcast.
+    {
+        let events = events.clone();
+        automation_broker.set_sink(Arc::new(move |event| {
+            let target = match event {
+                BrokerEvent::PromptOpened { tab_id, context_id, kind, message, default_value } => {
+                    TargetEvent::UserPromptOpened {
+                        target_id: tab_id,
+                        browser_context_id: context_id,
+                        kind,
+                        message,
+                        default_value,
+                    }
+                }
+                BrokerEvent::PromptClosed { tab_id, context_id, accepted, user_text } => {
+                    TargetEvent::UserPromptClosed {
+                        target_id: tab_id,
+                        browser_context_id: context_id,
+                        accepted,
+                        user_text,
+                    }
+                }
+                BrokerEvent::ScriptMessage { tab_id, context_id, channel, data } => {
+                    TargetEvent::ScriptMessage {
+                        target_id: tab_id,
+                        browser_context_id: context_id,
+                        channel,
+                        data,
+                    }
+                }
+            };
+            let _ = events.send(target);
+        }));
+    }
+    engine.set_automation_broker(automation_broker);
     // M96: per-tab delivered watermark for script errors — how
     // many of each tab's `script_errors()` have already been
     // handed to a command as `script_errors_new` (see the
@@ -3622,6 +3817,42 @@ fn engine_thread_main(
             } => {
                 let _ = reply.send(engine.reset_permissions(&browser_context_id));
             }
+            EngineCommand::SetPermission {
+                browser_context_id,
+                origin,
+                name,
+                state,
+                reply,
+            } => {
+                let _ = reply.send(engine.set_permission(
+                    &browser_context_id,
+                    &origin,
+                    &name,
+                    &state,
+                ));
+            }
+            EngineCommand::SetExtraHeaders {
+                headers,
+                browser_context_id,
+                target_id,
+                reply,
+            } => {
+                engine.set_extra_headers(
+                    headers,
+                    browser_context_id.as_deref(),
+                    target_id,
+                );
+                let _ = reply.send(());
+            }
+            EngineCommand::SetDownloadBehavior {
+                behavior,
+                destination_folder,
+                user_contexts,
+                reply,
+            } => {
+                engine.set_download_behavior(behavior, destination_folder, user_contexts);
+                let _ = reply.send(());
+            }
             EngineCommand::DeleteCookies {
                 browser_context_id,
                 name,
@@ -3665,6 +3896,13 @@ fn engine_thread_main(
                     target_id,
                     &url,
                 );
+                if out.is_err() {
+                    let _ = events.send(TargetEvent::NavigationFailed {
+                        target_id,
+                        browser_context_id: browser_context_id_for(&engine, target_id),
+                        url: url.clone(),
+                    });
+                }
                 let _ = reply.send(out);
             }
             EngineCommand::Reload {
@@ -4821,15 +5059,17 @@ fn engine_thread_main(
                 from_bidi,
                 sandbox,
                 owner,
+                channel,
                 reply,
             } => {
-                let _ = reply.send(engine.add_init_script_scoped(
+                let _ = reply.send(engine.add_init_script_channel(
                     source,
                     contexts,
                     user_contexts,
                     from_bidi,
                     sandbox,
                     owner,
+                    channel,
                 ));
             }
             EngineCommand::RemoveInitScript {
@@ -5542,6 +5782,31 @@ fn navigate_on_tab_with(
                 events,
                 browser_context_id: browser_context_id.clone(),
             },
+            NavigationMilestone::DownloadWillBegin { url, filename } => {
+                // The document navigation is aborted by the
+                // download diversion.
+                let _ = events_hook.send(TargetEvent::NavigationAborted {
+                    target_id,
+                    browser_context_id: browser_context_id.clone(),
+                    url: url.clone(),
+                });
+                TargetEvent::DownloadWillBegin {
+                    target_id,
+                    browser_context_id: browser_context_id.clone(),
+                    url,
+                    filename,
+                }
+            }
+            NavigationMilestone::DownloadEnd { url, filename, filepath, complete } => {
+                TargetEvent::DownloadEnd {
+                    target_id,
+                    browser_context_id: browser_context_id.clone(),
+                    url,
+                    filename,
+                    filepath,
+                    complete,
+                }
+            }
         };
         let _ = events_hook.send(event);
     })));

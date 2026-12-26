@@ -31,7 +31,9 @@ fn hook_sink() -> (Seen, impl FnMut(NavigationMilestone)) {
                 ("DomContentLoaded".to_string(), loader_id, url)
             }
             NavigationMilestone::DocumentNetwork { .. }
-            | NavigationMilestone::NetworkEvents { .. } => {
+            | NavigationMilestone::NetworkEvents { .. }
+            | NavigationMilestone::DownloadWillBegin { .. }
+            | NavigationMilestone::DownloadEnd { .. } => {
                 ("Network".to_string(), String::new(), String::new())
             }
         };

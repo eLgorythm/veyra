@@ -167,6 +167,11 @@ pub struct ServerState {
     /// already reached the actor queue it still runs first
     /// and the newer navigation wins last (honest bound).
     pub pending_navigations: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    /// M245: network data collectors + collected marks.
+    pub data_collectors: Mutex<crate::dispatch::DataCollectors>,
+    /// M245: last known URL per browsing context (fragment
+    /// navigation detection).
+    pub last_urls: Mutex<HashMap<String, String>>,
     /// The worker-realm registry (M120): CDP worker target id
     /// → (owning tab id, engine worker id, owner realm id).
     /// Worker realms are REAL separate JS contexts (their own
@@ -516,6 +521,8 @@ impl ServerState {
             realm_generations: Mutex::new(RealmGenerations::default()),
             context_user_contexts: Mutex::new(HashMap::new()),
             pending_navigations: Mutex::new(HashMap::new()),
+            data_collectors: Mutex::new(crate::dispatch::DataCollectors::default()),
+            last_urls: Mutex::new(HashMap::new()),
             worker_realms: Mutex::new(WorkerRegistry::default()),
             auth_token: veyra_core::random_token(),
             shutdown_tx,
@@ -562,6 +569,8 @@ impl BidiServer {
             realm_generations: Mutex::new(RealmGenerations::default()),
             context_user_contexts: Mutex::new(HashMap::new()),
             pending_navigations: Mutex::new(HashMap::new()),
+            data_collectors: Mutex::new(crate::dispatch::DataCollectors::default()),
+            last_urls: Mutex::new(HashMap::new()),
             worker_realms: Mutex::new(WorkerRegistry::default()),
             auth_token: auth_token.clone(),
             shutdown_tx: shutdown_tx.clone(),
@@ -618,6 +627,8 @@ impl BidiServer {
             realm_generations: Mutex::new(RealmGenerations::default()),
             context_user_contexts: Mutex::new(HashMap::new()),
             pending_navigations: Mutex::new(HashMap::new()),
+            data_collectors: Mutex::new(crate::dispatch::DataCollectors::default()),
+            last_urls: Mutex::new(HashMap::new()),
             worker_realms: Mutex::new(WorkerRegistry::default()),
             auth_token: auth_token.clone(),
             shutdown_tx: shutdown_tx.clone(),
@@ -1095,6 +1106,9 @@ fn is_network_decision(method: &str) -> bool {
             | "network.continueWithAuth"
             | "network.provideResponse"
             | "network.failRequest"
+            // M245: the dialog decision unblocks the command
+            // exactly like a network pause decision.
+            | "browsingContext.handleUserPrompt"
     )
 }
 
@@ -1287,10 +1301,13 @@ async fn pump_handle_text(
 /// `responseStarted` did in M61.)
 fn batch_has_blocked_event(bidi_events: &[crate::protocol::BidiEvent]) -> bool {
     bidi_events.iter().any(|ev| {
-        (ev.method == "network.beforeRequestSent"
+        // M245: a user prompt must reach the client live or
+        // the blocked command can never be answered.
+        ev.method == "browsingContext.userPromptOpened"
+            || ((ev.method == "network.beforeRequestSent"
             || ev.method == "network.responseStarted"
             || ev.method == "network.authRequired")
-            && ev.params.get("isBlocked").and_then(|v| v.as_bool()) == Some(true)
+            && ev.params.get("isBlocked").and_then(|v| v.as_bool()) == Some(true))
     })
 }
 

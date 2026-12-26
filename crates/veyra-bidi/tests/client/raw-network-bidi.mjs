@@ -141,6 +141,8 @@ async function main() {
     eq(sn.type, 'success', 'session-new');
     const sub = await send('session.subscribe', { events: ['network'] });
     eq(sub.type, 'success', 'session-subscribe-network');
+    // M245: getData needs a data collector (spec model).
+    await send('network.addDataCollector', { dataTypes: ['request', 'response'], maxEncodedDataSize: 20000000 });
     const created = await send('browsingContext.create', { type: 'tab' });
     eq(created.type, 'success', 'context-create');
     const ctx = created.result.context;
@@ -222,8 +224,8 @@ async function main() {
     // Unknown id: the exact message Puppeteer maps.
     const unknown = await send('network.getData', { dataType: 'response', request: 'no-such-request' });
     eq(unknown.type, 'error', 'getdata-unknown-is-error');
-    eq(unknown.error, 'no such request', 'getdata-unknown-error-code');
-    eq(unknown.message, 'No resource with given identifier found', 'getdata-unknown-message-verbatim');
+    eq(unknown.error, 'no such network data', 'getdata-unknown-error-code');
+    eq(unknown.message, 'no such network data', 'getdata-unknown-message-verbatim');
     // M65: dataType "request" is implemented now — a GET's body
     // is empty bytes, never an error (only an unknown id errors,
     // asserted above).

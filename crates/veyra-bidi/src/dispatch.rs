@@ -209,6 +209,26 @@ pub async fn dispatch(
         "network.setCacheBehavior" => {
             (network_set_cache_behavior(state, session, params).await, Vec::new())
         }
+        // M245: remaining non-emulation BiDi surface.
+        "browsingContext.handleUserPrompt" => {
+            (handle_user_prompt(state, params), Vec::new())
+        }
+        "network.setExtraHeaders" => {
+            (network_set_extra_headers(state, params).await, Vec::new())
+        }
+        "network.addDataCollector" => {
+            (network_add_data_collector(state, params), Vec::new())
+        }
+        "network.removeDataCollector" => {
+            (network_remove_data_collector(state, params), Vec::new())
+        }
+        "network.disownData" => (network_disown_data(state, params), Vec::new()),
+        "permissions.setPermission" => {
+            (permissions_set_permission(state, params).await, Vec::new())
+        }
+        "browser.setDownloadBehavior" => {
+            (browser_set_download_behavior(state, params).await, Vec::new())
+        }
         // M67: BiDi input actions (W3C §7.9.3.1–2). A normal
         // command, not a network decision — the pump needs no
         // change. M195: `input.setFiles` (§7.9.3.3) joins.
@@ -606,6 +626,16 @@ async fn session_subscribe(
             s.unsubscribe(&events, &contexts, &user_contexts);
         }
     });
+    // M245: prompts block only while a session wants
+    // userPromptOpened (module subscription counts).
+    if found.is_some() {
+        let wants = wants_event(state, session, "browsingContext.userPromptOpened");
+        if subscribe && wants {
+            state.actor.automation_broker().set_enabled(true);
+        } else if !subscribe && !wants {
+            state.actor.automation_broker().set_enabled(false);
+        }
+    }
     let result = match found {
         Some(()) => Ok(json!({})),
         None => Err(BidiError::invalid_session_id()),
@@ -723,6 +753,9 @@ pub fn resolve_session_intercepts(
     state
         .actor
         .unregister_pause_matchers_for_session(PauseSide::Bidi, session_id);
+    // M245: a dead session must not leave dialogs blocking;
+    // a later subscribe re-enables the broker.
+    state.actor.automation_broker().set_enabled(false);
     held
 }
 
@@ -4017,41 +4050,80 @@ async fn script_add_preload_script(
             ));
         }
     };
-    // `arguments`: the WD takes channel values, which the
-    // function receives as its arguments (WD §7.6.2 steps
-    // 5-7, 16). Veyra has no channel-value conversion layer
-    // for preload invocation, so a present, non-empty list is
-    // honestly refused; empty/absent is fine. A non-array
-    // value is `invalid argument` (the CDDL is a list).
+    // M245 `arguments`: one channel value — the function
+    // receives a send function; calling it emits
+    // `script.message` on that channel. More than one
+    // argument, or a non-channel argument, stays honestly
+    // unsupported.
+    let mut channel: Option<String> = None;
+    let mut function_declaration = function_declaration;
     if let Some(args) = params.get("arguments") {
         let args = args.as_array().ok_or_else(|| {
             BidiError::invalid_argument("params.arguments must be an array of channel values")
         })?;
-        if !args.is_empty() {
+        if args.len() > 1 {
             return Err(BidiError::new(
                 crate::protocol::error_code::UNSUPPORTED_OPERATION,
-                "preload script arguments (channels) are not supported: Veyra has no channel-value conversion layer",
+                "preload scripts with more than one channel argument are not supported",
             ));
         }
-    }
-    let added = match user_contexts {
-        Some(user_contexts) => {
-            state
-                .actor
-                .add_init_script_with_user_contexts(
-                    function_declaration,
-                    Some(user_contexts),
-                    true,
-                    sandbox,
-                    owner,
-                )
-                .await
+        if let Some(arg) = args.first() {
+            let name = (|| {
+                if arg.get("type").and_then(|t| t.as_str()) != Some("channel") {
+                    return None;
+                }
+                arg.get("value")?
+                    .get("channel")?
+                    .as_str()
+                    .map(|s| s.to_string())
+            })();
+            match name {
+                Some(name) if !name.is_empty() => {
+                    function_declaration = format!(
+                        "(function(){{const __veyra_send=globalThis.__veyra_bidi_channel;delete globalThis.__veyra_bidi_channel;const __veyra_fn=({function_declaration});__veyra_fn(__veyra_send);}})()"
+                    );
+                    channel = Some(name);
+                }
+                _ => {
+                    return Err(BidiError::invalid_argument(
+                        "preload arguments must be [{type: \"channel\", value: {channel: <name>}}]",
+                    ));
+                }
+            }
         }
-        None => {
-            state
-                .actor
-                .add_init_script(function_declaration, contexts, true, sandbox, owner)
-                .await
+    }
+    let added = if channel.is_some() {
+        state
+            .actor
+            .add_init_script_with_channel(
+                function_declaration,
+                contexts,
+                user_contexts,
+                sandbox,
+                owner,
+                channel,
+            )
+            .await
+    } else {
+        match user_contexts {
+            Some(user_contexts) => {
+                state
+                    .actor
+                    .add_init_script_with_user_contexts(
+                        function_declaration,
+                        Some(user_contexts),
+                        true,
+                        sandbox,
+                        owner,
+                    )
+                    .await
+            }
+            None => {
+                state
+                    .actor
+                    .add_init_script(function_declaration, contexts, true, sandbox, owner)
+                    .await
+            }
         }
     };
     match added {
@@ -5209,6 +5281,9 @@ pub fn target_event_to_bidi_events(
             // null) and `Frame.#waitForNavigation` waits for
             // it before the load wait — without it every
             // `page.goto` over BiDi hangs (M97).
+            if let Ok(mut urls) = state.last_urls.lock() {
+                urls.insert(context_id(*target_id), url.clone());
+            }
             let mut out = Vec::new();
             if wants_event(state, session, "browsingContext.navigationCommitted") {
                 out.push(BidiEvent::new(
@@ -5248,6 +5323,160 @@ pub fn target_event_to_bidi_events(
             }
             out
         }
+        // M245 events.
+        TargetEvent::UserPromptOpened {
+            target_id,
+            browser_context_id,
+            kind,
+            message,
+            default_value,
+        } => {
+            let mut out = Vec::new();
+            if wants_event(state, session, "browsingContext.userPromptOpened") {
+                out.push(BidiEvent::new(
+                    "browsingContext.userPromptOpened",
+                    json!({
+                        "context": context_id(*target_id),
+                        "userContext": browser_context_id,
+                        "type": kind,
+                        "message": message,
+                        "defaultValue": default_value,
+                    }),
+                ));
+            }
+            out
+        }
+        TargetEvent::UserPromptClosed {
+            target_id,
+            browser_context_id,
+            accepted,
+            user_text,
+        } => {
+            let mut out = Vec::new();
+            if wants_event(state, session, "browsingContext.userPromptClosed") {
+                out.push(BidiEvent::new(
+                    "browsingContext.userPromptClosed",
+                    json!({
+                        "context": context_id(*target_id),
+                        "userContext": browser_context_id,
+                        "accepted": accepted,
+                        "userText": user_text,
+                    }),
+                ));
+            }
+            out
+        }
+        TargetEvent::ScriptMessage {
+            target_id,
+            browser_context_id,
+            channel,
+            data,
+        } => {
+            let mut out = Vec::new();
+            if wants_event(state, session, "script.message") {
+                out.push(BidiEvent::new(
+                    "script.message",
+                    json!({
+                        "channel": channel,
+                        "data": data,
+                        "source": {
+                            "context": context_id(*target_id),
+                            "userContext": browser_context_id,
+                            "realm": current_realm_id(state, *target_id),
+                        },
+                    }),
+                ));
+            }
+            out
+        }
+        TargetEvent::DownloadWillBegin {
+            target_id,
+            browser_context_id,
+            url,
+            filename,
+        } => {
+            let mut out = Vec::new();
+            if wants_event(state, session, "browsingContext.downloadWillBegin") {
+                out.push(BidiEvent::new(
+                    "browsingContext.downloadWillBegin",
+                    json!({
+                        "context": context_id(*target_id),
+                        "userContext": browser_context_id,
+                        "navigation": null,
+                        "timestamp": epoch_ms(),
+                        "url": url,
+                        "suggestedFilename": filename,
+                    }),
+                ));
+            }
+            out
+        }
+        TargetEvent::DownloadEnd {
+            target_id,
+            browser_context_id,
+            url,
+            filename,
+            filepath,
+            complete,
+        } => {
+            let mut out = Vec::new();
+            if wants_event(state, session, "browsingContext.downloadEnd") {
+                out.push(BidiEvent::new(
+                    "browsingContext.downloadEnd",
+                    json!({
+                        "context": context_id(*target_id),
+                        "userContext": browser_context_id,
+                        "navigation": null,
+                        "timestamp": epoch_ms(),
+                        "url": url,
+                        "status": if *complete { "complete" } else { "canceled" },
+                        "filepath": filepath,
+                    }),
+                ));
+            }
+            let _ = filename;
+            out
+        }
+        TargetEvent::NavigationAborted {
+            target_id,
+            browser_context_id,
+            url,
+        } => {
+            let mut out = Vec::new();
+            if wants_event(state, session, "browsingContext.navigationAborted") {
+                out.push(BidiEvent::new(
+                    "browsingContext.navigationAborted",
+                    json!({
+                        "context": context_id(*target_id),
+                        "userContext": browser_context_id,
+                        "navigation": null,
+                        "timestamp": epoch_ms(),
+                        "url": url,
+                    }),
+                ));
+            }
+            out
+        }
+        TargetEvent::NavigationFailed {
+            target_id,
+            browser_context_id,
+            url,
+        } => {
+            let mut out = Vec::new();
+            if wants_event(state, session, "browsingContext.navigationFailed") {
+                out.push(BidiEvent::new(
+                    "browsingContext.navigationFailed",
+                    json!({
+                        "context": context_id(*target_id),
+                        "userContext": browser_context_id,
+                        "navigation": null,
+                        "timestamp": epoch_ms(),
+                        "url": url,
+                    }),
+                ));
+            }
+            out
+        }
         TargetEvent::NavigatedWithinDocument {
             target_id,
             url,
@@ -5262,6 +5491,31 @@ pub fn target_event_to_bidi_events(
             // event. `navigation` is null — no navigation
             // exists for a history-API URL change.
             let mut out = Vec::new();
+            // M245: fragment-only change also emits
+            // fragmentNavigated (before historyUpdated).
+            let previous = state
+                .last_urls
+                .lock()
+                .ok()
+                .and_then(|mut urls| urls.insert(context_id(*target_id), url.clone()));
+            if let Some(previous) = previous {
+                let strip = |u: &str| u.split('#').next().unwrap_or(u).to_string();
+                if previous != *url
+                    && strip(&previous) == strip(url)
+                    && wants_event(state, session, "browsingContext.fragmentNavigated")
+                {
+                    out.push(BidiEvent::new(
+                        "browsingContext.fragmentNavigated",
+                        json!({
+                            "context": context_id(*target_id),
+                            "userContext": browser_context_id,
+                            "navigation": null,
+                            "timestamp": epoch_ms(),
+                            "url": url,
+                        }),
+                    ));
+                }
+            }
             if wants_event(state, session, "browsingContext.historyUpdated") {
                 out.push(BidiEvent::new(
                     "browsingContext.historyUpdated",
@@ -5736,6 +5990,19 @@ fn network_bidi_events(
         if let Ok(mut targets) = state.network_targets.lock() {
             targets.insert(event.request_id().to_string(), target_id);
         }
+        // M245: mark data collected by live collectors.
+        if let Ok(mut store) = state.data_collectors.lock() {
+            let context = context_id(target_id);
+            match event {
+                NetworkEvent::RequestWillBeSent { request_id, .. } => {
+                    store.mark(request_id, "request", &context, user_context);
+                }
+                NetworkEvent::ResponseReceived { request_id, .. } => {
+                    store.mark(request_id, "response", &context, user_context);
+                }
+                _ => {}
+            }
+        }
         match event {
             NetworkEvent::RequestWillBeSent {
                 request_id,
@@ -6033,6 +6300,421 @@ fn network_bidi_events(
 /// (`Request.js` `getRequestContent` / `getResponseContent`).
 /// Spec: W3C WD 2026-06-22 §7.5.5.8 — result is
 /// `{bytes: BytesValue}` for both dataTypes.
+// ---------------------------------------------------------------------------
+// M245: remaining non-emulation BiDi surface
+// ---------------------------------------------------------------------------
+
+/// `browsingContext.handleUserPrompt`: resolve the pending
+/// prompt on the context via the shared broker (never the
+/// actor queue — it is blocked inside the prompt).
+fn handle_user_prompt(state: &Arc<ServerState>, params: &Value) -> Result<Value, BidiError> {
+    let context = parse_context(params)?;
+    let accept = params
+        .get("accept")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| BidiError::invalid_argument("handleUserPrompt needs a boolean accept"))?;
+    let user_text = match params.get("userText") {
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| BidiError::invalid_argument("userText must be a string"))?
+                .to_string(),
+        ),
+        None => None,
+    };
+    if state
+        .actor
+        .automation_broker()
+        .handle_prompt(context, accept, user_text)
+    {
+        Ok(json!({}))
+    } else {
+        Err(BidiError::new(
+            crate::protocol::error_code::NO_SUCH_ALERT,
+            "no such alert",
+        ))
+    }
+}
+
+/// `network.setExtraHeaders`: exactly one scope —
+/// `contexts`, `userContexts`, or neither (global).
+async fn network_set_extra_headers(
+    state: &Arc<ServerState>,
+    params: &Value,
+) -> Result<Value, BidiError> {
+    let raw = params
+        .get("headers")
+        .and_then(|h| h.as_array())
+        .ok_or_else(|| BidiError::invalid_argument("setExtraHeaders needs a headers array"))?;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for entry in raw {
+        let name = entry
+            .get("name")
+            .and_then(|n| n.as_str())
+            .ok_or_else(|| BidiError::invalid_argument("header needs a string name"))?;
+        let value = entry
+            .get("value")
+            .ok_or_else(|| BidiError::invalid_argument("header needs a value"))?;
+        // BytesValue: {type: "string"|"base64", value}.
+        let value = match value.get("type").and_then(|t| t.as_str()) {
+            Some("string") => value
+                .get("value")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| BidiError::invalid_argument("header value.value must be a string"))?
+                .to_string(),
+            Some("base64") => {
+                let encoded = value
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        BidiError::invalid_argument("header value.value must be a string")
+                    })?;
+                let bytes = decode_base64(encoded).ok_or_else(|| {
+                    BidiError::invalid_argument("header value is not valid base64")
+                })?;
+                String::from_utf8_lossy(&bytes).to_string()
+            }
+            _ => {
+                return Err(BidiError::invalid_argument(
+                    "header value.type must be \"string\" or \"base64\"",
+                ))
+            }
+        };
+        headers.push((name.to_string(), value));
+    }
+    let contexts = parse_string_list(params, "contexts")?;
+    let user_contexts = parse_string_list(params, "userContexts")?;
+    if contexts.is_some() && user_contexts.is_some() {
+        return Err(BidiError::invalid_argument(
+            "contexts and userContexts must not both be present",
+        ));
+    }
+    if let Some(contexts) = contexts {
+        let live = live_context_ids(state).await;
+        for context in &contexts {
+            if !live.contains(context) {
+                return Err(BidiError::new(
+                    crate::protocol::error_code::NO_SUCH_BROWSING_CONTEXT,
+                    format!("no such browsing context: {context:?}"),
+                ));
+            }
+            let tab_id: u64 = context.parse().map_err(|_| {
+                BidiError::invalid_argument(format!("bad context id: {context:?}"))
+            })?;
+            state
+                .actor
+                .set_extra_headers(headers.clone(), None, Some(tab_id))
+                .await
+                .ok_or_else(engine_gone)?;
+        }
+    } else if let Some(user_contexts) = user_contexts {
+        let known = state
+            .actor
+            .list_browser_contexts()
+            .await
+            .unwrap_or_default();
+        for user_context in &user_contexts {
+            if !known.contains(user_context) {
+                return Err(BidiError::new(
+                    crate::protocol::error_code::NO_SUCH_USER_CONTEXT,
+                    format!("no such user context: {user_context:?}"),
+                ));
+            }
+            state
+                .actor
+                .set_extra_headers(headers.clone(), Some(user_context.clone()), None)
+                .await
+                .ok_or_else(engine_gone)?;
+        }
+    } else {
+        state
+            .actor
+            .set_extra_headers(headers, None, None)
+            .await
+            .ok_or_else(engine_gone)?;
+    }
+    Ok(json!({}))
+}
+
+/// One `network.addDataCollector` record (M245).
+#[derive(Debug, Clone)]
+pub struct DataCollector {
+    pub data_types: Vec<String>,
+    pub contexts: Option<Vec<String>>,
+    pub user_contexts: Option<Vec<String>>,
+}
+
+/// M245: data collectors + collected marks. A request body
+/// is readable via `network.getData` only when a collector
+/// covering its data type + scope existed when the request /
+/// response was seen (the spec model); marks are
+/// `(request, dataType) -> collector ids`.
+#[derive(Debug, Default)]
+pub struct DataCollectors {
+    collectors: HashMap<String, DataCollector>,
+    collected: HashMap<(String, String), HashSet<String>>,
+    next_id: u64,
+}
+
+impl DataCollectors {
+    /// Mark a request/response as collected by every live
+    /// collector whose scope covers it.
+    pub fn mark(&mut self, request: &str, data_type: &str, context: &str, user_context: &str) {
+        for (id, collector) in &self.collectors {
+            if !collector.data_types.iter().any(|t| t == data_type) {
+                continue;
+            }
+            if let Some(contexts) = &collector.contexts {
+                if !contexts.iter().any(|c| c == context) {
+                    continue;
+                }
+            }
+            if let Some(user_contexts) = &collector.user_contexts {
+                if !user_contexts.iter().any(|u| u == user_context) {
+                    continue;
+                }
+            }
+            self.collected
+                .entry((request.to_string(), data_type.to_string()))
+                .or_default()
+                .insert(id.clone());
+        }
+    }
+
+    fn is_collected(&self, request: &str, data_type: &str, collector: Option<&str>) -> bool {
+        match self
+            .collected
+            .get(&(request.to_string(), data_type.to_string()))
+        {
+            Some(ids) => match collector {
+                Some(id) => ids.contains(id),
+                None => !ids.is_empty(),
+            },
+            None => false,
+        }
+    }
+}
+
+fn no_such_network_data() -> BidiError {
+    BidiError::new(
+        crate::protocol::error_code::NO_SUCH_NETWORK_DATA,
+        "no such network data",
+    )
+}
+
+fn network_add_data_collector(
+    state: &Arc<ServerState>,
+    params: &Value,
+) -> Result<Value, BidiError> {
+    let data_types = parse_string_list(params, "dataTypes")?
+        .ok_or_else(|| BidiError::invalid_argument("addDataCollector needs dataTypes"))?;
+    for data_type in &data_types {
+        if !matches!(data_type.as_str(), "request" | "response") {
+            return Err(BidiError::invalid_argument(format!(
+                "dataTypes entry must be \"request\" or \"response\", got {data_type:?}"
+            )));
+        }
+    }
+    match params.get("maxEncodedDataSize") {
+        Some(v) if v.as_u64().is_some() => {}
+        _ => {
+            return Err(BidiError::invalid_argument(
+                "addDataCollector needs a numeric maxEncodedDataSize",
+            ))
+        }
+    }
+    let contexts = parse_string_list(params, "contexts")?;
+    let user_contexts = parse_string_list(params, "userContexts")?;
+    if contexts.is_some() && user_contexts.is_some() {
+        return Err(BidiError::invalid_argument(
+            "contexts and userContexts must not both be present",
+        ));
+    }
+    let mut store = state
+        .data_collectors
+        .lock()
+        .map_err(|_| engine_gone())?;
+    store.next_id += 1;
+    let id = format!("collector-{}", store.next_id);
+    store.collectors.insert(
+        id.clone(),
+        DataCollector {
+            data_types,
+            contexts,
+            user_contexts,
+        },
+    );
+    Ok(json!({ "collector": id }))
+}
+
+fn network_remove_data_collector(
+    state: &Arc<ServerState>,
+    params: &Value,
+) -> Result<Value, BidiError> {
+    let id = params
+        .get("collector")
+        .and_then(|c| c.as_str())
+        .ok_or_else(|| BidiError::invalid_argument("removeDataCollector needs a collector id"))?;
+    let mut store = state
+        .data_collectors
+        .lock()
+        .map_err(|_| engine_gone())?;
+    if store.collectors.remove(id).is_none() {
+        return Err(no_such_network_data());
+    }
+    for ids in store.collected.values_mut() {
+        ids.remove(id);
+    }
+    Ok(json!({}))
+}
+
+fn network_disown_data(state: &Arc<ServerState>, params: &Value) -> Result<Value, BidiError> {
+    let data_type = params
+        .get("dataType")
+        .and_then(|d| d.as_str())
+        .ok_or_else(|| BidiError::invalid_argument("disownData needs a string dataType"))?;
+    if !matches!(data_type, "request" | "response") {
+        return Err(BidiError::invalid_argument(format!(
+            "disownData dataType must be \"request\" or \"response\", got {data_type:?}"
+        )));
+    }
+    let request = params
+        .get("request")
+        .and_then(|r| r.as_str())
+        .ok_or_else(|| BidiError::invalid_argument("disownData needs a string request id"))?;
+    let collector = params
+        .get("collector")
+        .and_then(|c| c.as_str())
+        .ok_or_else(|| BidiError::invalid_argument("disownData needs a collector id"))?;
+    let mut store = state
+        .data_collectors
+        .lock()
+        .map_err(|_| engine_gone())?;
+    if !store.collectors.contains_key(collector) {
+        return Err(no_such_network_data());
+    }
+    let key = (request.to_string(), data_type.to_string());
+    let removed = store
+        .collected
+        .get_mut(&key)
+        .map(|ids| ids.remove(collector))
+        .unwrap_or(false);
+    if !removed {
+        return Err(no_such_network_data());
+    }
+    Ok(json!({}))
+}
+
+/// `permissions.setPermission` (extension module): descriptor
+/// `{name}`, state granted/denied/prompt, origin, optional
+/// userContext.
+async fn permissions_set_permission(
+    state: &Arc<ServerState>,
+    params: &Value,
+) -> Result<Value, BidiError> {
+    let name = params
+        .get("descriptor")
+        .and_then(|d| d.get("name"))
+        .and_then(|n| n.as_str())
+        .ok_or_else(|| BidiError::invalid_argument("setPermission needs descriptor.name"))?;
+    let permission_state = params
+        .get("state")
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| BidiError::invalid_argument("setPermission needs a state"))?;
+    if !matches!(permission_state, "granted" | "denied" | "prompt") {
+        return Err(BidiError::invalid_argument(format!(
+            "state must be granted/denied/prompt, got {permission_state:?}"
+        )));
+    }
+    let origin = params
+        .get("origin")
+        .and_then(|o| o.as_str())
+        .ok_or_else(|| BidiError::invalid_argument("setPermission needs an origin"))?;
+    let user_context = match params.get("userContext") {
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| BidiError::invalid_argument("userContext must be a string"))?
+            .to_string(),
+        None => "default".to_string(),
+    };
+    state
+        .actor
+        .set_permission(
+            user_context,
+            origin.to_string(),
+            name.to_string(),
+            permission_state.to_string(),
+        )
+        .await
+        .ok_or_else(engine_gone)?
+        .map_err(|msg| {
+            if msg.contains("no such browser context") {
+                BidiError::new(
+                    crate::protocol::error_code::NO_SUCH_USER_CONTEXT,
+                    msg,
+                )
+            } else {
+                BidiError::new(crate::protocol::error_code::UNKNOWN_ERROR, msg)
+            }
+        })?;
+    Ok(json!({}))
+}
+
+/// `browser.setDownloadBehavior`: downloadBehavior
+/// allowed/denied/default, optional destinationFolder +
+/// userContexts.
+async fn browser_set_download_behavior(
+    state: &Arc<ServerState>,
+    params: &Value,
+) -> Result<Value, BidiError> {
+    let behavior = params
+        .get("downloadBehavior")
+        .and_then(|b| b.as_str())
+        .ok_or_else(|| {
+            BidiError::invalid_argument("setDownloadBehavior needs downloadBehavior")
+        })?;
+    if !matches!(behavior, "allowed" | "denied" | "default") {
+        return Err(BidiError::invalid_argument(format!(
+            "downloadBehavior must be allowed/denied/default, got {behavior:?}"
+        )));
+    }
+    let destination_folder = match params.get("destinationFolder") {
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| {
+                    BidiError::invalid_argument("destinationFolder must be a string")
+                })?
+                .to_string(),
+        ),
+        None => None,
+    };
+    let user_contexts = parse_string_list(params, "userContexts")?;
+    if let Some(list) = &user_contexts {
+        let known = state
+            .actor
+            .list_browser_contexts()
+            .await
+            .unwrap_or_default();
+        for user_context in list {
+            if !known.contains(user_context) {
+                return Err(BidiError::new(
+                    crate::protocol::error_code::NO_SUCH_USER_CONTEXT,
+                    format!("no such user context: {user_context:?}"),
+                ));
+            }
+        }
+    }
+    state
+        .actor
+        .set_download_behavior(
+            behavior.to_string(),
+            destination_folder,
+            user_contexts,
+        )
+        .await
+        .ok_or_else(engine_gone)?;
+    Ok(json!({}))
+}
+
 async fn network_get_data(state: &Arc<ServerState>, params: &Value) -> Result<Value, BidiError> {
     let data_type = params["dataType"].as_str().ok_or_else(|| {
         BidiError::invalid_argument("network.getData needs a string dataType")
@@ -6045,6 +6727,22 @@ async fn network_get_data(state: &Arc<ServerState>, params: &Value) -> Result<Va
     let request_id = params["request"].as_str().ok_or_else(|| {
         BidiError::invalid_argument("network.getData needs a string request id")
     })?;
+    // M245 spec model: data is readable only when a data
+    // collector covering it existed at request/response time
+    // (Puppeteer registers collectors at connect). No
+    // collector -> `no such network data`.
+    let collector = params.get("collector").and_then(|c| c.as_str());
+    {
+        let store = state.data_collectors.lock().map_err(|_| engine_gone())?;
+        if let Some(id) = collector {
+            if !store.collectors.contains_key(id) {
+                return Err(no_such_network_data());
+            }
+        }
+        if !store.is_collected(request_id, data_type, collector) {
+            return Err(no_such_network_data());
+        }
+    }
     let Some(target_id) = state
         .network_targets
         .lock()
@@ -6568,6 +7266,12 @@ pub fn dispatch_network_decision(
     method: &str,
     params: &Value,
 ) -> Value {
+    if method == "browsingContext.handleUserPrompt" {
+        return match handle_user_prompt(state, params) {
+            Ok(value) => success_response(id.clone(), value),
+            Err(err) => err.to_response(id.clone()),
+        };
+    }
     match network_decision_inner(state, session, method, params) {
         Ok(value) => success_response(id.clone(), value),
         Err(err) => err.to_response(id.clone()),
@@ -7504,15 +8208,15 @@ mod tests {
         )
         .await;
         assert_eq!(resp["error"], "invalid argument");
-        // Non-empty arguments are rejected (no channel-value
-        // conversion layer yet).
+        // M245: a non-channel argument is invalid argument;
+        // one channel argument registers (gate covers it).
         let resp = add(
             &state,
             &mut session,
             json!({"functionDeclaration": "1;", "arguments": [{"type": "string", "value": "a"}]}),
         )
         .await;
-        assert_eq!(resp["error"], "unsupported operation");
+        assert_eq!(resp["error"], "invalid argument");
         // Happy paths: a string id and the default user context
         // both register, and remove works. (A NUMERIC entry is
         // invalid argument — WD `contexts` is [+BrowsingContext],
@@ -8568,7 +9272,8 @@ mod tests {
         .await;
         assert_eq!(resp["type"], "error");
         assert_eq!(resp["error"], "invalid argument");
-        // Unknown id: the exact message Puppeteer maps.
+        // M245: unknown id without a collector mark is the
+        // spec's no-such-network-data (collector check first).
         let (resp, _) = dispatch(
             &state,
             &mut session,
@@ -8578,10 +9283,7 @@ mod tests {
         )
         .await;
         assert_eq!(resp["type"], "error");
-        assert_eq!(resp["error"], "no such request");
-        assert_eq!(
-            resp["message"], "No resource with given identifier found"
-        );
+        assert_eq!(resp["error"], "no such network data");
         // M65: `dataType: "request"` now routes to the engine
         // like `"response"` does — a known id yields its
         // captured request body (empty bytes for a GET), never
@@ -8607,10 +9309,9 @@ mod tests {
         )
         .await;
         assert_eq!(resp["type"], "error");
-        assert_eq!(resp["error"], "no such request");
-        assert_eq!(
-            resp["message"], "No resource with given identifier found"
-        );
+        // M245: no collector registered in this test, so the
+        // spec collector model answers first.
+        assert_eq!(resp["error"], "no such network data");
     }
 
     // --- M65: POST method + request bodies ----------------------

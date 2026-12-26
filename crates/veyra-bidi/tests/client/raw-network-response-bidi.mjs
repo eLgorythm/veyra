@@ -184,6 +184,8 @@ async function main() {
     eq(sn.type, 'success', 'session-new');
     const sub = await send('session.subscribe', { events: ['network'] });
     eq(sub.type, 'success', 'session-subscribe-network');
+    // M245: getData needs a data collector (spec model).
+    await send('network.addDataCollector', { dataTypes: ['request', 'response'], maxEncodedDataSize: 20000000 });
     const created = await send('browsingContext.create', { type: 'tab' });
     eq(created.type, 'success', 'context-create');
     const ctx = created.result.context;

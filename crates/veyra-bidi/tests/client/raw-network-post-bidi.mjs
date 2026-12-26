@@ -173,6 +173,8 @@ async function main() {
     const sn1 = await s1.send('session.new', { capabilities: {} });
     eq(sn1.type, 'success', 's1-session-new');
     const sub1 = await s1.send('session.subscribe', { events: ['network'] });
+    // M245: getData needs a data collector (spec model).
+    await s1.send('network.addDataCollector', { dataTypes: ['request', 'response'], maxEncodedDataSize: 20000000 });
     eq(sub1.type, 'success', 's1-subscribe-network');
     const created = await s1.send('browsingContext.create', { type: 'tab' });
     eq(created.type, 'success', 's1-create-tab');
@@ -263,11 +265,11 @@ async function main() {
     // --- Phase C: errors.
     const unknownReq = await getData(s1, 'request', 'req-nope');
     eq(unknownReq.type, 'error', 'C-unknown-request-error');
-    eq(unknownReq.error, 'no such request', 'C-unknown-request-code');
-    eq(unknownReq.message, 'No resource with given identifier found', 'C-unknown-request-message');
+    eq(unknownReq.error, 'no such network data', 'C-unknown-request-code');
+    eq(unknownReq.message, 'no such network data', 'C-unknown-request-message');
     const unknownRes = await getData(s1, 'response', 'req-nope');
     eq(unknownRes.type, 'error', 'C-unknown-response-error');
-    eq(unknownRes.error, 'no such request', 'C-unknown-response-code');
+    eq(unknownRes.error, 'no such network data', 'C-unknown-response-code');
     const badType = await s1.send('network.getData', { dataType: 'bogus', request: postId });
     eq(badType.type, 'error', 'C-bad-datatype-error');
     eq(badType.error, 'invalid argument', 'C-bad-datatype-code');

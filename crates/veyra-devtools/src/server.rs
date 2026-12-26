@@ -8551,6 +8551,14 @@ impl Connection {
                     }
                 }
             }
+            // M245: BiDi-only events; CDP stays frozen (M21).
+            TargetEvent::UserPromptOpened { .. }
+            | TargetEvent::UserPromptClosed { .. }
+            | TargetEvent::ScriptMessage { .. }
+            | TargetEvent::DownloadWillBegin { .. }
+            | TargetEvent::DownloadEnd { .. }
+            | TargetEvent::NavigationFailed { .. }
+            | TargetEvent::NavigationAborted { .. } => {}
             TargetEvent::NavigationCommitted { .. } => {
                 // M98: CDP has no `navigationCommitted` event —
                 // the commit is `Page.frameNavigated`, emitted

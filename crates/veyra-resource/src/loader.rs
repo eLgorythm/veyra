@@ -107,6 +107,9 @@ pub struct ResourceRequest {
     /// document (the common subresource case) and the
     /// client falls back to the initiator.
     pub top_level: Option<String>,
+    /// M245: extra request headers (BiDi setExtraHeaders),
+    /// stamped by the engine; empty = none.
+    pub headers: Vec<(String, String)>,
 }
 
 /// A fetched resource. `body` and `content_type` are additive to
@@ -578,6 +581,7 @@ impl ResourceLoader {
                     mode,
                     origin: req.referrer.clone(),
                 });
+                fr.headers = req.headers.clone();
                 self.client.borrow_mut().fetch_request(&fr)
             }
         };
@@ -718,6 +722,7 @@ impl ResourceLoader {
                     mode,
                     origin: req.referrer.clone(),
                 });
+                fr.headers = req.headers.clone();
                 fr.req_ctx = RequestContext::new(
                     Some(req.referrer.clone()),
                     RequestKind::Subresource,
@@ -1587,6 +1592,7 @@ pub fn collect_resources(
                         module_credentials,
                         referrer_policy: element_referrer_policy,
                         top_level: None,
+                        headers: Vec::new(),
                     });
                 }
             }
@@ -1632,6 +1638,7 @@ pub fn collect_background_images(
                         module_credentials: None,
                         referrer_policy: None,
                         top_level: None,
+                        headers: Vec::new(),
                     });
                 }
             }
@@ -2037,6 +2044,7 @@ mod tests {
             module_credentials: None,
             referrer_policy: None,
             top_level: None,
+            headers: Vec::new(),
         }
     }
 
@@ -2354,6 +2362,7 @@ mod tests {
                 module_credentials: None,
                 referrer_policy: None,
                 top_level: None,
+                headers: Vec::new(),
             },
             req("http://example.com/a.js", ResourceKind::Script),
             req("ftp://example.com/x.css", ResourceKind::Stylesheet),
@@ -2466,6 +2475,7 @@ mod tests {
             module_credentials: None,
             referrer_policy: None,
             top_level: None,
+            headers: Vec::new(),
         };
         let results = loader.fetch_many_with_hook(
             &[req_a, req_b, req_c, req_d, req_data],
