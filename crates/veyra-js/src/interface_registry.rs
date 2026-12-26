@@ -160,6 +160,10 @@ pub(crate) const INTERFACES: &[InterfaceDef] = &[
     illegal("FontFaceSet", Some("EventTarget")),
     constructible("FontFace", None),
     illegal("NodeIterator", None),
+    // M248 audit small-fix batch interfaces.
+    illegal("Storage", None),
+    illegal("TreeWalker", None),
+    illegal("CaretPosition", None),
 ];
 
 pub(crate) fn interface_def(name: &str) -> Option<&'static InterfaceDef> {

@@ -636,6 +636,8 @@ pub(crate) fn install_anchor_url_parts(
     string_reflect(proto, ctx, state, "target", "target")?;
     string_reflect(proto, ctx, state, "type", "type")?;
     string_reflect(proto, ctx, state, "ping", "ping")?;
+    // M248: a.relList (audit M246: undefined on anchor).
+    token_list_accessor(proto, ctx, state, "relList", "rel")?;
     referrer_policy_reflect(proto, ctx, state)?;
     Ok(())
 }
@@ -1067,7 +1069,7 @@ fn referrer_policy_reflect(
 
 /// A live `DOMTokenList` accessor over `attr_name` (M241:
 /// `form.relList` — the classList mechanism generalized).
-fn token_list_accessor(
+pub(crate) fn token_list_accessor(
     proto: &JsObject,
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
@@ -1730,6 +1732,64 @@ pub(crate) fn install_select_m241(
             )),
         }
     });
+
+    // M248: HTMLSelectElement.remove(index?) — overrides
+    // ChildNode.remove on this proto (audit M246: the
+    // ChildNode method ignored the index, so remove(0) was a
+    // no-op on a detached select). Omitted index is a spec
+    // no-op; out-of-range / negative likewise.
+    crate::bindings::set_method(proto, ctx, state, "remove", 0, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let Some(arg) = args.first().filter(|v| !v.is_undefined()) else {
+            return Ok(BoaValue::undefined());
+        };
+        let index = arg.to_number(ctx)?;
+        if !index.is_finite() || index < 0.0 {
+            return Ok(BoaValue::undefined());
+        }
+        let options = crate::form::options_of(&node);
+        let removed_index = index.trunc() as usize;
+        if let Some(option) = options.get(removed_index) {
+            // Keep selectedness pointing at the same options:
+            // indices above the removed one shift down, the
+            // removed index drops out (gate caught value==""
+            // after removing an unselected earlier option).
+            let before = crate::form::ensure_select_state(&node, state);
+            let removed_was_selected = before.contains(&removed_index);
+            let mut after: Vec<usize> = before
+                .into_iter()
+                .filter(|i| *i != removed_index)
+                .map(|i| if i > removed_index { i - 1 } else { i })
+                .collect();
+            if after.is_empty()
+                && removed_was_selected
+                && attr(&node, "multiple").is_none()
+                && options.len() > 1
+            {
+                after.push(0);
+            }
+            crate::form::set_select_state(&node, state, after);
+            if let Some(parent) = veyra_dom::parent_node(option) {
+                let prev = veyra_dom::previous_sibling(option);
+                let next = veyra_dom::next_sibling(option);
+                if veyra_dom::remove_child(&parent, option).is_ok() {
+                    mark_mutated(state);
+                    crate::bindings::record_dom_mutation(
+                        state,
+                        ctx,
+                        crate::observer::MutationEvent::ChildList {
+                            target: parent,
+                            added: Vec::new(),
+                            removed: vec![option.clone()],
+                            previous_sibling: prev,
+                            next_sibling: next,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(BoaValue::undefined())
+    });
     Ok(())
 }
 
@@ -1903,4 +1963,14 @@ mod m241_tests {
         assert_eq!(format_stepped(42.0), "42");
         assert_eq!(format_stepped(-1.5), "-1.5");
     }
+}
+
+/// M248: area rel/relList (audit M246 queue #1).
+pub(crate) fn install_area_m248(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    string_reflect(proto, ctx, state, "rel", "rel")?;
+    token_list_accessor(proto, ctx, state, "relList", "rel")
 }

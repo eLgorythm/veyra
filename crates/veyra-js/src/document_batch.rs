@@ -998,6 +998,48 @@ pub(crate) fn install_document_batch(
         },
     );
 
+    // M248: caretPositionFromPoint — same hit test as
+    // caretRangeFromPoint, CaretPosition shape (offsetNode =
+    // hit element, offset 0; no text-position mapping in the
+    // layout hook — same recorded remainder).
+    set_method(
+        proto,
+        ctx,
+        state,
+        "caretPositionFromPoint",
+        2,
+        |this, args, state, ctx| {
+            let _root = this_node(this)?;
+            let x = args.first().map(|v| v.to_number(ctx)).transpose()?.unwrap_or(0.0);
+            let y = args.get(1).map(|v| v.to_number(ctx)).transpose()?.unwrap_or(0.0);
+            let hook = state.borrow().shared.borrow().hit_test_hook.clone();
+            let Some(hook) = hook else {
+                return Ok(BoaValue::null());
+            };
+            let hits = hook(x, y);
+            let Some(hit) = hits.into_iter().find(|n| is_element(n)) else {
+                return Ok(BoaValue::null());
+            };
+            let proto = get_from_refs(state, "__caret_position_proto", ctx)
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| type_error("CaretPosition prototype not installed"))?;
+            let obj = JsObject::from_proto_and_data(Some(proto), ());
+            let _ = define_data(
+                &obj,
+                "offsetNode",
+                BoaValue::from(wrap_node(&hit, ctx, state)),
+                true,
+                true,
+                true,
+                ctx,
+            );
+            let _ = define_data(&obj, "offset", BoaValue::from(0.0), true, true, true, ctx);
+            let _ = define_data(&obj, "__x", BoaValue::from(x), true, false, true, ctx);
+            let _ = define_data(&obj, "__y", BoaValue::from(y), true, false, true, ctx);
+            Ok(BoaValue::from(obj))
+        },
+    );
+
     install_exec_command(proto, ctx, state)?;
     Ok(())
 }
@@ -1969,6 +2011,58 @@ pub(crate) fn install_batch_interfaces(
     crate::interface_registry::define_interface_global(
         ctx,
         "NodeIterator",
+        BoaValue::from(ctor),
+    )?;
+
+    // M248: TreeWalker ctor over the existing walker proto.
+    if let Some(proto) = get_from_refs(state, "__treewalker_proto", ctx)
+        .and_then(|v| v.as_object())
+    {
+        let ctor = crate::interface_registry::build_illegal_constructor(
+            ctx,
+            state,
+            "TreeWalker",
+            &proto,
+        )?;
+        crate::interface_registry::define_interface_global(
+            ctx,
+            "TreeWalker",
+            BoaValue::from(ctor),
+        )?;
+    }
+
+    // M248: CaretPosition proto + illegal ctor.
+    let caret_proto = JsObject::with_object_proto(ctx.intrinsics());
+    set_method(&caret_proto, ctx, state, "getClientRect", 0, |this, _args, _state, ctx| {
+        let Some(obj) = this.as_object() else {
+            return Err(type_error("getClientRect called on a non-CaretPosition object"));
+        };
+        let x = obj.get(js_string!("__x"), ctx).ok().and_then(|v| v.as_number()).unwrap_or(0.0);
+        let y = obj.get(js_string!("__y"), ctx).ok().and_then(|v| v.as_number()).unwrap_or(0.0);
+        let rect = JsObject::with_object_proto(ctx.intrinsics());
+        for (name, value) in [
+            ("x", x), ("y", y), ("width", 0.0), ("height", 0.0),
+            ("top", y), ("left", x), ("right", x), ("bottom", y),
+        ] {
+            let _ = define_data(&rect, name, BoaValue::from(value), true, true, true, ctx);
+        }
+        Ok(BoaValue::from(rect))
+    });
+    store_in_refs(
+        state,
+        "__caret_position_proto",
+        BoaValue::from(caret_proto.clone()),
+        ctx,
+    );
+    let ctor = crate::interface_registry::build_illegal_constructor(
+        ctx,
+        state,
+        "CaretPosition",
+        &caret_proto,
+    )?;
+    crate::interface_registry::define_interface_global(
+        ctx,
+        "CaretPosition",
         BoaValue::from(ctor),
     )?;
     Ok(())

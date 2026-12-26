@@ -1836,3 +1836,5 @@ sendiri.
 - M243 DOMParser 1b (text/html inert + subset XML jujur + parsererror) — builder selesai, verdict parent ditunggu (tier-1 #4 audit M240).
 - M245 permukaan BiDi sisa non-emulation (dialog/extra headers/data collector/permissions/download/fragment+failed+aborted/script.message; 48/69 command, 24/24 event) — builder selesai, verdict parent ditunggu. Emulation milestone sendiri.
 - M246 batch Document/Element sisa + responseXML parser XML — builder selesai, verdict parent ditunggu (tier-1 #5/#6 audit M240).
+- M247 audit API ulang lawan M246: 893/291/19 dari 1.203 (74,2%), nol regresi permukaan.
+- M248 batch perbaikan kecil antrean audit #1 (select.remove, init* legacy, relList, view, charset/CDATA/PI/caretPosition, ctor Storage/TreeWalker, on* sisa, flush scroll window) — builder selesai, verdict parent ditunggu. Audit round 1 sesudahnya 905/280/18.

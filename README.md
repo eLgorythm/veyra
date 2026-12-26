@@ -198,6 +198,8 @@ raw protocol checks, and the JS compatibility suite.
 | M244 | 2026-12-26 | realm install optimization (known-fast 55→24 ms) |
 | M245 | 2026-12-26 | BiDi remaining surface: user prompts, extra headers, data collectors, permissions, downloads, fragment/failed/aborted navigation, script.message (48/69 commands, 24/24 events) |
 | M246 | 2026-12-26 | Document/Element batch remainder + XHR responseXML on the XML parser |
+| M247 | 2026-12-26 | API gap re-audit vs M246: 893/291/19 of 1,203 checks correct/absent/wrong (74.2%) |
+| M248 | 2026-12-26 | audit small-fix batch: select.remove, legacy init* events, relList, UIEvent view, charset/CDATA/PI, caretPositionFromPoint, Storage/TreeWalker ctors, on* remainder, window scroll flush |
 
 ## Project Structure
 

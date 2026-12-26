@@ -383,6 +383,10 @@ fn install_window_scroll(
             let Some(doc_el) = document_element(state) else {
                 return Ok(BoaValue::undefined());
             };
+            // M248: flush layout first (audit M246: scrollTo
+            // after a dynamic spacer clamped to 0 — window
+            // scroll never took the M241 element flush).
+            flush_scroll_layout(state, &doc_el);
             let cur = state.borrow().shared.borrow().scroll_maps.doc_offset.get();
             let (x, y) = parse_scroll_xy(args, ctx, cur);
             hook(&doc_el, x, y);
@@ -396,6 +400,7 @@ fn install_window_scroll(
         let Some(doc_el) = document_element(state) else {
             return Ok(BoaValue::undefined());
         };
+        flush_scroll_layout(state, &doc_el);
         let cur = state.borrow().shared.borrow().scroll_maps.doc_offset.get();
         let (dx, dy) = parse_scroll_xy(args, ctx, (0.0, 0.0));
         hook(&doc_el, cur.0 + dx, cur.1 + dy);

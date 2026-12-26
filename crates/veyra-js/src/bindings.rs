@@ -1997,6 +1997,21 @@ pub(crate) fn wrap_event_with_proto(
         .build()
 }
 
+/// M248: retain UIEventInit.view on constructor-made UI
+/// events (audit M246: MouseEvent view was dropped; the
+/// UIEvent.prototype accessor reads own `__view`).
+pub(crate) fn set_event_view(obj: &JsObject, args: &[BoaValue], ctx: &mut Context) {
+    let view = match args
+        .get(1)
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.get(JsString::from("view"), ctx).ok())
+    {
+        Some(v) if !v.is_undefined() => v,
+        _ => BoaValue::null(),
+    };
+    let _ = define_data(obj, "__view", view, true, false, true, ctx);
+}
+
 /// A JS array of DOM wrappers.
 fn wrap_node_list(
     nodes: Vec<NodeRef>,
@@ -3614,6 +3629,7 @@ fn build_node_proto(
 /// `HTMLTableCellElement` (Chrome's mappings).
 const HTML_ELEMENT_TABLE: &[(&str, &[&str])] = &[
     ("HTMLAnchorElement", &["a"]),
+    ("HTMLAreaElement", &["area"]),
     ("HTMLAudioElement", &["audio"]),
     ("HTMLBodyElement", &["body"]),
     ("HTMLButtonElement", &["button"]),
@@ -3775,7 +3791,12 @@ fn build_html_tag_proto(
             crate::idl_reflect::install_anchor_url_parts(&proto, ctx, state)?;
         }
         "HTMLScriptElement" => install_script_members(&proto, ctx, state)?,
-        "HTMLLinkElement" => install_link_members(&proto, ctx, state)?,
+        "HTMLLinkElement" => {
+            install_link_members(&proto, ctx, state)?;
+            // M248: link.relList (audit M246 queue #1).
+            crate::idl_reflect::token_list_accessor(&proto, ctx, state, "relList", "rel")?;
+        }
+        "HTMLAreaElement" => crate::idl_reflect::install_area_m248(&proto, ctx, state)?,
         "HTMLIFrameElement" => {
             crate::frame_bindings::install_iframe_members(&proto, ctx, state)?
         }
@@ -7277,6 +7298,12 @@ fn build_document_proto(
             Ok(js_str("UTF-8"))
         });
         define_accessor(&proto, "characterSet", Some(get), None, ctx)?;
+        // M248: document.charset is the legacy alias.
+        let get = native_fn(ctx, "get charset", 0, state, |this, _args, _state, _ctx| {
+            let _root = this_node(this)?;
+            Ok(js_str("UTF-8"))
+        });
+        define_accessor(&proto, "charset", Some(get), None, ctx)?;
         let get = native_fn(ctx, "get compatMode", 0, state, |this, _args, _state, _ctx| {
             let root = this_node(this)?;
             Ok(js_str(if root.borrow().quirks_mode {
@@ -7557,6 +7584,63 @@ fn build_document_proto(
         let comment = Node::comment(&data);
         Ok(BoaValue::from(wrap_node(&comment, ctx, state)))
     });
+    // M248: createCDATASection — HTML documents throw
+    // NotSupportedError (spec); XML documents create the node.
+    set_method(&proto, ctx, state, "createCDATASection", 1, |this, args, state, ctx| {
+        let root = this_node(this)?;
+        if root.borrow().html_document {
+            return Err(throw_dom_exception(
+                ctx,
+                "NotSupportedError",
+                "createCDATASection is not supported in HTML documents",
+            ));
+        }
+        let data = arg_string(args, 0, ctx)?;
+        if data.contains("]]>") {
+            return Err(throw_dom_exception(
+                ctx,
+                "InvalidCharacterError",
+                "CDATA section data must not contain ']]>'",
+            ));
+        }
+        Ok(BoaValue::from(wrap_node(
+            &Node::cdata_section(&data),
+            ctx,
+            state,
+        )))
+    });
+    // M248: createProcessingInstruction(target, data).
+    set_method(
+        &proto,
+        ctx,
+        state,
+        "createProcessingInstruction",
+        2,
+        |this, args, state, ctx| {
+            let _root = this_node(this)?;
+            let target = arg_string(args, 0, ctx)?;
+            let data = arg_string(args, 1, ctx)?;
+            veyra_dom::names::validate_qualified_name(&target, None).map_err(|name| {
+                throw_dom_exception(
+                    ctx,
+                    name,
+                    &format!("createProcessingInstruction: invalid target {target:?}"),
+                )
+            })?;
+            if data.contains("?>") {
+                return Err(throw_dom_exception(
+                    ctx,
+                    "InvalidCharacterError",
+                    "Processing instruction data must not contain '?>'",
+                ));
+            }
+            Ok(BoaValue::from(wrap_node(
+                &Node::processing_instruction(&target, &data),
+                ctx,
+                state,
+            )))
+        },
+    );
     set_method(&proto, ctx, state, "createRange", 0, |this, _args, state, ctx| {
         let root = this_node(this)?;
         Ok(BoaValue::from(crate::range::new_range(&root, ctx, state)?))
@@ -13292,11 +13376,9 @@ fn build_mouse_event_constructor(
             }
         }
         let event_state = Rc::new(RefCell::new(event_state));
-        Ok(BoaValue::from(wrap_event_with_proto(
-            event_state,
-            &proto,
-            ctx,
-        )))
+        let obj = wrap_event_with_proto(event_state, &proto, ctx);
+        set_event_view(&obj, args, ctx);
+        Ok(BoaValue::from(obj))
     });
     let ctor = FunctionObjectBuilder::new(ctx.realm(), native)
         .name("MouseEvent")
@@ -13439,11 +13521,9 @@ fn build_keyboard_event_constructor(
             event_state.keyboard_meta = init_bool(&opts, "metaKey", ctx);
         }
         let event_state = Rc::new(RefCell::new(event_state));
-        Ok(BoaValue::from(wrap_event_with_proto(
-            event_state,
-            &proto,
-            ctx,
-        )))
+        let obj = wrap_event_with_proto(event_state, &proto, ctx);
+        set_event_view(&obj, args, ctx);
+        Ok(BoaValue::from(obj))
     });
     let ctor = FunctionObjectBuilder::new(ctx.realm(), native)
         .name("KeyboardEvent")
@@ -13531,11 +13611,9 @@ fn build_input_event_constructor(
             event_state.input_composing = init_bool(&opts, "isComposing", ctx);
         }
         let event_state = Rc::new(RefCell::new(event_state));
-        Ok(BoaValue::from(wrap_event_with_proto(
-            event_state,
-            &proto,
-            ctx,
-        )))
+        let obj = wrap_event_with_proto(event_state, &proto, ctx);
+        set_event_view(&obj, args, ctx);
+        Ok(BoaValue::from(obj))
     });
     let ctor = FunctionObjectBuilder::new(ctx.realm(), native)
         .name("InputEvent")
@@ -13920,11 +13998,9 @@ fn build_touch_event_constructor(
             event_state.touch_shift_key = init_bool(&opts, "shiftKey", ctx);
         }
         let event_state = Rc::new(RefCell::new(event_state));
-        Ok(BoaValue::from(wrap_event_with_proto(
-            event_state,
-            &proto,
-            ctx,
-        )))
+        let obj = wrap_event_with_proto(event_state, &proto, ctx);
+        set_event_view(&obj, args, ctx);
+        Ok(BoaValue::from(obj))
     });
     let ctor = FunctionObjectBuilder::new(ctx.realm(), native)
         .name("TouchEvent")
@@ -14851,6 +14927,10 @@ pub(crate) static EVENT_HANDLER_NAMES: &[&str] = &[
     "touchcancel", "animationstart", "animationend", "animationiteration",
     "transitionstart", "transitionend", "transitionrun", "transitioncancel",
     "fullscreenchange", "fullscreenerror", "visibilitychange",
+    // M248: remaining handlers the M246 audit listed absent.
+    "search", "orientationchange", "open", "loadend",
+    "pointerrawupdate", "compositionstart", "compositionupdate",
+    "compositionend",
     // WindowEventHandlers (18).
     "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange", "message",
     "messageerror", "offline", "online", "pagehide", "pagereveal", "pageshow", "pageswap",
@@ -16256,6 +16336,29 @@ pub(crate) fn install_globals(
     // (fail closed) and returns the instance otherwise.
     let local_proto = build_storage_proto(ctx, state, StorageKind::Local)?;
     let session_proto = build_storage_proto(ctx, state, StorageKind::Session)?;
+    // M248: Storage interface — one shared parent proto both
+    // per-kind protos chain to, so `localStorage instanceof
+    // Storage` and the session twin both hold (audit M246).
+    let storage_proto = JsObject::with_object_proto(ctx.intrinsics());
+    local_proto.set_prototype(Some(storage_proto.clone()));
+    session_proto.set_prototype(Some(storage_proto.clone()));
+    store_in_refs(
+        state,
+        "__storage_proto",
+        BoaValue::from(storage_proto.clone()),
+        ctx,
+    );
+    let storage_ctor = crate::interface_registry::build_illegal_constructor(
+        ctx,
+        state,
+        "Storage",
+        &storage_proto,
+    )?;
+    crate::interface_registry::define_interface_global(
+        ctx,
+        "Storage",
+        BoaValue::from(storage_ctor),
+    )?;
     store_in_refs(
         state,
         "__local_storage_proto",
