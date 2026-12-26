@@ -1316,6 +1316,7 @@ impl Engine {
                     credentials_mode: None,
                     inline: false,
                     nonce: None,
+                    element: None,
                 })
                 .collect();
             if !init_entries.is_empty() {

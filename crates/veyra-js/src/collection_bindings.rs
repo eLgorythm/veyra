@@ -198,6 +198,14 @@ pub(crate) enum CollectionFilter {
     /// M241: `fieldset.elements` — listed elements that are
     /// descendants of the root fieldset.
     FieldsetElements,
+    /// M246: `document.getElementsByName` — descendants
+    /// whose `name` attribute equals the argument.
+    ByName(String),
+    /// M246: `getElementsByTagNameNS` — descendants in the
+    /// namespace (None = null, "*" handled by caller mapping
+    /// to the wildcard flag in the local name slot) with the
+    /// local name ("*" = any).
+    ByTagNameNS(Option<String>, String),
 }
 
 /// Evaluate a filter against the live tree, in tree order.
@@ -240,6 +248,38 @@ pub(crate) fn evaluate_filter(root: &NodeRef, filter: &CollectionFilter) -> Vec<
                             .map(|t| tags.contains(&t.as_str()))
                             .unwrap_or(false)
                         && n.borrow().get_attribute(attr).is_some()
+                })
+                .collect()
+        }
+        CollectionFilter::ByName(name) => veyra_dom::descendants_inclusive(root)
+            .into_iter()
+            .filter(|n| {
+                !Rc::ptr_eq(n, root)
+                    && n.borrow().get_attribute("name") == Some(name.as_str())
+            })
+            .collect(),
+        CollectionFilter::ByTagNameNS(ns, local) => {
+            veyra_dom::descendants_inclusive(root)
+                .into_iter()
+                .filter(|n| {
+                    if Rc::ptr_eq(n, root) {
+                        return false;
+                    }
+                    let borrowed = n.borrow();
+                    let veyra_dom::NodeKind::Element(data) = &borrowed.kind else {
+                        return false;
+                    };
+                    let elem_ns = borrowed.namespace().map(|n| n.uri());
+                    let ns_ok = match ns.as_deref() {
+                        Some("*") => true,
+                        other => elem_ns.as_deref() == other,
+                    };
+                    let elem_local = data
+                        .tag
+                        .split_once(':')
+                        .map(|(_, l)| l)
+                        .unwrap_or(&data.tag);
+                    ns_ok && (local == "*" || elem_local == local)
                 })
                 .collect()
         }

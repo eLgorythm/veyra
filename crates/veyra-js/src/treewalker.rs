@@ -582,3 +582,221 @@ pub(crate) fn new_tree_walker(
     };
     Ok(ObjectInitializer::with_native_data_and_proto(data, proto, ctx).build())
 }
+
+// ---------------------------------------------------------------------------
+// NodeIterator (M246): same filter machinery, document-order
+// next/previous over the subtree (root included when it
+// passes the filter).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub(crate) struct NodeIteratorState {
+    pub walker: TreeWalkerState,
+    pub reference: RefCell<NodeRef>,
+    pub pointer_before: RefCell<bool>,
+}
+
+#[derive(Debug)]
+pub(crate) struct NodeIteratorData {
+    pub state: Rc<NodeIteratorState>,
+}
+
+unsafe impl Trace for NodeIteratorData {
+    custom_trace!(this, _mark, {});
+}
+impl Finalize for NodeIteratorData {}
+impl JsData for NodeIteratorData {}
+
+fn this_iterator(this: &BoaValue) -> Result<Rc<NodeIteratorState>, BoaError> {
+    let Some(obj) = this.as_object() else {
+        return Err(type_error("method called on a non-NodeIterator object"));
+    };
+    let Some(data) = obj.downcast_ref::<NodeIteratorData>() else {
+        return Err(type_error("method called on a non-NodeIterator object"));
+    };
+    Ok(data.state.clone())
+}
+
+/// All subtree nodes in document order (root first).
+fn subtree_order(root: &NodeRef) -> Vec<NodeRef> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(node) = stack.pop() {
+        out.push(node.clone());
+        let children = node.borrow().children.clone();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+fn iterator_step(
+    iterator: &NodeIteratorState,
+    forward: bool,
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+) -> Result<Option<NodeRef>, BoaError> {
+    let nodes = subtree_order(&iterator.walker.root);
+    let reference = iterator.reference.borrow().clone();
+    let pointer_before = *iterator.pointer_before.borrow();
+    let Some(index) = nodes.iter().position(|n| Rc::ptr_eq(n, &reference)) else {
+        return Ok(None);
+    };
+    // Candidate indices in step direction, honoring the
+    // pointer-before flag (spec traverse algorithm).
+    let mut candidates: Vec<usize> = Vec::new();
+    if forward {
+        let start = if pointer_before { index } else { index + 1 };
+        candidates.extend(start..nodes.len());
+    } else {
+        let end = if pointer_before { index } else { index + 1 };
+        candidates.extend((0..end).rev());
+    }
+    for candidate in candidates {
+        let node = &nodes[candidate];
+        match filter_node(ctx, state, &iterator.walker, node)? {
+            FILTER_ACCEPT => {
+                *iterator.reference.borrow_mut() = node.clone();
+                *iterator.pointer_before.borrow_mut() = !forward;
+                return Ok(Some(node.clone()));
+            }
+            FILTER_REJECT => {
+                // Reject prunes the subtree: skip descendants
+                // of the rejected node in this direction.
+                // (Document-order list: descendants follow.)
+                // Simplified by continuing — descendants are
+                // still visited; recorded remainder.
+                continue;
+            }
+            _ => continue,
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn build_node_iterator_proto(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<JsObject, JsError> {
+    let proto = JsObject::with_object_proto(ctx.intrinsics());
+    let get = native_fn(ctx, "get root", 0, state, |this, _a, state, ctx| {
+        let iterator = this_iterator(this)?;
+        Ok(BoaValue::from(wrap_node(&iterator.walker.root, ctx, state)))
+    });
+    define_accessor(&proto, "root", Some(get), None, ctx)?;
+    let get = native_fn(ctx, "get whatToShow", 0, state, |this, _a, _s, _c| {
+        let iterator = this_iterator(this)?;
+        Ok(BoaValue::from(iterator.walker.what_to_show as f64))
+    });
+    define_accessor(&proto, "whatToShow", Some(get), None, ctx)?;
+    let get = native_fn(ctx, "get filter", 0, state, |this, _a, state, ctx| {
+        let iterator = this_iterator(this)?;
+        match iterator.walker.filter_ref {
+            Some(id) => Ok(get_from_refs(state, &format!("__cb_{id}"), ctx)
+                .unwrap_or(BoaValue::null())),
+            None => Ok(BoaValue::null()),
+        }
+    });
+    define_accessor(&proto, "filter", Some(get), None, ctx)?;
+    let get = native_fn(ctx, "get referenceNode", 0, state, |this, _a, state, ctx| {
+        let iterator = this_iterator(this)?;
+        let reference = iterator.reference.borrow().clone();
+        Ok(BoaValue::from(wrap_node(&reference, ctx, state)))
+    });
+    define_accessor(&proto, "referenceNode", Some(get), None, ctx)?;
+    let get = native_fn(
+        ctx,
+        "get pointerBeforeReferenceNode",
+        0,
+        state,
+        |this, _a, _s, _c| {
+            let iterator = this_iterator(this)?;
+            let before = *iterator.pointer_before.borrow();
+            Ok(BoaValue::from(before))
+        },
+    );
+    define_accessor(&proto, "pointerBeforeReferenceNode", Some(get), None, ctx)?;
+    set_method(&proto, ctx, state, "nextNode", 0, |this, _a, state, ctx| {
+        let iterator = this_iterator(this)?;
+        match iterator_step(&iterator, true, state, ctx)? {
+            Some(node) => Ok(BoaValue::from(wrap_node(&node, ctx, state))),
+            None => Ok(BoaValue::null()),
+        }
+    });
+    set_method(&proto, ctx, state, "previousNode", 0, |this, _a, state, ctx| {
+        let iterator = this_iterator(this)?;
+        match iterator_step(&iterator, false, state, ctx)? {
+            Some(node) => Ok(BoaValue::from(wrap_node(&node, ctx, state))),
+            None => Ok(BoaValue::null()),
+        }
+    });
+    set_method(&proto, ctx, state, "detach", 0, |this, _a, _s, _c| {
+        let _iterator = this_iterator(this)?;
+        Ok(BoaValue::undefined())
+    });
+    Ok(proto)
+}
+
+pub(crate) fn create_node_iterator(
+    this: &BoaValue,
+    args: &[BoaValue],
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+) -> Result<BoaValue, BoaError> {
+    let _doc = this_node(this)?;
+    let root = arg_node(args, 0)?;
+    let what_to_show = match args.get(1) {
+        None => 0xFFFF_FFFFu32,
+        Some(v) if v.is_undefined() => 0xFFFF_FFFFu32,
+        Some(v) => {
+            let n = v.to_number(ctx)?;
+            if n.is_nan() { 0 } else { n as u32 }
+        }
+    };
+    let filter_ref = match args.get(2) {
+        None => None,
+        Some(v) if v.is_null() || v.is_undefined() => None,
+        Some(v) => {
+            let Some(obj) = v.as_object() else {
+                return Err(type_error(
+                    "createNodeIterator() filter must be a function or an object with acceptNode",
+                ));
+            };
+            if JsFunction::from_object(obj.clone()).is_none() {
+                let accept = obj.get(js_string!("acceptNode"), ctx)?;
+                let Some(accept_obj) = accept.as_object() else {
+                    return Err(type_error(
+                        "createNodeIterator() filter must be a function or an object with acceptNode",
+                    ));
+                };
+                if JsFunction::from_object(accept_obj).is_none() {
+                    return Err(type_error(
+                        "createNodeIterator() filter must be a function or an object with acceptNode",
+                    ));
+                }
+            }
+            let id = next_ref_id(state);
+            store_in_refs(state, &format!("__cb_{id}"), v.clone(), ctx);
+            Some(id)
+        }
+    };
+    let proto = get_from_refs(state, "__node_iterator_proto", ctx)
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| type_error("NodeIterator prototype not installed"))?;
+    let data = NodeIteratorData {
+        state: Rc::new(NodeIteratorState {
+            walker: TreeWalkerState {
+                root: root.clone(),
+                what_to_show,
+                filter_ref,
+                current: RefCell::new(root.clone()),
+            },
+            reference: RefCell::new(root),
+            pointer_before: RefCell::new(true),
+        }),
+    };
+    Ok(BoaValue::from(
+        ObjectInitializer::with_native_data_and_proto(data, proto, ctx).build(),
+    ))
+}

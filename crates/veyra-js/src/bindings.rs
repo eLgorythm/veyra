@@ -2431,6 +2431,7 @@ fn build_node_proto(
     // M233: compareDocumentPosition/normalize/isEqualNode/
     // isSameNode + ChildNode before/after/replaceWith.
     crate::element_methods::install_node_methods(&proto, ctx, state);
+    crate::document_batch::install_node_batch(&proto, ctx, state)?;
     crate::element_methods::install_child_node_methods(&proto, ctx, state);
     // M186: Node.cloneNode(deep) — attributes copied, listeners
     // and shadow root not cloned (veyra-dom clone_node).
@@ -6535,6 +6536,7 @@ fn build_element_proto(
     install_parent_node_methods(&proto, ctx, state);
     // M233: toggleAttribute/getAttributeNames/insertAdjacent*.
     crate::element_methods::install_element_methods(&proto, ctx, state);
+    crate::document_batch::install_element_batch(&proto, ctx, state)?;
 
     set_method(&proto, ctx, state, "getAttribute", 1, |this, args, _state, ctx| {
         let node = this_node(this)?;
@@ -7212,6 +7214,7 @@ fn build_document_proto(
     install_parent_node_methods(&proto, ctx, state);
     // M233: document.cookie over the context jar.
     crate::element_methods::install_document_cookie(&proto, ctx, state)?;
+    crate::document_batch::install_document_batch(&proto, ctx, state)?;
 
     // M179: `document.URL` / `documentURI` — per-document
     // (a contentDocument wrapper minted in the parent realm
@@ -14167,7 +14170,7 @@ fn build_navigator(
 /// a sandboxed document without `allow-same-origin`, whose
 /// URL origin must not be trusted (the `storage_store`
 /// rule).
-fn clipboard_origin(state: &Rc<RefCell<HostState>>) -> Option<String> {
+pub(crate) fn clipboard_origin(state: &Rc<RefCell<HostState>>) -> Option<String> {
     let borrowed = state.borrow();
     let shared = borrowed.shared.borrow();
     if shared
@@ -15901,6 +15904,7 @@ pub(crate) fn install_globals(
     // M243: `DOMParser` (1b) — window realm only.
     prof_install("protos+ctors+element-family", &mut prof_t);
     crate::dom_parser_bindings::install_dom_parser(ctx, state)?;
+    crate::document_batch::install_batch_interfaces(ctx, state)?;
 
     let mo_ctor = build_mutation_observer_constructor(ctx, state)?;
     global

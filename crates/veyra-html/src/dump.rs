@@ -92,7 +92,7 @@ fn dump_node(node: &NodeRef, depth: usize, out: &mut String) {
             let mut attrs: Vec<(&String, &String)> = data
                 .attributes
                 .iter()
-                .map(|(n, v)| (n, v))
+                .map(|a| (&a.name, &a.value))
                 .collect();
             attrs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             for (name, value) in attrs {

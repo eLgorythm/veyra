@@ -170,18 +170,18 @@ impl JsData for XhrData {}
 /// pre-M175 spelling was a `TypeError` whose message carried
 /// the name; the `node_dispatch` / `window_events` tests
 /// match on the name now).
-/// M241: the responseXML value: null before DONE, null for
-/// non-XML mime (override wins over Content-Type), else the
-/// parsed document (cached; identity stable across reads).
-/// Deviation recorded: the HTML parser builds the tree (no
-/// XML parser in the engine) — tags lowercase, well-formedness
-/// is not enforced beyond a leading '<' and a document
-/// element existing.
+/// M241/M246: the responseXML value: null before DONE;
+/// XML mime (override wins) parses with the M243 XML
+/// parser and a well-formedness failure is null (XHR spec,
+/// unlike DOMParser's parsererror document); text/html
+/// parses as an inert HTML document; anything else null.
+/// Identity stable across reads (cached).
 fn response_xml_value(
     xhr_state: &Rc<RefCell<XhrState>>,
     state: &Rc<RefCell<HostState>>,
     ctx: &mut Context,
 ) -> Result<BoaValue, BoaError> {
+    let _ = state;
     let cached = {
         let s = xhr_state.borrow();
         if s.ready_state != 4 {
@@ -212,35 +212,21 @@ fn response_xml_value(
             let is_xml = essence == "text/xml"
                 || essence == "application/xml"
                 || essence.ends_with("+xml");
+            let text = String::from_utf8_lossy(&body);
             let parsed = if is_xml {
-                let text = String::from_utf8_lossy(&body);
-                let text = text.trim_start();
-                // Strip an XML declaration; the HTML fragment
-                // parser would turn it into a bogus comment.
-                let text = if text.starts_with("<?xml") {
-                    match text.find("?>") {
-                        Some(end) => text[end + 2..].trim_start(),
-                        None => text,
+                match veyra_html::parse_xml_document(&text) {
+                    Ok(parsed) => {
+                        parsed.root.borrow_mut().document_content_type =
+                            Some(essence.clone());
+                        Some(parsed.root)
                     }
-                } else {
-                    text
-                };
-                if text.starts_with('<') {
-                    // Fragment-parse so documentElement is the
-                    // XML root, not a synthesized <html>.
-                    let nodes = veyra_html::parse_fragment(text, "div");
-                    if nodes.iter().any(|n| n.borrow().is_element()) {
-                        let doc = veyra_dom::Node::plain_document();
-                        for node in nodes {
-                            let _ = veyra_dom::append_child(&doc, node);
-                        }
-                        Some(doc)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+                    Err(_) => None,
                 }
+            } else if essence == "text/html" {
+                let parsed = veyra_html::parse_document(&text);
+                parsed.document.root.borrow_mut().document_content_type =
+                    Some("text/html".to_string());
+                Some(parsed.document.root)
             } else {
                 None
             };

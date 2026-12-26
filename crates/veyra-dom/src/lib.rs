@@ -21,7 +21,7 @@ pub use node::{
     attach_declarative_shadow_roots, find_slot, insert_before, is_void_element,
     next_sibling, parent_node, valid_shadow_host,
     previous_sibling, remove_child, replace_child, root_of, shadow_host, text_content,
-    DomError, ElementData, Namespace, Node, NodeKind, NodeRef, ShadowMode,
+    DomError, Attr, ElementData, Namespace, Node, NodeKind, NodeRef, ShadowMode,
     MAX_TREE_DEPTH,
 };
 pub use serialize::{escape_attribute, escape_text, inner_html, outer_html};

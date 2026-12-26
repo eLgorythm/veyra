@@ -2514,3 +2514,38 @@ pub(crate) fn install_cssom(
     }
     Ok(())
 }
+
+/// M246: `@font-face` families declared in a document's
+/// sheets (own + adopted), tree order — the registered
+/// faces `document.fonts` iterates. The engine does not
+/// load @font-face sources (no webfont fetch), so these
+/// faces are honestly `unloaded`; `check()` answers from
+/// the system font stack, never from this list alone.
+pub(crate) fn font_face_families(
+    state: &Rc<RefCell<HostState>>,
+    root: &NodeRef,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut sheets: Vec<SheetRef> = root_sheet_states(state, root)
+        .into_iter()
+        .map(|(sheet, _)| sheet)
+        .collect();
+    sheets.extend(veyra_style::adopted_sheets_of(root));
+    for sheet in sheets {
+        for rule in &sheet.borrow().rules {
+            if let RuleKind::FontFace { declarations } = &rule.borrow().kind {
+                if let Some(decl) = declarations.get("font-family") {
+                    let family = decl
+                        .raw_value
+                        .trim()
+                        .trim_matches(['"', '\''])
+                        .to_string();
+                    if !family.is_empty() {
+                        out.push(family);
+                    }
+                }
+            }
+        }
+    }
+    out
+}

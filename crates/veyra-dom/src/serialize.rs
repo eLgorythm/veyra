@@ -88,11 +88,11 @@ fn serialize_into(node: &NodeRef, depth: usize, out: &mut String) {
             drop(borrowed);
             out.push('<');
             out.push_str(&tag);
-            for (name, value) in &attrs {
+            for attr in &attrs {
                 out.push(' ');
-                out.push_str(name);
+                out.push_str(&attr.name);
                 out.push_str("=\"");
-                out.push_str(&escape_attribute(value));
+                out.push_str(&escape_attribute(&attr.value));
                 out.push('"');
             }
             out.push('>');

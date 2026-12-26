@@ -1544,19 +1544,19 @@ fn sharing_sensitivity(compiled: &[CompiledRule]) -> u8 {
 /// in DOM order when ≤ 1 attribute (already canonical, no
 /// allocation), sorted by name otherwise (matching looks up by
 /// name — DOM order must not matter).
-fn feed_attrs(h: &mut FxHasher, attrs: &[(String, String)]) {
+fn feed_attrs(h: &mut FxHasher, attrs: &[veyra_dom::Attr]) {
     h.write_usize(attrs.len());
     if attrs.len() <= 1 {
-        for (n, v) in attrs.iter() {
-            h.write_usize(n.len()); h.write(n.as_bytes());
-            h.write_usize(v.len()); h.write(v.as_bytes());
+        for a in attrs.iter() {
+            h.write_usize(a.name.len()); h.write(a.name.as_bytes());
+            h.write_usize(a.value.len()); h.write(a.value.as_bytes());
         }
     } else {
-        let mut sorted: Vec<&(String, String)> = attrs.iter().collect();
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        for (n, v) in sorted {
-            h.write_usize(n.len()); h.write(n.as_bytes());
-            h.write_usize(v.len()); h.write(v.as_bytes());
+        let mut sorted: Vec<&veyra_dom::Attr> = attrs.iter().collect();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        for a in sorted {
+            h.write_usize(a.name.len()); h.write(a.name.as_bytes());
+            h.write_usize(a.value.len()); h.write(a.value.as_bytes());
         }
     }
 }
@@ -1578,8 +1578,8 @@ fn sharing_key(
         if let Some(style) = data
             .attributes
             .iter()
-            .find(|(n, _)| n.as_str() == "style")
-            .map(|(_, v)| v.as_str())
+            .find(|a| a.name.as_str() == "style")
+            .map(|a| a.value.as_str())
         {
             h.write(style.as_bytes());
         }

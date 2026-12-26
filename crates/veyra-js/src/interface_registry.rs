@@ -155,6 +155,11 @@ pub(crate) const INTERFACES: &[InterfaceDef] = &[
     constructible("ToggleEvent", Some("Event")),
     constructible("PageTransitionEvent", Some("Event")),
     constructible("ProgressEvent", Some("Event")),
+    // M246 Document/Element batch interfaces.
+    illegal("DOMImplementation", None),
+    illegal("FontFaceSet", Some("EventTarget")),
+    constructible("FontFace", None),
+    illegal("NodeIterator", None),
 ];
 
 pub(crate) fn interface_def(name: &str) -> Option<&'static InterfaceDef> {

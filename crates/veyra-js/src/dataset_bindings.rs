@@ -160,7 +160,7 @@ fn data_entries(node: &NodeRef) -> Vec<(String, String, String)> {
         return Vec::new();
     };
     let mut out: Vec<(String, String, String)> = Vec::new();
-    for (name, value) in &data.attributes {
+    for veyra_dom::Attr { name, value, .. } in &data.attributes {
         if let Some(prop) = prop_name_for(name) {
             if !out.iter().any(|(p, _, _)| *p == prop) {
                 out.push((prop, name.clone(), value.clone()));

@@ -544,8 +544,10 @@ impl Parser {
                         "duplicate attribute '{name}' (expanded name)"
                     )));
                 }
-                expanded.push(key);
-                element.borrow_mut().set_attribute_raw(name, value);
+                expanded.push(key.clone());
+                element
+                    .borrow_mut()
+                    .set_attribute_ns(key.0.as_deref(), name, value);
             }
             if !self_closing {
                 self.parse_content(&element, &qname, scopes, depth)?;

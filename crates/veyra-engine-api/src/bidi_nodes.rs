@@ -514,7 +514,7 @@ impl Engine {
         if let Some(attrs) = attributes {
             let map: serde_json::Map<String, Value> = attrs
                 .into_iter()
-                .map(|(k, v)| (k, json!(v)))
+                .map(|a| (a.name.clone(), json!(a.value)))
                 .collect();
             obj.insert("attributes".to_string(), Value::Object(map));
         }

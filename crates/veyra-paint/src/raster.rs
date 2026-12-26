@@ -73,6 +73,53 @@ pub fn capped_pixmap_size(width: u32, height: u32) -> (u32, u32) {
     (w, h.max(1))
 }
 
+/// M246: is a named font family actually available to the
+/// rasterizer (`document.fonts.check` honesty)? Generic
+/// families always resolve. With `real-text` the system
+/// fontdb answers (loaded once, lazily — only when a page
+/// asks); without it, only the well-known DejaVu/Liberation
+/// paths the fallback resolver itself uses count.
+pub fn system_font_available(family: &str) -> bool {
+    let lower = family.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
+            | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "math"
+            | "emoji" | "fangsong"
+    ) {
+        return true;
+    }
+    #[cfg(feature = "real-text")]
+    {
+        use std::sync::OnceLock;
+        static DB: OnceLock<fontdb::Database> = OnceLock::new();
+        let db = DB.get_or_init(|| {
+            let mut db = fontdb::Database::new();
+            db.load_system_fonts();
+            db
+        });
+        let query = fontdb::Query {
+            families: &[fontdb::Family::Name(family.trim().trim_matches(['"', '\'']))],
+            ..Default::default()
+        };
+        return db.query(&query).is_some();
+    }
+    #[cfg(not(feature = "real-text"))]
+    {
+        let known: &[(&str, &str)] = &[
+            ("dejavu sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            ("dejavu serif", "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
+            ("dejavu sans mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+            ("liberation sans", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+            ("liberation serif", "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"),
+            ("liberation mono", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
+        ];
+        known
+            .iter()
+            .any(|(name, path)| *name == lower && std::path::Path::new(path).exists())
+    }
+}
+
 impl Pixmap {
     /// Allocate a transparent pixmap. Sizes past the H34 caps
     /// are clamped (see [`capped_pixmap_size`]); `width`/`height`

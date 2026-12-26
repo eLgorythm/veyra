@@ -4909,6 +4909,7 @@ impl Engine {
                 credentials_mode: None,
                 inline: false,
                 nonce: None,
+                element: None,
             };
             // Collect into owned values first: the runs below
             // borrow `self` mutably, so they must not overlap
@@ -10257,6 +10258,7 @@ impl Engine {
             },
             inline: item.kind == 3,
             nonce: None,
+            element: Some(item.node.clone()),
         };
         if let Some(mut runtime) = self.tab_js().runtime_mut() {
             let _ = veyra_js::run_scripts(&mut *runtime, &[entry], false);

@@ -19,7 +19,7 @@ pub use display::{
 };
 pub use paint::PaintEngine;
 pub use raster::{
-    capped_pixmap_size, NullRasterizer, Pixmap, Rasterizer, MAX_PIXMAP_DIM, MAX_PIXMAP_PIXELS,
+    capped_pixmap_size, system_font_available, NullRasterizer, Pixmap, Rasterizer, MAX_PIXMAP_DIM, MAX_PIXMAP_PIXELS,
 };
 pub use text::{FallbackShaper, ShapedGlyphOut, TextShaper};
 

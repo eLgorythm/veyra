@@ -282,7 +282,7 @@ impl<'a> XNode<'a> {
         let i = self.attr? as usize;
         let borrowed = self.node().borrow();
         match &borrowed.kind {
-            VNodeKind::Element(data) => data.attributes.get(i).cloned(),
+            VNodeKind::Element(data) => data.attributes.get(i).map(|a| (a.name.clone(), a.value.clone())),
             _ => None,
         }
     }

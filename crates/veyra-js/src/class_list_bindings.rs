@@ -669,6 +669,34 @@ fn install_class_list_members(
         },
     );
     let _ = target.set(JsSymbol::iterator(), BoaValue::from(iterator_fn), false, ctx);
+
+    // M246 `supports(token)`: DOM Standard — an attribute
+    // with no supported tokens (class, part) throws
+    // TypeError; `rel` answers from the link-type registry
+    // subset the engine honors.
+    set_method(
+        target,
+        ctx,
+        state,
+        "supports",
+        1,
+        move |_this, args, _state, ctx| {
+            let token = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+            match attr {
+                "rel" => Ok(BoaValue::from(matches!(
+                    token.as_str(),
+                    "alternate" | "author" | "bookmark" | "dns-prefetch" | "external"
+                        | "help" | "icon" | "license" | "manifest" | "me" | "modulepreload"
+                        | "next" | "nofollow" | "noopener" | "noreferrer" | "opener"
+                        | "pingback" | "preconnect" | "prefetch" | "preload" | "prerender"
+                        | "prev" | "search" | "stylesheet" | "tag"
+                ))),
+                _ => Err(type_error(format!(
+                    "DOMTokenList.supports: no supported tokens for '{attr}'"
+                ))),
+            }
+        },
+    );
     Ok(())
 }
 

@@ -2171,6 +2171,15 @@ pub struct SharedDocState {
     /// M234: last trusted activation instant (`isActive`
     /// transient window, ~5s like Chrome).
     pub(crate) user_last_activation: Cell<Option<Instant>>,
+    /// M246: the classic script element currently executing
+    /// (`document.currentScript`); set by the executor around
+    /// each classic entry, null for modules/evaluate.
+    pub(crate) current_script: Option<NodeRef>,
+    /// M246: `document.designMode` ("on" = whole document
+    /// editable through the contenteditable model).
+    pub(crate) design_mode: bool,
+    /// M246: popover elements currently showing (node ptrs).
+    pub(crate) popover_open: std::collections::HashSet<usize>,
 }
 
 impl Default for SharedDocState {
@@ -2272,6 +2281,9 @@ impl Default for SharedDocState {
             blob_url_bytes: 0,
             user_has_been_active: Cell::new(false),
             user_last_activation: Cell::new(None),
+            current_script: None,
+            design_mode: false,
+            popover_open: std::collections::HashSet::new(),
         }
     }
 }

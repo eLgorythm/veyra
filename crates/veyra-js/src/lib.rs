@@ -293,6 +293,9 @@ mod idl_reflect;
 /// Element/Node method batch + document.cookie (M233).
 #[cfg(feature = "js")]
 mod element_methods;
+/// Document/Element batch remainder (M246).
+#[cfg(feature = "js")]
+mod document_batch;
 /// Navigator batch + window globals/console/performance (M234).
 #[cfg(feature = "js")]
 mod navigator_window_bindings;

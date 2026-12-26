@@ -121,10 +121,33 @@ impl Namespace {
 /// the parser stores the spec-adjusted case (`foreignObject`,
 /// `textPath`, …) — `tag_name()` therefore returns the stored form and
 /// callers that need a case-insensitive comparison must lowercase it.
+/// One attribute (M246): qualified name + value + namespace
+/// URI (`None` = null namespace, the HTML-parser default).
+/// Before M246 attributes were `(name, value)` pairs and the
+/// NS family had nowhere honest to store the URI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attr {
+    pub name: String,
+    pub value: String,
+    pub namespace: Option<String>,
+}
+
+impl Attr {
+    pub fn new(name: &str, value: &str) -> Self {
+        Attr { name: name.to_string(), value: value.to_string(), namespace: None }
+    }
+    pub fn prefix(&self) -> Option<&str> {
+        self.name.split_once(':').map(|(p, _)| p)
+    }
+    pub fn local_name(&self) -> &str {
+        self.name.split_once(':').map(|(_, l)| l).unwrap_or(&self.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementData {
     pub tag: String,
-    pub attributes: Vec<(String, String)>,
+    pub attributes: Vec<Attr>,
     pub namespace: Namespace,
 }
 
@@ -154,14 +177,14 @@ impl ElementData {
     /// normally hits; foreign attributes keep their adjusted case
     /// (`viewBox`, `definitionURL`) and are found exactly.
     pub fn get_attribute(&self, name: &str) -> Option<&str> {
-        if let Some((_, v)) = self.attributes.iter().find(|(n, _)| n == name) {
-            return Some(v.as_str());
+        if let Some(a) = self.attributes.iter().find(|a| a.name == name) {
+            return Some(a.value.as_str());
         }
         let lower = name.to_ascii_lowercase();
         self.attributes
             .iter()
-            .find(|(n, _)| *n == lower)
-            .map(|(_, v)| v.as_str())
+            .find(|a| a.name == lower)
+            .map(|a| a.value.as_str())
     }
 
     pub fn set_attribute(&mut self, name: &str, value: &str) {
@@ -174,10 +197,10 @@ impl ElementData {
             return;
         }
         let name = name.to_ascii_lowercase();
-        if let Some(slot) = self.attributes.iter_mut().find(|(n, _)| *n == name) {
-            slot.1 = value.to_string();
+        if let Some(slot) = self.attributes.iter_mut().find(|a| a.name == name) {
+            slot.value = value.to_string();
         } else {
-            self.attributes.push((name, value.to_string()));
+            self.attributes.push(Attr::new(&name, value));
         }
     }
 
@@ -185,10 +208,10 @@ impl ElementData {
     /// parser has already applied the spec's case adjustments, e.g.
     /// `viewBox`). Replaces an existing attribute of the same name.
     pub fn set_attribute_raw(&mut self, name: &str, value: &str) {
-        if let Some(slot) = self.attributes.iter_mut().find(|(n, _)| n == name) {
-            slot.1 = value.to_string();
+        if let Some(slot) = self.attributes.iter_mut().find(|a| a.name == name) {
+            slot.value = value.to_string();
         } else {
-            self.attributes.push((name.to_string(), value.to_string()));
+            self.attributes.push(Attr::new(name, value));
         }
     }
 
@@ -197,16 +220,53 @@ impl ElementData {
         // (removeAttribute("viewBox") must remove viewBox).
         let before = self.attributes.len();
         if self.namespace != Namespace::Html {
-            self.attributes.retain(|(n, _)| n != name);
+            self.attributes.retain(|a| a.name != name);
         } else {
             let name = name.to_ascii_lowercase();
-            self.attributes.retain(|(n, _)| *n != name);
+            self.attributes.retain(|a| a.name != name);
         }
         self.attributes.len() != before
     }
 
     pub fn has_attribute(&self, name: &str) -> bool {
         self.get_attribute(name).is_some()
+    }
+
+    /// M246 NS family: find by (namespace, local name). A
+    /// null/empty namespace matches only null-namespace
+    /// attributes (DOM Standard getAttributeNS).
+    pub fn attribute_ns(&self, namespace: Option<&str>, local: &str) -> Option<&Attr> {
+        let namespace = namespace.filter(|n| !n.is_empty());
+        self.attributes
+            .iter()
+            .find(|a| a.namespace.as_deref() == namespace && a.local_name() == local)
+    }
+
+    pub fn set_attribute_ns(&mut self, namespace: Option<&str>, qualified: &str, value: &str) {
+        let namespace = namespace.filter(|n| !n.is_empty()).map(str::to_string);
+        let local = qualified.split_once(':').map(|(_, l)| l).unwrap_or(qualified);
+        if let Some(slot) = self
+            .attributes
+            .iter_mut()
+            .find(|a| a.namespace == namespace && a.local_name() == local)
+        {
+            slot.name = qualified.to_string();
+            slot.value = value.to_string();
+        } else {
+            self.attributes.push(Attr {
+                name: qualified.to_string(),
+                value: value.to_string(),
+                namespace,
+            });
+        }
+    }
+
+    pub fn remove_attribute_ns(&mut self, namespace: Option<&str>, local: &str) -> bool {
+        let namespace = namespace.filter(|n| !n.is_empty());
+        let before = self.attributes.len();
+        self.attributes
+            .retain(|a| !(a.namespace.as_deref() == namespace && a.local_name() == local));
+        self.attributes.len() != before
     }
 }
 
@@ -383,6 +443,15 @@ impl Node {
         Self::new(NodeKind::Document)
     }
 
+    /// M246: a DocumentType node (createDocumentType).
+    pub fn document_type(name: &str, public_id: &str, system_id: &str) -> NodeRef {
+        Self::new(NodeKind::DocumentType {
+            name: name.to_string(),
+            public_id: public_id.to_string(),
+            system_id: system_id.to_string(),
+        })
+    }
+
     pub fn element(tag: &str) -> NodeRef {
         Self::new(NodeKind::Element(ElementData::new(tag)))
     }
@@ -525,6 +594,14 @@ impl Node {
     pub fn set_attribute_raw(&mut self, name: &str, value: &str) {
         if let NodeKind::Element(data) = &mut self.kind {
             data.set_attribute_raw(name, value);
+        }
+    }
+
+    /// M246: set an attribute with its namespace URI (XML
+    /// parser + setAttributeNS).
+    pub fn set_attribute_ns(&mut self, namespace: Option<&str>, name: &str, value: &str) {
+        if let NodeKind::Element(data) = &mut self.kind {
+            data.set_attribute_ns(namespace, name, value);
         }
     }
 

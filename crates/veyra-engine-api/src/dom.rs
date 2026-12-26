@@ -121,7 +121,7 @@ fn node_json(reg: &mut DomRegistry, frames: &HashMap<usize, u64>, doc_url: &str,
     let shadow_mode: Option<ShadowMode> = n.shadow_mode();
     let children: Vec<NodeRef> = n.children.clone();
     let attributes: Vec<(String, String)> = match &n.kind {
-        NodeKind::Element(data) => data.attributes.clone(),
+        NodeKind::Element(data) => data.attributes.iter().map(|a| (a.name.clone(), a.value.clone())).collect(),
         _ => Vec::new(),
     };
     let parent: Option<NodeRef> = n.parent.as_ref().and_then(|w| w.upgrade());

@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 
 use veyra_core::parse_url;
-use veyra_dom::{descendants_inclusive, text_content, Document};
+use veyra_dom::{descendants_inclusive, text_content, Document, NodeRef};
 
 use crate::runtime::{BoaRuntime, JsError};
 
@@ -75,6 +75,9 @@ pub struct ScriptEntry {
     /// for CSP script-src enforcement.
     pub inline: bool,
     pub nonce: Option<String>,
+    /// M246: the script element (`document.currentScript`
+    /// during classic execution); None for init scripts.
+    pub element: Option<NodeRef>,
 }
 
 /// How many scripts were skipped, by reason.
@@ -192,6 +195,7 @@ pub fn collect_scripts(doc: &Document) -> Vec<ScriptEntry> {
             credentials_mode,
             inline: true,
             nonce: node.borrow().get_attribute("nonce").map(|n| n.to_string()),
+            element: Some(node.clone()),
         };
         order += 1;
         // Modules are deferred by nature: they form their own
@@ -302,6 +306,7 @@ pub fn collect_scripts_with_sources(
             credentials_mode,
             inline,
             nonce: node.borrow().get_attribute("nonce").map(|n| n.to_string()),
+            element: Some(node.clone()),
         };
         order += 1;
         match kind {
@@ -415,7 +420,20 @@ pub fn run_scripts(
                 continue;
             }
             match entry.kind {
-                ScriptKind::Classic => match runtime.eval_with_thrown(&entry.source, &filename)
+                ScriptKind::Classic => {
+                    // M246: document.currentScript during the
+                    // classic entry (modules keep null).
+                    let previous = {
+                        let shared = runtime.shared_doc();
+                        let mut shared = shared.borrow_mut();
+                        std::mem::replace(&mut shared.current_script, entry.element.clone())
+                    };
+                    let result = runtime.eval_with_thrown(&entry.source, &filename);
+                    {
+                        let shared = runtime.shared_doc();
+                        shared.borrow_mut().current_script = previous;
+                    }
+                    match result
                 {
                     (Ok(value), _) => {
                         outcome.ran += 1;
@@ -445,7 +463,8 @@ pub fn run_scripts(
                             runtime.report_window_error(&err, thrown);
                         }
                     }
-                },
+                    }
+                }
                 ScriptKind::Module => {
                     // M144 item 5: the entry's credentials mode
                     // travels INTO the eval call and is recorded

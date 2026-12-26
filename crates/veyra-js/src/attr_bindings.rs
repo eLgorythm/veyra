@@ -56,6 +56,8 @@ use crate::runtime::{HostState, JsError};
 pub(crate) struct AttrData {
     pub owner: RefCell<Option<NodeRef>>,
     pub name: String,
+    /// M246: namespace URI (None = null namespace).
+    pub namespace: RefCell<Option<String>>,
     pub detached_value: RefCell<String>,
 }
 
@@ -166,15 +168,20 @@ pub(crate) fn wrap_attr(
     let proto = get_from_refs(state, "__attr_proto", ctx)
         .and_then(|v| v.as_object())
         .expect("Attr prototype not installed");
-    let value = element
-        .borrow()
-        .get_attribute(name)
-        .unwrap_or_default()
-        .to_string();
+    let (value, namespace) = match &element.borrow().kind {
+        NodeKind::Element(data) => data
+            .attributes
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| (a.value.clone(), a.namespace.clone()))
+            .unwrap_or_default(),
+        _ => (String::new(), None),
+    };
     let obj = ObjectInitializer::with_native_data_and_proto(
         AttrData {
             owner: RefCell::new(Some(element.clone())),
             name: name.to_string(),
+            namespace: RefCell::new(namespace),
             detached_value: RefCell::new(value),
         },
         proto,
@@ -198,16 +205,28 @@ pub(crate) fn install_attr_members(
     define_accessor(proto, "name", Some(get), None, ctx)?;
     let get = native_fn(ctx, "get localName", 0, state, |this, _args, _state, _ctx| {
         let obj = this_attr(this)?;
-        { let name = obj.downcast_ref::<AttrData>().unwrap().name.clone(); Ok(js_str(&name)) }
+        let name = obj.downcast_ref::<AttrData>().unwrap().name.clone();
+        Ok(js_str(name.split_once(':').map(|(_, l)| l).unwrap_or(&name)))
     });
     define_accessor(proto, "localName", Some(get), None, ctx)?;
-    for prop in ["prefix", "namespaceURI"] {
-        let get = native_fn(ctx, &format!("get {prop}"), 0, state, |this, _args, _s, _c| {
-            this_attr(this)?;
-            Ok(BoaValue::null())
-        });
-        define_accessor(proto, prop, Some(get), None, ctx)?;
-    }
+    let get = native_fn(ctx, "get prefix", 0, state, |this, _args, _s, _c| {
+        let obj = this_attr(this)?;
+        let name = obj.downcast_ref::<AttrData>().unwrap().name.clone();
+        match name.split_once(':') {
+            Some((prefix, _)) => Ok(js_str(prefix)),
+            None => Ok(BoaValue::null()),
+        }
+    });
+    define_accessor(proto, "prefix", Some(get), None, ctx)?;
+    let get = native_fn(ctx, "get namespaceURI", 0, state, |this, _args, _s, _c| {
+        let obj = this_attr(this)?;
+        let ns = obj.downcast_ref::<AttrData>().unwrap().namespace.borrow().clone();
+        match ns {
+            Some(ns) => Ok(js_str(&ns)),
+            None => Ok(BoaValue::null()),
+        }
+    });
+    define_accessor(proto, "namespaceURI", Some(get), None, ctx)?;
     let get = native_fn(ctx, "get specified", 0, state, |this, _args, _s, _c| {
         this_attr(this)?;
         Ok(BoaValue::from(true))
@@ -298,7 +317,7 @@ pub(crate) fn named_node_map_proto(
     proto
 }
 
-fn attrs_of(node: &NodeRef) -> Vec<(String, String)> {
+fn attrs_of(node: &NodeRef) -> Vec<veyra_dom::Attr> {
     match &node.borrow().kind {
         NodeKind::Element(data) => data.attributes.clone(),
         _ => Vec::new(),
@@ -363,14 +382,14 @@ fn map_trap_get(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> Resul
         let attrs = attrs_of(&node);
         if let Some(idx) = canonical_index(&key_str) {
             return Ok(match attrs.get(idx) {
-                Some((name, _)) => BoaValue::from(wrap_attr(&state, &node, name, ctx)),
+                Some(a) => BoaValue::from(wrap_attr(&state, &node, &a.name, ctx)),
                 None => BoaValue::undefined(),
             });
         }
         // Named getter (lowercased for HTML elements, the
         // getAttribute convention).
         let name = key_str.to_ascii_lowercase();
-        if attrs.iter().any(|(n, _)| *n == name) {
+        if attrs.iter().any(|a| a.name == name) {
             return Ok(BoaValue::from(wrap_attr(&state, &node, &name, ctx)));
         }
         return Ok(BoaValue::undefined());
@@ -393,7 +412,7 @@ fn map_trap_has(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> Resul
             return Ok(BoaValue::from(idx < attrs.len()));
         }
         let name = key_str.to_ascii_lowercase();
-        return Ok(BoaValue::from(attrs.iter().any(|(n, _)| *n == name)));
+        return Ok(BoaValue::from(attrs.iter().any(|a| a.name == name)));
     }
     Ok(BoaValue::from(target.has_property(pkey, ctx)?))
 }
@@ -408,7 +427,8 @@ fn map_trap_own_keys(
     let mut keys: Vec<BoaValue> = (0..attrs.len())
         .map(|i| BoaValue::from(JsString::from(i.to_string())))
         .collect();
-    for (name, _) in &attrs {
+    for a in &attrs {
+        let name = &a.name;
         if canonical_index(name).is_none() {
             keys.push(BoaValue::from(JsString::from(name.as_str())));
         }
@@ -429,10 +449,10 @@ fn map_trap_descriptor(
     if let Some(key_str) = trap_key_string(&pkey) {
         let attrs = attrs_of(&node);
         let found = match canonical_index(&key_str) {
-            Some(idx) => attrs.get(idx).map(|(n, _)| n.clone()),
+            Some(idx) => attrs.get(idx).map(|a| a.name.clone()),
             None => {
                 let name = key_str.to_ascii_lowercase();
-                attrs.iter().find(|(n, _)| *n == name).map(|(n, _)| n.clone())
+                attrs.iter().find(|a| a.name == name).map(|a| a.name.clone())
             }
         };
         if let Some(name) = found {
@@ -505,7 +525,7 @@ fn install_map_members(
         }
         let attrs = attrs_of(&n);
         Ok(match attrs.get(idx as usize) {
-            Some((name, _)) => BoaValue::from(wrap_attr(state, &n, name, ctx)),
+            Some(a) => BoaValue::from(wrap_attr(state, &n, &a.name, ctx)),
             None => BoaValue::null(),
         })
     });
@@ -520,17 +540,17 @@ fn install_map_members(
     });
     let n = node.clone();
     set_method(target, ctx, state, "getNamedItemNS", 2, move |_t, args, state, ctx| {
-        let ns = args.first();
-        let has_ns = matches!(ns, Some(v) if !v.is_null() && !v.is_undefined()
-            && !v.to_string(ctx).map(|s| s.to_std_string_lossy().is_empty()).unwrap_or(true));
-        if has_ns {
-            return Ok(BoaValue::null());
-        }
-        let name = arg_string(args, 1, ctx)?.to_ascii_lowercase();
-        if n.borrow().get_attribute(&name).is_some() {
-            Ok(BoaValue::from(wrap_attr(state, &n, &name, ctx)))
-        } else {
-            Ok(BoaValue::null())
+        let ns = ns_arg(args.first(), ctx)?;
+        let local = arg_string(args, 1, ctx)?;
+        let found = match &n.borrow().kind {
+            NodeKind::Element(data) => data
+                .attribute_ns(ns.as_deref(), &local)
+                .map(|a| a.name.clone()),
+            _ => None,
+        };
+        match found {
+            Some(name) => Ok(BoaValue::from(wrap_attr(state, &n, &name, ctx))),
+            None => Ok(BoaValue::null()),
         }
     });
     let n = node.clone();
@@ -548,23 +568,27 @@ fn install_map_members(
     });
     let n = node.clone();
     set_method(target, ctx, state, "removeNamedItemNS", 2, move |_t, args, state, ctx| {
-        let ns = args.first();
-        let has_ns = matches!(ns, Some(v) if !v.is_null() && !v.is_undefined()
-            && !v.to_string(ctx).map(|s| s.to_std_string_lossy().is_empty()).unwrap_or(true));
-        if has_ns {
-            return Err(throw_dom_exception(
+        let ns = ns_arg(args.first(), ctx)?;
+        let local = arg_string(args, 1, ctx)?;
+        let found = match &n.borrow().kind {
+            NodeKind::Element(data) => data
+                .attribute_ns(ns.as_deref(), &local)
+                .map(|a| a.name.clone()),
+            _ => None,
+        };
+        match found {
+            Some(name) => remove_named_item(state, ctx, &n, &name),
+            None => Err(throw_dom_exception(
                 ctx,
                 "NotFoundError",
                 "The attribute was not found.",
-            ));
+            )),
         }
-        let name = arg_string(args, 1, ctx)?.to_ascii_lowercase();
-        remove_named_item(state, ctx, &n, &name)
     });
     Ok(())
 }
 
-fn set_named_item(
+pub(crate) fn set_named_item(
     state: &Rc<RefCell<HostState>>,
     ctx: &mut Context,
     element: &NodeRef,
@@ -576,7 +600,7 @@ fn set_named_item(
     let Some(data) = obj.downcast_ref::<AttrData>() else {
         return Err(type_error("setNamedItem requires an Attr argument"));
     };
-    let (name, value, owner) = (data.name.clone(), attr_value(&data), attr_attached(&data));
+    let (name, value, owner, namespace) = (data.name.clone(), attr_value(&data), attr_attached(&data), data.namespace.borrow().clone());
     drop(data);
     if let Some(owner) = &owner {
         if Rc::ptr_eq(owner, element) {
@@ -602,6 +626,13 @@ fn set_named_item(
         }
     }
     set_attr_value(state, ctx, element, &name, &value);
+    if namespace.is_some() {
+        if let NodeKind::Element(data) = &mut element.borrow_mut().kind {
+            if let Some(slot) = data.attributes.iter_mut().find(|a| a.name == name) {
+                slot.namespace = namespace;
+            }
+        }
+    }
     {
         let data = obj.downcast_ref::<AttrData>().unwrap();
         *data.owner.borrow_mut() = Some(element.clone());
@@ -635,4 +666,80 @@ fn remove_named_item(
         *data.owner.borrow_mut() = None;
     }
     Ok(BoaValue::from(attr))
+}
+
+/// M246: namespace argument conversion (null/undefined/""
+/// = null namespace).
+pub(crate) fn ns_arg(
+    arg: Option<&BoaValue>,
+    ctx: &mut Context,
+) -> Result<Option<String>, BoaError> {
+    match arg {
+        None => Ok(None),
+        Some(v) if v.is_null() || v.is_undefined() => Ok(None),
+        Some(v) => {
+            let text = v.to_string(ctx)?.to_std_string_lossy();
+            Ok(if text.is_empty() { None } else { Some(text) })
+        }
+    }
+}
+
+/// M246: a detached Attr (`document.createAttribute(NS)`):
+/// ownerElement null until setAttributeNode/setNamedItem.
+pub(crate) fn make_detached_attr(
+    state: &Rc<RefCell<HostState>>,
+    name: &str,
+    namespace: Option<String>,
+    ctx: &mut Context,
+) -> JsObject {
+    let proto = get_from_refs(state, "__attr_proto", ctx)
+        .and_then(|v| v.as_object())
+        .expect("Attr prototype not installed");
+    ObjectInitializer::with_native_data_and_proto(
+        AttrData {
+            owner: RefCell::new(None),
+            name: name.to_string(),
+            namespace: RefCell::new(namespace),
+            detached_value: RefCell::new(String::new()),
+        },
+        proto,
+        ctx,
+    )
+    .build()
+}
+
+/// M246: (name, namespace, value, attached owner) of an Attr
+/// argument, None for a non-Attr.
+pub(crate) fn attr_parts(
+    arg: Option<&BoaValue>,
+) -> Option<(String, Option<String>, String, Option<NodeRef>)> {
+    let obj = arg.and_then(|v| v.as_object())?;
+    let data = obj.downcast_ref::<AttrData>()?;
+    let parts = (
+        data.name.clone(),
+        data.namespace.borrow().clone(),
+        attr_value(&data),
+        attr_attached(&data),
+    );
+    drop(data);
+    Some(parts)
+}
+
+/// M246: detach the cached Attr wrapper for (element, name)
+/// after a removal through the Element NS family, keeping
+/// its last value (the removeNamedItem shape).
+pub(crate) fn detach_attr_wrapper(
+    state: &Rc<RefCell<HostState>>,
+    element: &NodeRef,
+    name: &str,
+    last_value: &str,
+    ctx: &mut Context,
+) {
+    let key = format!("__attr_{:p}_{name}", Rc::as_ptr(element));
+    if let Some(obj) = get_from_refs(state, &key, ctx).and_then(|v| v.as_object()) {
+        if let Some(data) = obj.downcast_ref::<AttrData>() {
+            *data.detached_value.borrow_mut() = last_value.to_string();
+            *data.owner.borrow_mut() = None;
+        }
+    }
 }

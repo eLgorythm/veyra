@@ -264,7 +264,7 @@ fn nodes_equal(a: &NodeRef, b: &NodeRef) -> bool {
                 && x.attributes.len() == y.attributes.len()
                 && x.attributes
                     .iter()
-                    .all(|(n, v)| y.get_attribute(n) == Some(v.as_str()))
+                    .all(|a| y.get_attribute(&a.name) == Some(a.value.as_str()))
         }
         // ShadowRoot compares as its fragment self (children).
         (NodeKind::ShadowRoot { .. }, NodeKind::DocumentFragment)
@@ -746,7 +746,7 @@ pub(crate) fn install_element_methods(
                 NodeKind::Element(data) => data
                     .attributes
                     .iter()
-                    .map(|(n, _)| js_str(n))
+                    .map(|a| js_str(&a.name))
                     .collect(),
                 _ => Vec::new(),
             };
