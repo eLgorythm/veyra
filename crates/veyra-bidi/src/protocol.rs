@@ -35,6 +35,7 @@ pub mod error_code {
     pub const INVALID_SESSION_ID: &str = "invalid session id";
     pub const NO_SUCH_BROWSING_CONTEXT: &str = "no such browsing context";
     pub const NO_SUCH_ELEMENT: &str = "no such element";
+    pub const NO_SUCH_FRAME: &str = "no such frame";
     pub const NO_SUCH_HANDLE: &str = "no such handle";
     pub const NO_SUCH_INTERCEPT: &str = "no such intercept";
     pub const NO_SUCH_REQUEST: &str = "no such request";

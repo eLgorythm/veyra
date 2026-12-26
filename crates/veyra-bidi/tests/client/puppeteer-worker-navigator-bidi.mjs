@@ -191,11 +191,11 @@ const CHECKS = [
     })()`,
   },
   {
-    name: '11 language and languages are absent',
+    name: '11 language and languages present (M249 locale cell)',
     src: `(async () => {
       try {
-        const ok = typeof navigator.language === 'undefined'
-          && typeof navigator.languages === 'undefined';
+        const ok = typeof navigator.language === 'string' && navigator.language.length > 0
+          && Array.isArray(navigator.languages) && navigator.languages[0] === navigator.language;
         return { ok, detail: ok ? '' : 'language=' + typeof navigator.language + ' languages=' + typeof navigator.languages };
       } catch (e) { return { ok: false, detail: 'threw ' + e.name + ': ' + e.message }; }
     })()`,

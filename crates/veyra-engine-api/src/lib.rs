@@ -376,6 +376,12 @@ pub(crate) struct TabJs {
     /// runtime rebuilds (like `max_touch_points`) and
     /// forwarded in `install_runtime_hooks`.
     pub(crate) timezone_override: Option<String>,
+    /// M249: the BiDi emulation store currently owns this
+    /// tab's timezone / touch values (vs CDP-set), so a
+    /// store reset clears them while an untouched CDP value
+    /// survives setup re-apply.
+    pub(crate) emulation_tz_owned: bool,
+    pub(crate) emulation_touch_owned: bool,
     /// Runtime-construction failures (empty in the normal case).
     pub(crate) js_setup_errors: Vec<JsError>,
     /// M181: console log carried by a bfcache placeholder
@@ -721,6 +727,8 @@ impl TabJs {
             max_touch_points: 0,
             device_pixel_ratio: 1.0,
             timezone_override: None,
+            emulation_tz_owned: false,
+            emulation_touch_owned: false,
             js_setup_errors: Vec::new(),
             preserved_console: Vec::new(),
             preserved_sandbox_console: HashMap::new(),
@@ -1015,6 +1023,184 @@ impl ExtraHeaders {
             apply(h);
         }
         out
+    }
+}
+
+
+/// M249: BiDi emulation feature (1a scope).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmulationFeature {
+    Timezone,
+    Locale,
+    UserAgent,
+    Touch,
+    Orientation,
+    ScreenSettings,
+}
+
+/// M249: one emulation override value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmulationValue {
+    Text(String),
+    Touch(u32),
+    ScreenArea(u32, u32),
+}
+
+/// M249: one scoped emulation entry set. Precedence
+/// contexts > userContexts > global; a null set removes
+/// that scope's entry and resolution falls back. Entries
+/// carry the owning BiDi session so session end cleans up
+/// exactly its own overrides.
+#[derive(Debug, Default)]
+pub struct ScopedEmulation<T> {
+    global: Option<(T, Option<String>)>,
+    by_context: HashMap<String, (T, Option<String>)>,
+    by_tab: HashMap<u64, (T, Option<String>)>,
+}
+
+impl<T: Clone> ScopedEmulation<T> {
+    pub fn resolve(&self, tab_id: Option<u64>, context: &str) -> Option<T> {
+        if let Some((v, _)) = tab_id.and_then(|t| self.by_tab.get(&t)) {
+            return Some(v.clone());
+        }
+        if let Some((v, _)) = self.by_context.get(context) {
+            return Some(v.clone());
+        }
+        self.global.as_ref().map(|(v, _)| v.clone())
+    }
+
+    fn set(
+        &mut self,
+        value: Option<T>,
+        contexts: Option<&[u64]>,
+        user_contexts: Option<&[String]>,
+        owner: Option<&str>,
+    ) {
+        let entry = value.map(|v| (v, owner.map(|o| o.to_string())));
+        if let Some(tabs) = contexts {
+            for tab in tabs {
+                match &entry {
+                    Some(e) => {
+                        self.by_tab.insert(*tab, e.clone());
+                    }
+                    None => {
+                        self.by_tab.remove(tab);
+                    }
+                }
+            }
+        } else if let Some(ctxs) = user_contexts {
+            for ctx in ctxs {
+                match &entry {
+                    Some(e) => {
+                        self.by_context.insert(ctx.clone(), e.clone());
+                    }
+                    None => {
+                        self.by_context.remove(ctx);
+                    }
+                }
+            }
+        } else {
+            self.global = entry;
+        }
+    }
+
+    fn clear_session(&mut self, session: &str) {
+        if self.global.as_ref().is_some_and(|(_, o)| o.as_deref() == Some(session)) {
+            self.global = None;
+        }
+        self.by_context.retain(|_, (_, o)| o.as_deref() != Some(session));
+        self.by_tab.retain(|_, (_, o)| o.as_deref() != Some(session));
+    }
+
+    fn prune_tab(&mut self, tab_id: u64) {
+        self.by_tab.remove(&tab_id);
+    }
+
+    fn prune_context(&mut self, context: &str) {
+        self.by_context.remove(context);
+    }
+}
+
+/// M249: the emulation store 1b reuses. One scoped set per
+/// feature; resolution is per tab + its user context.
+#[derive(Debug, Default)]
+pub struct EmulationStore {
+    pub timezone: ScopedEmulation<String>,
+    pub locale: ScopedEmulation<String>,
+    pub user_agent: ScopedEmulation<String>,
+    pub touch: ScopedEmulation<u32>,
+    pub orientation: ScopedEmulation<String>,
+    pub screen: ScopedEmulation<(u32, u32)>,
+}
+
+/// M249: resolved emulation for one tab.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ResolvedEmulation {
+    pub timezone: Option<String>,
+    pub locale: Option<String>,
+    pub user_agent: Option<String>,
+    pub touch: Option<u32>,
+    pub orientation: Option<String>,
+    pub screen: Option<(u32, u32)>,
+}
+
+impl EmulationStore {
+    pub fn resolve(&self, tab_id: Option<u64>, context: &str) -> ResolvedEmulation {
+        ResolvedEmulation {
+            timezone: self.timezone.resolve(tab_id, context),
+            locale: self.locale.resolve(tab_id, context),
+            user_agent: self.user_agent.resolve(tab_id, context),
+            touch: self.touch.resolve(tab_id, context),
+            orientation: self.orientation.resolve(tab_id, context),
+            screen: self.screen.resolve(tab_id, context),
+        }
+    }
+
+    /// Wire headers an override contributes: User-Agent and
+    /// Accept-Language, only while the override is set (the
+    /// net default UA / no Accept-Language otherwise —
+    /// recorded partial).
+    pub fn headers(&self, tab_id: Option<u64>, context: &str) -> Vec<(String, String)> {
+        let resolved = self.resolve(tab_id, context);
+        let mut out = Vec::new();
+        if let Some(ua) = resolved.user_agent {
+            out.push(("user-agent".to_string(), ua));
+        }
+        if let Some(locale) = resolved.locale {
+            let value = match locale.split_once('-') {
+                Some((base, _)) => format!("{locale},{base};q=0.9"),
+                None => locale,
+            };
+            out.push(("accept-language".to_string(), value));
+        }
+        out
+    }
+
+    fn clear_session(&mut self, session: &str) {
+        self.timezone.clear_session(session);
+        self.locale.clear_session(session);
+        self.user_agent.clear_session(session);
+        self.touch.clear_session(session);
+        self.orientation.clear_session(session);
+        self.screen.clear_session(session);
+    }
+
+    fn prune_tab(&mut self, tab_id: u64) {
+        self.timezone.prune_tab(tab_id);
+        self.locale.prune_tab(tab_id);
+        self.user_agent.prune_tab(tab_id);
+        self.touch.prune_tab(tab_id);
+        self.orientation.prune_tab(tab_id);
+        self.screen.prune_tab(tab_id);
+    }
+
+    fn prune_context(&mut self, context: &str) {
+        self.timezone.prune_context(context);
+        self.locale.prune_context(context);
+        self.user_agent.prune_context(context);
+        self.touch.prune_context(context);
+        self.orientation.prune_context(context);
+        self.screen.prune_context(context);
     }
 }
 
@@ -1371,6 +1557,9 @@ pub struct Engine {
     /// with runtime hook closures so a set applies to the
     /// next request without a navigation.
     extra_headers: Rc<RefCell<ExtraHeaders>>,
+    /// M249: BiDi emulation store, shared with fetch hook
+    /// closures so UA/Accept-Language resolve live.
+    emulation: Rc<RefCell<EmulationStore>>,
     /// M245: BiDi `browser.setDownloadBehavior` per user
     /// context (`None` key = global default entry).
     download_behaviors: HashMap<Option<String>, DownloadBehavior>,
@@ -1809,6 +1998,7 @@ impl Engine {
             interception_hook: None,
             automation_broker: Arc::new(AutomationBroker::new()),
             extra_headers: Rc::new(RefCell::new(ExtraHeaders::default())),
+            emulation: Rc::new(RefCell::new(EmulationStore::default())),
             download_behaviors: HashMap::new(),
             cache_disabled_tabs: HashSet::new(),
             offline_tabs: HashSet::new(),
@@ -1953,6 +2143,7 @@ impl Engine {
         // M50: the tab's cache-disabled flag dies with it.
         self.cache_disabled_tabs.remove(&tab_id);
         self.offline_tabs.remove(&tab_id);
+        self.emulation.borrow_mut().prune_tab(tab_id);
     }
 
     /// Close a tab and drop its per-tab JS state (M41). The
@@ -2382,6 +2573,7 @@ impl Engine {
         // them again, but the maps held them forever until
         // `clear_data`.
         self.fetched_sheets.remove(id);
+        self.emulation.borrow_mut().prune_context(id);
         self.script_sources.remove(id);
         // M49: the context's `localStorage` stores die with it
         // (its tabs are already closed above, so their session
@@ -2563,6 +2755,142 @@ impl Engine {
         context: &str,
     ) -> Vec<(String, String)> {
         self.extra_headers.borrow().resolve(tab_id, context)
+    }
+
+
+    /// M249: BiDi emulation set (1a). Scope validated at
+    /// dispatch; timezone names validated here against the
+    /// TZif loader so an unknown zone is an error, never a
+    /// silent no-op. Spec quirk: locale/timezone set via
+    /// userContexts overwrites existing navigable entries of
+    /// those contexts. Applies live to every tab.
+    pub fn set_emulation(
+        &mut self,
+        feature: EmulationFeature,
+        value: Option<EmulationValue>,
+        contexts: Option<Vec<u64>>,
+        user_contexts: Option<Vec<String>>,
+        owner: Option<String>,
+    ) -> Result<(), String> {
+        if feature == EmulationFeature::Timezone {
+            if let Some(EmulationValue::Text(name)) = &value {
+                veyra_core::timezone::load_zone(name)
+                    .map_err(|e| format!("invalid timezone {name:?}: {e}"))?;
+            }
+        }
+        {
+            let mut store = self.emulation.borrow_mut();
+            let owner = owner.as_deref();
+            match (feature, value) {
+                (EmulationFeature::Timezone, v) => {
+                    let v = match v { Some(EmulationValue::Text(t)) => Some(t), _ => None };
+                    store.timezone.set(v, contexts.as_deref(), user_contexts.as_deref(), owner);
+                }
+                (EmulationFeature::Locale, v) => {
+                    let v = match v { Some(EmulationValue::Text(t)) => Some(t), _ => None };
+                    store.locale.set(v, contexts.as_deref(), user_contexts.as_deref(), owner);
+                }
+                (EmulationFeature::UserAgent, v) => {
+                    let v = match v { Some(EmulationValue::Text(t)) => Some(t), _ => None };
+                    store.user_agent.set(v, contexts.as_deref(), user_contexts.as_deref(), owner);
+                }
+                (EmulationFeature::Touch, v) => {
+                    let v = match v { Some(EmulationValue::Touch(n)) => Some(n), _ => None };
+                    store.touch.set(v, contexts.as_deref(), user_contexts.as_deref(), owner);
+                }
+                (EmulationFeature::Orientation, v) => {
+                    let v = match v { Some(EmulationValue::Text(t)) => Some(t), _ => None };
+                    store.orientation.set(v, contexts.as_deref(), user_contexts.as_deref(), owner);
+                }
+                (EmulationFeature::ScreenSettings, v) => {
+                    let v = match v { Some(EmulationValue::ScreenArea(w, h)) => Some((w, h)), _ => None };
+                    store.screen.set(v, contexts.as_deref(), user_contexts.as_deref(), owner);
+                }
+            }
+            if matches!(feature, EmulationFeature::Timezone | EmulationFeature::Locale) {
+                if let Some(ctxs) = &user_contexts {
+                    let tabs: Vec<u64> = self
+                        .browser
+                        .tabs()
+                        .iter()
+                        .filter(|t| ctxs.iter().any(|c| c == &t.browser_context_id))
+                        .map(|t| t.id)
+                        .collect();
+                    for tab in tabs {
+                        match feature {
+                            EmulationFeature::Timezone => store.timezone.prune_tab(tab),
+                            _ => store.locale.prune_tab(tab),
+                        }
+                    }
+                }
+            }
+        }
+        self.apply_emulation_all_tabs();
+        Ok(())
+    }
+
+    /// M249: session end cleanup — remove exactly the
+    /// entries that session owned, re-apply everywhere.
+    pub fn clear_emulation_session(&mut self, session: &str) {
+        self.emulation.borrow_mut().clear_session(session);
+        self.apply_emulation_all_tabs();
+    }
+
+    fn apply_emulation_all_tabs(&mut self) {
+        let tab_ids: Vec<u64> = self.browser.tabs().iter().map(|t| t.id).collect();
+        for tab_id in tab_ids {
+            self.apply_emulation_to_tab(tab_id);
+        }
+    }
+
+    /// M249: push the store-resolved values into one tab's
+    /// runtime cells. UA/locale/orientation/screen always
+    /// set from resolution (CDP sets none of them);
+    /// timezone/touch only while the store owns them, so a
+    /// CDP-set value is not clobbered by an empty store.
+    fn apply_emulation_to_tab(&mut self, tab_id: u64) {
+        let Some(ctx) = self
+            .browser
+            .tabs()
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.browser_context_id.clone())
+        else {
+            return;
+        };
+        let resolved = self.emulation.borrow().resolve(Some(tab_id), &ctx);
+        let Some(tab) = self.js_runtimes.get_mut(&tab_id) else {
+            return;
+        };
+        if resolved.timezone.is_some() {
+            tab.emulation_tz_owned = true;
+            tab.timezone_override = resolved.timezone.clone();
+        } else if tab.emulation_tz_owned {
+            tab.emulation_tz_owned = false;
+            tab.timezone_override = None;
+        }
+        if resolved.touch.is_some() {
+            tab.emulation_touch_owned = true;
+            tab.max_touch_points = resolved.touch.unwrap_or(0);
+        } else if tab.emulation_touch_owned {
+            tab.emulation_touch_owned = false;
+            tab.max_touch_points = 0;
+        }
+        let tz = tab.timezone_override.clone();
+        let mtp = tab.max_touch_points;
+        if let Some(mut rt) = tab.runtime_mut() {
+            rt.set_timezone_override(tz.as_deref());
+            rt.set_max_touch_points(mtp);
+            rt.set_user_agent_override(resolved.user_agent.as_deref());
+            rt.set_locale_override(resolved.locale.as_deref());
+            rt.set_screen_area_override(resolved.screen);
+            rt.set_orientation_override(resolved.orientation.as_deref());
+        }
+        for worker in tab.worker_runtimes.values() {
+            let mut rt = worker.runtime.borrow_mut();
+            rt.set_user_agent_override(resolved.user_agent.as_deref());
+            rt.set_locale_override(resolved.locale.as_deref());
+        }
     }
 
     /// M245: BiDi `browser.setDownloadBehavior`.
@@ -2765,7 +3093,7 @@ impl Engine {
         // alive would collect nothing (its `Context` roots the
         // realm). Only when an old runtime was actually released.
         let mut released_old_runtime = false;
-        let (preserved_log, preserved_loader, preserved_mtp, preserved_dpr, preserved_tz, preserved_console, preserved_sandbox_console) =
+        let (preserved_log, preserved_loader, preserved_mtp, preserved_dpr, preserved_tz, preserved_console, preserved_sandbox_console, preserved_emu_tz, preserved_emu_touch) =
             match self.js_runtimes.remove(&tab_id) {
                 Some(old) => {
                     // M161: preserve the main runtime's console
@@ -2828,9 +3156,11 @@ impl Engine {
                         old.timezone_override,
                         preserved_console,
                         preserved_sandbox_console,
+                        old.emulation_tz_owned,
+                        old.emulation_touch_owned,
                     )
                 }
-                None => (NetworkLog::new(), mint_loader_id(), 0, 1.0, None, Vec::new(), HashMap::new()),
+                None => (NetworkLog::new(), mint_loader_id(), 0, 1.0, None, Vec::new(), HashMap::new(), false, false),
             };
         if released_old_runtime {
             // `old` dropped at the end of the match arm above; its
@@ -2873,6 +3203,8 @@ impl Engine {
             max_touch_points: preserved_mtp,
             device_pixel_ratio: preserved_dpr,
             timezone_override: preserved_tz,
+            emulation_tz_owned: preserved_emu_tz,
+            emulation_touch_owned: preserved_emu_touch,
             js_setup_errors: Vec::new(),
             preserved_console: Vec::new(),
             preserved_sandbox_console,
@@ -2929,6 +3261,9 @@ impl Engine {
             }
         }
         self.js_runtimes.insert(tab_id, tab);
+        // M249: emulation store resolution for the fresh
+        // runtime (global/userContext entries reach new tabs).
+        self.apply_emulation_to_tab(tab_id);
         // M85: a fresh runtime means a fresh document — the old
         // document's canvas bitmaps must not survive into the
         // new one (a reused node address would paint stale
@@ -3093,6 +3428,7 @@ impl Engine {
         let fetch_referrer_policy = policy.referrer_policy.clone();
         let fetch_top_level = top_level_url.clone();
         let fetch_extra = self.extra_headers.clone();
+        let fetch_emu = self.emulation.clone();
         let fetch_tab_id = tab_id;
         let hook: FetchHook = Rc::new(
             move |url: &str,
@@ -3106,8 +3442,14 @@ impl Engine {
                 // M140: the credentials channel — the
                 // mode the binding parsed, with the
                 // document URL as the request origin.
-                let merged = merge_extra_headers(
+                // M249: emulation UA/Accept-Language under
+                // explicit extra headers (extra wins).
+                let with_emu = merge_extra_headers(
                     headers,
+                    &fetch_emu.borrow().headers(Some(fetch_tab_id), &fetch_context_id),
+                );
+                let merged = merge_extra_headers(
+                    &with_emu,
                     &fetch_extra
                         .borrow()
                         .resolve(Some(fetch_tab_id), &fetch_context_id),
@@ -3258,6 +3600,7 @@ impl Engine {
             let async_max_bytes = self.loader_max_bytes_per_resource;
             let async_tab_id = tab_id;
             let async_extra = self.extra_headers.clone();
+            let async_emu = self.emulation.clone();
             let async_hook: veyra_js::AsyncFetchHook = Rc::new(
                 move |req: veyra_js::AsyncFetchRequest| {
                     use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -3294,9 +3637,12 @@ impl Engine {
                     let context_id = async_context_id.clone();
                     let referrer_policy = async_referrer_policy.clone();
                     let top_level = async_top_level.clone();
-                    let extra = async_extra
-                        .borrow()
-                        .resolve(Some(async_tab_id), &async_context_id);
+                    let extra = merge_extra_headers(
+                        &async_emu.borrow().headers(Some(async_tab_id), &async_context_id),
+                        &async_extra
+                            .borrow()
+                            .resolve(Some(async_tab_id), &async_context_id),
+                    );
                     let thread_slots = slots.clone();
                     let spawned = std::thread::Builder::new()
                         .name("veyra-fetch".to_string())
@@ -8268,7 +8614,13 @@ impl Engine {
                             let mut fr = FetchRequest::new(ctx.clone(), fetch_url);
                             fr.method = method.to_string();
                             fr.headers = merge_extra_headers(
-                                &fetch_headers,
+                                &merge_extra_headers(
+                                    &fetch_headers,
+                                    &self.emulation.borrow().headers(
+                                        Some(self.browser.active_tab().id),
+                                        &ctx,
+                                    ),
+                                ),
                                 &self.extra_headers_for(
                                     Some(self.browser.active_tab().id),
                                     &ctx,
@@ -8340,7 +8692,13 @@ impl Engine {
                     fr.body = body.map(|b| b.to_vec());
                 }
                 fr.headers = merge_extra_headers(
-                    &fr.headers,
+                    &merge_extra_headers(
+                        &fr.headers,
+                        &self
+                            .emulation
+                            .borrow()
+                            .headers(Some(self.browser.active_tab().id), &ctx),
+                    ),
                     &self.extra_headers_for(Some(self.browser.active_tab().id), &ctx),
                 );
                 fr.use_cache = !cache_disabled;
@@ -9617,13 +9975,15 @@ impl Engine {
             Some(self.browser.active_tab().id),
             &self.active_context_id(),
         );
+        let emu = self.emulation.borrow().headers(
+            Some(self.browser.active_tab().id),
+            &self.active_context_id(),
+        );
         for r in owned_reqs.iter_mut() {
             if r.referrer_policy.is_none() {
                 r.referrer_policy = policy.referrer_policy.clone();
             }
-            if r.headers.is_empty() {
-                r.headers = extra.clone();
-            }
+            r.headers = merge_extra_headers(&merge_extra_headers(&r.headers, &emu), &extra);
         }
         let reqs_owned = owned_reqs;
         let reqs: &[ResourceRequest] = &reqs_owned;

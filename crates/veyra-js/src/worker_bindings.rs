@@ -932,10 +932,29 @@ fn build_worker_navigator(
     state: &Rc<RefCell<HostState>>,
 ) -> Result<JsObject, JsError> {
     let nav = ObjectInitializer::new(ctx).build();
-    let get = native_fn(ctx, "get userAgent", 0, state, |_this, _args, _state, _ctx| {
-        Ok(js_str(VEYRA_USER_AGENT))
+    let get = native_fn(ctx, "get userAgent", 0, state, |_this, _args, state, _ctx| {
+        let over = state.borrow().shared.borrow().user_agent_override.borrow().clone();
+        Ok(js_str(over.as_deref().unwrap_or(VEYRA_USER_AGENT)))
     });
     define_accessor(&nav, "userAgent", Some(get), None, ctx)?;
+    // M249: worker language follows the tab locale override
+    // (shared doc state); absent override, the engine
+    // environment language, same as the window.
+    let get = native_fn(ctx, "get language", 0, state, |_this, _args, state, _ctx| {
+        let over = state.borrow().shared.borrow().locale_override.borrow().clone();
+        Ok(js_str(&over.unwrap_or_else(crate::navigator_window_bindings::engine_language)))
+    });
+    define_accessor(&nav, "language", Some(get), None, ctx)?;
+    let get = native_fn(ctx, "get languages", 0, state, |_this, _args, state, ctx| {
+        let over = state.borrow().shared.borrow().locale_override.borrow().clone();
+        let lang = over.unwrap_or_else(crate::navigator_window_bindings::engine_language);
+        let mut values = vec![js_str(&lang)];
+        if let Some((base, _)) = lang.split_once('-') {
+            values.push(js_str(base));
+        }
+        Ok(BoaValue::from(boa_engine::object::builtins::JsArray::from_iter(values, ctx)))
+    });
+    define_accessor(&nav, "languages", Some(get), None, ctx)?;
     let get = native_fn(ctx, "get platform", 0, state, |_this, _args, _state, _ctx| {
         Ok(js_str(&crate::bindings::navigator_platform()))
     });

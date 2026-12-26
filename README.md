@@ -200,6 +200,7 @@ raw protocol checks, and the JS compatibility suite.
 | M246 | 2026-12-26 | Document/Element batch remainder + XHR responseXML on the XML parser |
 | M247 | 2026-12-26 | API gap re-audit vs M246: 893/291/19 of 1,203 checks correct/absent/wrong (74.2%) |
 | M248 | 2026-12-26 | audit small-fix batch: select.remove, legacy init* events, relList, UIEvent view, charset/CDATA/PI, caretPositionFromPoint, Storage/TreeWalker ctors, on* remainder, window scroll flush |
+| M249 | 2026-12-26 | BiDi emulation 1a: scoped store (global/userContext/context), timezone/locale partial, UA, touch, orientation, screenSettings, 4 explicit unsupported (58/69 commands known: 4 real, 2 partial, 4 unsupported of 10 emulation) |
 
 ## Project Structure
 

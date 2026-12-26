@@ -14210,8 +14210,11 @@ fn build_navigator(
         Ok(BoaValue::from(!state.borrow().shared.borrow().offline.get()))
     });
     define_accessor(&nav, "onLine", Some(get), None, ctx)?;
-    let get = native_fn(ctx, "get userAgent", 0, state, |_this, _args, _state, _ctx| {
-        Ok(js_str(VEYRA_USER_AGENT))
+    let get = native_fn(ctx, "get userAgent", 0, state, |_this, _args, state, _ctx| {
+        // M249: BiDi user-agent override wins over the wire
+        // identity constant when set.
+        let over = state.borrow().shared.borrow().user_agent_override.borrow().clone();
+        Ok(js_str(over.as_deref().unwrap_or(VEYRA_USER_AGENT)))
     });
     define_accessor(&nav, "userAgent", Some(get), None, ctx)?;
     let get = native_fn(ctx, "get platform", 0, state, |_this, _args, _state, _ctx| {

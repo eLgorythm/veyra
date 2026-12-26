@@ -31,7 +31,7 @@ use veyra_engine_api::{
     ColorScheme, ConsoleEntry, CookieInput, CookieView, Engine, HistoryEntryView, JsError,
     JsObjectId, JsValue, KeyEventKind, LayoutMetrics, MouseEventKind, NavigationMilestone,
     NetworkEvent, ObjectProperty, ReducedMotion, SelectedFile, TouchEventKind, TouchPointInput,
-    AutomationBroker, AutomationEvent, BrokerEvent, FrameEvent, FrameInfo, InterceptDecision, InterceptPhase, InitScriptOwner, WorkerEvent,
+    AutomationBroker, AutomationEvent, BrokerEvent, EmulationFeature, EmulationValue, FrameEvent, FrameInfo, InterceptDecision, InterceptPhase, InitScriptOwner, WorkerEvent,
     mint_loader_id,
 };
 
@@ -613,6 +613,20 @@ pub enum EngineCommand {
         headers: Vec<(String, String)>,
         browser_context_id: Option<String>,
         target_id: Option<u64>,
+        reply: oneshot::Sender<()>,
+    },
+    /// M249: BiDi emulation set (1a).
+    SetEmulation {
+        feature: EmulationFeature,
+        value: Option<EmulationValue>,
+        contexts: Option<Vec<u64>>,
+        user_contexts: Option<Vec<String>>,
+        owner: Option<String>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// M249: BiDi session end emulation cleanup.
+    ClearEmulationSession {
+        session: String,
         reply: oneshot::Sender<()>,
     },
     /// M245: BiDi `browser.setDownloadBehavior`.
@@ -1914,6 +1928,32 @@ impl EngineActor {
             reply,
         })
         .await
+    }
+
+    /// M249: BiDi emulation set (1a).
+    pub async fn set_emulation(
+        &self,
+        feature: EmulationFeature,
+        value: Option<EmulationValue>,
+        contexts: Option<Vec<u64>>,
+        user_contexts: Option<Vec<String>>,
+        owner: Option<String>,
+    ) -> Option<Result<(), String>> {
+        self.call(|reply| EngineCommand::SetEmulation {
+            feature,
+            value,
+            contexts,
+            user_contexts,
+            owner,
+            reply,
+        })
+        .await
+    }
+
+    /// M249: BiDi session end emulation cleanup.
+    pub async fn clear_emulation_session(&self, session: String) -> Option<()> {
+        self.call(|reply| EngineCommand::ClearEmulationSession { session, reply })
+            .await
     }
 
     /// M245: BiDi `browser.setDownloadBehavior`.
@@ -3842,6 +3882,26 @@ fn engine_thread_main(
                     browser_context_id.as_deref(),
                     target_id,
                 );
+                let _ = reply.send(());
+            }
+            EngineCommand::SetEmulation {
+                feature,
+                value,
+                contexts,
+                user_contexts,
+                owner,
+                reply,
+            } => {
+                let _ = reply.send(engine.set_emulation(
+                    feature,
+                    value,
+                    contexts,
+                    user_contexts,
+                    owner,
+                ));
+            }
+            EngineCommand::ClearEmulationSession { session, reply } => {
+                engine.clear_emulation_session(&session);
                 let _ = reply.send(());
             }
             EngineCommand::SetDownloadBehavior {

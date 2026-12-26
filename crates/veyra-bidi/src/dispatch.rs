@@ -41,7 +41,7 @@ use veyra_devtools::TargetInfo;
 use veyra_engine_api::{
     content_type_of, decode_base64, epoch_now, status_text, BidiDisownHandle, BidiLocator,
     BidiNodeError, BidiStartNode, CallArgument, CookieInput, CookieView, InnerTextMatch,
-    FrameInfo, InterceptDecision, InterceptPhase, JsError, JsObjectId, JsValue, NetworkEvent,
+    EmulationFeature, EmulationValue, FrameInfo, InterceptDecision, InterceptPhase, JsError, JsObjectId, JsValue, NetworkEvent,
     NetworkKind, InitScriptOwner, FRAME_ID_BASE,
 };
 
@@ -189,9 +189,22 @@ pub async fn dispatch(
         "browsingContext.setViewport" => {
             (browsing_context_set_viewport(state, params).await, Vec::new())
         }
-        // M215: Puppeteer setViewport companion; orientation is
-        // encoded by viewport dims in this engine (no screen).
-        "emulation.setScreenOrientationOverride" => (Ok(json!({})), Vec::new()),
+        // M249: emulation 1a — store-backed overrides plus
+        // four explicit unsupported commands. The remaining
+        // four (geolocation/mediaFeatures/network/scripting)
+        // are 1b and stay unknown method until then.
+        "emulation.setTimezoneOverride"
+        | "emulation.setLocaleOverride"
+        | "emulation.setUserAgentOverride"
+        | "emulation.setTouchOverride"
+        | "emulation.setScreenOrientationOverride"
+        | "emulation.setScreenSettingsOverride"
+        | "emulation.setScrollbarTypeOverride"
+        | "emulation.setTextLayoutModeOverride"
+        | "emulation.setForcedColorsModeThemeOverride"
+        | "emulation.setViewportMetaOverride" => {
+            (emulation_set(state, session, method, params).await, Vec::new())
+        }
         // M53: node location + handle release.
         "browsingContext.locateNodes" => {
             (browsing_context_locate_nodes(state, params).await, Vec::new())
@@ -710,6 +723,7 @@ async fn session_end(
     if let Some(id) = session.take() {
         events = resolve_session_intercepts(state, &id);
         state.sessions.end(&id);
+        let _ = state.actor.clear_emulation_session(id.clone()).await;
         let _ = state.actor.remove_init_scripts_of_session(id).await;
     }
     (Ok(json!({})), events)
@@ -6332,6 +6346,285 @@ fn handle_user_prompt(state: &Arc<ServerState>, params: &Value) -> Result<Value,
             crate::protocol::error_code::NO_SUCH_ALERT,
             "no such alert",
         ))
+    }
+}
+
+
+/// M249: emulation 1a commands. Scoping per spec:
+/// contexts/userContexts optional non-empty, mutually
+/// exclusive; timezone/locale/screenOrientation/
+/// screenSettings REQUIRE a scope (invalid argument
+/// without), touch/userAgent may be global. Unknown
+/// context = `no such frame`, unknown user context =
+/// `no such user context`. Four commands are explicit
+/// `unsupported operation` after shape validation
+/// (scrollbar/textLayout/forcedColorsTheme by spec text,
+/// viewportMeta by recorded implementation choice).
+async fn emulation_set(
+    state: &Arc<ServerState>,
+    session: &Option<String>,
+    method: &str,
+    params: &Value,
+) -> Result<Value, BidiError> {
+    let contexts = parse_string_list(params, "contexts")?;
+    let user_contexts = parse_string_list(params, "userContexts")?;
+    if contexts.is_some() && user_contexts.is_some() {
+        return Err(BidiError::invalid_argument(
+            "contexts and userContexts must not both be present",
+        ));
+    }
+    let required_scope = matches!(
+        method,
+        "emulation.setTimezoneOverride"
+            | "emulation.setLocaleOverride"
+            | "emulation.setScreenOrientationOverride"
+            | "emulation.setScreenSettingsOverride"
+    );
+    if required_scope && contexts.is_none() && user_contexts.is_none() {
+        return Err(BidiError::invalid_argument(format!(
+            "{method} requires contexts or userContexts"
+        )));
+    }
+    // Validate scope targets before value handling so an
+    // unknown id beats a bad value (spec order).
+    let tab_ids: Option<Vec<u64>> = match &contexts {
+        Some(list) => {
+            let live: HashSet<String> = state
+                .actor
+                .list_targets()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|t| t.kind == "page")
+                .map(|t| t.target_id.clone())
+                .collect();
+            let mut ids = Vec::new();
+            for context in list {
+                if !live.contains(context) {
+                    return Err(BidiError::new(
+                        crate::protocol::error_code::NO_SUCH_FRAME,
+                        format!("no such frame: {context:?}"),
+                    ));
+                }
+                ids.push(context.parse::<u64>().map_err(|_| {
+                    BidiError::invalid_argument(format!("bad context id: {context:?}"))
+                })?);
+            }
+            Some(ids)
+        }
+        None => None,
+    };
+    if let Some(list) = &user_contexts {
+        let known = state.actor.list_browser_contexts().await.unwrap_or_default();
+        for user_context in list {
+            if !known.contains(user_context) {
+                return Err(BidiError::new(
+                    crate::protocol::error_code::NO_SUCH_USER_CONTEXT,
+                    format!("no such user context: {user_context:?}"),
+                ));
+            }
+        }
+    }
+
+    let text_or_null = |name: &str| -> Result<Option<String>, BidiError> {
+        match params.get(name) {
+            Some(Value::Null) => Ok(None),
+            Some(Value::String(v)) => Ok(Some(v.clone())),
+            _ => Err(BidiError::invalid_argument(format!(
+                "params.{name} must be a string or null"
+            ))),
+        }
+    };
+    let unsupported = |what: &str| -> BidiError {
+        BidiError::new(
+            crate::protocol::error_code::UNSUPPORTED_OPERATION,
+            format!("{what} is not supported"),
+        )
+    };
+
+    let (feature, value): (EmulationFeature, Option<EmulationValue>) = match method {
+        "emulation.setTimezoneOverride" => {
+            let tz = text_or_null("timezone")?;
+            if let Some(name) = &tz {
+                // Partial, recorded: Date-only, IANA names
+                // only. Offset form rejected explicitly.
+                let bytes = name.as_bytes();
+                if bytes.len() == 6
+                    && (bytes[0] == b'+' || bytes[0] == b'-')
+                    && bytes[3] == b':'
+                {
+                    return Err(BidiError::invalid_argument(
+                        "timezone offset form is not supported; use an IANA name",
+                    ));
+                }
+            }
+            (EmulationFeature::Timezone, tz.map(EmulationValue::Text))
+        }
+        "emulation.setLocaleOverride" => {
+            let locale = text_or_null("locale")?;
+            if let Some(tag) = &locale {
+                let valid = {
+                    let mut parts = tag.split('-');
+                    let lang = parts.next().unwrap_or("");
+                    (2..=3).contains(&lang.len())
+                        && lang.bytes().all(|b| b.is_ascii_alphabetic())
+                        && parts.all(|p| {
+                            (2..=8).contains(&p.len())
+                                && p.bytes().all(|b| b.is_ascii_alphanumeric())
+                        })
+                };
+                if !valid {
+                    return Err(BidiError::invalid_argument(format!(
+                        "invalid locale: {tag:?}"
+                    )));
+                }
+            }
+            (EmulationFeature::Locale, locale.map(EmulationValue::Text))
+        }
+        "emulation.setUserAgentOverride" => (
+            EmulationFeature::UserAgent,
+            text_or_null("userAgent")?.map(EmulationValue::Text),
+        ),
+        "emulation.setTouchOverride" => {
+            let value = match params.get("maxTouchPoints") {
+                Some(Value::Null) => None,
+                Some(v) => {
+                    let n = v.as_u64().filter(|n| *n >= 1 && *n <= u32::MAX as u64);
+                    match n {
+                        Some(n) => Some(EmulationValue::Touch(n as u32)),
+                        None => {
+                            return Err(BidiError::invalid_argument(
+                                "params.maxTouchPoints must be an integer >= 1 or null",
+                            ))
+                        }
+                    }
+                }
+                None => {
+                    return Err(BidiError::invalid_argument(
+                        "params.maxTouchPoints must be an integer >= 1 or null",
+                    ))
+                }
+            };
+            (EmulationFeature::Touch, value)
+        }
+        "emulation.setScreenOrientationOverride" => {
+            let value = match params.get("screenOrientation") {
+                Some(Value::Null) => None,
+                Some(obj) => {
+                    let natural = obj.get("natural").and_then(|v| v.as_str());
+                    let kind = obj.get("type").and_then(|v| v.as_str());
+                    match (natural, kind) {
+                        (Some("portrait" | "landscape"), Some(kind))
+                            if matches!(
+                                kind,
+                                "portrait-primary"
+                                    | "portrait-secondary"
+                                    | "landscape-primary"
+                                    | "landscape-secondary"
+                            ) =>
+                        {
+                            Some(EmulationValue::Text(kind.to_string()))
+                        }
+                        _ => {
+                            return Err(BidiError::invalid_argument(
+                                "params.screenOrientation needs natural portrait|landscape and a valid type, or null",
+                            ))
+                        }
+                    }
+                }
+                None => {
+                    return Err(BidiError::invalid_argument(
+                        "params.screenOrientation is required",
+                    ))
+                }
+            };
+            (EmulationFeature::Orientation, value)
+        }
+        "emulation.setScreenSettingsOverride" => {
+            let value = match params.get("screenArea") {
+                Some(Value::Null) => None,
+                Some(obj) => {
+                    let dim = |name: &str| {
+                        obj.get(name)
+                            .and_then(|v| v.as_u64())
+                            .filter(|n| *n >= 1 && *n <= u32::MAX as u64)
+                            .map(|n| n as u32)
+                    };
+                    match (dim("width"), dim("height")) {
+                        (Some(w), Some(h)) => Some(EmulationValue::ScreenArea(w, h)),
+                        _ => {
+                            return Err(BidiError::invalid_argument(
+                                "params.screenArea needs positive integer width and height, or null",
+                            ))
+                        }
+                    }
+                }
+                None => {
+                    return Err(BidiError::invalid_argument(
+                        "params.screenArea is required",
+                    ))
+                }
+            };
+            (EmulationFeature::ScreenSettings, value)
+        }
+        "emulation.setScrollbarTypeOverride" => {
+            match params.get("scrollbarType") {
+                Some(Value::Null) => {}
+                Some(Value::String(v)) if v == "classic" || v == "overlay" => {}
+                _ => {
+                    return Err(BidiError::invalid_argument(
+                        "params.scrollbarType must be classic, overlay, or null",
+                    ))
+                }
+            }
+            return Err(unsupported("scrollbar type override"));
+        }
+        "emulation.setTextLayoutModeOverride" => {
+            match params.get("textLayoutMode") {
+                Some(Value::Null) => {}
+                Some(Value::String(v)) if v == "mobile" => {}
+                _ => {
+                    return Err(BidiError::invalid_argument(
+                        "params.textLayoutMode must be mobile or null",
+                    ))
+                }
+            }
+            return Err(unsupported("text layout mode override"));
+        }
+        "emulation.setForcedColorsModeThemeOverride" => {
+            match params.get("theme") {
+                Some(Value::Null) => {}
+                Some(Value::String(v)) if v == "light" || v == "dark" => {}
+                _ => {
+                    return Err(BidiError::invalid_argument(
+                        "params.theme must be light, dark, or null",
+                    ))
+                }
+            }
+            return Err(unsupported("forced colors mode theme override"));
+        }
+        "emulation.setViewportMetaOverride" => {
+            match params.get("viewportMeta") {
+                Some(Value::Null) | Some(Value::Bool(true)) => {}
+                _ => {
+                    return Err(BidiError::invalid_argument(
+                        "params.viewportMeta must be true or null",
+                    ))
+                }
+            }
+            return Err(unsupported("viewport meta override"));
+        }
+        _ => return Err(BidiError::unknown_method(method)),
+    };
+
+    match state
+        .actor
+        .set_emulation(feature, value, tab_ids, user_contexts, session.clone())
+        .await
+    {
+        Some(Ok(())) => Ok(json!({})),
+        Some(Err(message)) => Err(BidiError::invalid_argument(message)),
+        None => Err(engine_gone()),
     }
 }
 

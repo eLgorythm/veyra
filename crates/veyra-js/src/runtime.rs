@@ -1914,6 +1914,14 @@ pub struct SharedDocState {
     pub(crate) max_touch_points: Cell<u32>,
     /// M218: offline emulation flag; `navigator.onLine` = !offline, fetch/XHR fail while set.
     pub(crate) offline: Cell<bool>,
+    /// M249: BiDi emulation overrides resolved by the engine
+    /// store for this tab. Shared doc state, so window,
+    /// sandbox, frame and worker realms of the tab all read
+    /// the same value. `None` = no override (engine default).
+    pub(crate) user_agent_override: RefCell<Option<String>>,
+    pub(crate) locale_override: RefCell<Option<String>>,
+    pub(crate) orientation_override: RefCell<Option<String>>,
+    pub(crate) screen_area_override: Cell<Option<(u32, u32)>>,
     /// Navigation-history length (M52): `window.history.length`
     /// reads this cell — the tab's history length at the time
     /// this runtime was built for the current document (the
@@ -2222,6 +2230,10 @@ impl Default for SharedDocState {
             reduced_motion: Cell::new(veyra_css::ReducedMotion::NoPreference),
             max_touch_points: Cell::new(0),
             offline: Cell::new(false),
+            user_agent_override: RefCell::new(None),
+            locale_override: RefCell::new(None),
+            orientation_override: RefCell::new(None),
+            screen_area_override: Cell::new(None),
             history_length: Cell::new(0),
             history_index: Cell::new(0),
             history_state: None,
@@ -3016,6 +3028,45 @@ impl BoaRuntime {
     }
     pub fn is_offline(&self) -> bool {
         self.state.borrow().shared.borrow().offline.get()
+    }
+
+    /// M249: BiDi emulation overrides resolved by the engine
+    /// store. Cells live in shared doc state, so every realm
+    /// of the tab (window/sandbox/frame/worker) reads them.
+    pub fn set_user_agent_override(&mut self, ua: Option<&str>) {
+        *self.state.borrow().shared.borrow_mut().user_agent_override.borrow_mut() =
+            ua.map(|s| s.to_string());
+    }
+
+    pub fn set_locale_override(&mut self, locale: Option<&str>) {
+        *self.state.borrow().shared.borrow_mut().locale_override.borrow_mut() =
+            locale.map(|s| s.to_string());
+    }
+
+    pub fn set_screen_area_override(&mut self, area: Option<(u32, u32)>) {
+        self.state.borrow().shared.borrow().screen_area_override.set(area);
+    }
+
+    /// M249: orientation override; on an effective type
+    /// change fire `change` at screen.orientation and the
+    /// legacy `orientationchange` at window (trusted).
+    pub fn set_orientation_override(&mut self, orientation: Option<&str>) {
+        let changed = {
+            let state = self.state.borrow();
+            let shared = state.shared.borrow();
+            let old = shared.orientation_override.borrow().clone();
+            *shared.orientation_override.borrow_mut() =
+                orientation.map(|s| s.to_string());
+            old.as_deref() != orientation
+        };
+        #[cfg(feature = "js")]
+        if changed {
+            crate::navigator_window_bindings::notify_orientation_change(
+                &mut self.context,
+                &self.state,
+            );
+            self.drain_staging();
+        }
     }
 
     /// Install the per-browser-context clipboard store (M147):

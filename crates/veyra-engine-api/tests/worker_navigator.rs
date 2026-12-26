@@ -233,8 +233,10 @@ fn worker_navigator_absent_members_are_undefined() {
         &mut engine,
         tab,
         worker_id,
-        "typeof navigator.language === 'undefined' \
-         && typeof navigator.languages === 'undefined' \
+        // M249: language/languages now exist (locale cell);
+        // the rest stay absent.
+        "typeof navigator.language === 'string' \
+         && Array.isArray(navigator.languages) \
          && typeof navigator.userAgentData === 'undefined' \
          && typeof navigator.maxTouchPoints === 'undefined' \
          && typeof navigator.clipboard === 'undefined' \

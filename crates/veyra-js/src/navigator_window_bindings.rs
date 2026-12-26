@@ -410,7 +410,7 @@ fn event_target_sub_proto(
 /// Engine locale from the environment (`LC_ALL` then
 /// `LANG`): `id_ID.UTF-8` → `id-ID`, `en_US` → `en-US`,
 /// `C`/`POSIX`/unset → the engine default `en-US`.
-fn engine_language() -> String {
+pub(crate) fn engine_language() -> String {
     for var in ["LC_ALL", "LANG"] {
         if let Ok(value) = std::env::var(var) {
             let base = value.split(['.', '@']).next().unwrap_or("").trim();
@@ -1168,11 +1168,14 @@ fn augment_navigator(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
 ) -> Result<(), JsError> {
-    nav_getter(nav, ctx, state, "language", |_state, _ctx| {
-        Ok(js_str(&engine_language()))
+    nav_getter(nav, ctx, state, "language", |state, _ctx| {
+        // M249: BiDi locale override wins over the env.
+        let over = state.borrow().shared.borrow().locale_override.borrow().clone();
+        Ok(js_str(&over.unwrap_or_else(engine_language)))
     })?;
-    nav_getter(nav, ctx, state, "languages", |_state, ctx| {
-        let lang = engine_language();
+    nav_getter(nav, ctx, state, "languages", |state, ctx| {
+        let over = state.borrow().shared.borrow().locale_override.borrow().clone();
+        let lang = over.unwrap_or_else(engine_language);
         let mut values = vec![js_str(&lang)];
         // The base language as the fallback entry
         // (`id-ID` → [`id-ID`, `id`]), like Chrome's list.
@@ -1306,6 +1309,11 @@ fn build_screen(ctx: &mut Context, state: &Rc<RefCell<HostState>>) -> Result<JsO
         ("availHeight", 1),
     ] {
         let get = native_fn(ctx, &format!("get {name}"), 0, state, move |_this, _args, state, _ctx| {
+            // M249: screenArea override (total = available);
+            // else the screen=viewport model.
+            if let Some((sw, sh)) = state.borrow().shared.borrow().screen_area_override.get() {
+                return Ok(BoaValue::from(if axis == 0 { sw as f64 } else { sh as f64 }));
+            }
             let (w, h) = viewport(state);
             Ok(BoaValue::from(if axis == 0 { w } else { h }))
         });
@@ -1342,6 +1350,12 @@ fn build_screen_orientation(
     let proto = event_target_sub_proto(ctx, state, "ScreenOrientation")?;
     let (obj, _listeners) = build_event_target_object(ctx, state, &proto);
     nav_getter(&obj, ctx, state, "type", |state, _ctx| {
+        // M249: real override state; null reset returns to
+        // the viewport-aspect derivation.
+        let over = state.borrow().shared.borrow().orientation_override.borrow().clone();
+        if let Some(kind) = over {
+            return Ok(js_str(&kind));
+        }
         let (w, h) = viewport(state);
         Ok(js_str(if w >= h {
             "landscape-primary"
@@ -1365,6 +1379,38 @@ fn build_screen_orientation(
     });
     store_in_refs(state, "__screen_orientation", BoaValue::from(obj.clone()), ctx);
     Ok(obj)
+}
+
+/// M249: fire trusted `change` at screen.orientation (if the
+/// object was built) and legacy `orientationchange` at
+/// window after an override change.
+pub(crate) fn notify_orientation_change(ctx: &mut Context, state: &Rc<RefCell<HostState>>) {
+    if let Some(obj) =
+        get_from_refs(state, "__screen_orientation", ctx).and_then(|v| v.as_object())
+    {
+        if let Some(data) = obj.downcast_ref::<EventTargetData>() {
+            let (id, listeners) = (data.id, data.listeners.clone());
+            let event_state = Rc::new(RefCell::new(crate::bindings::EventState::new(
+                "change".to_string(),
+                false,
+                false,
+                false,
+            )));
+            event_state.borrow_mut().is_trusted = true;
+            let event_obj = crate::bindings::wrap_event(event_state.clone(), ctx, state);
+            // onchange handler slot rides the listener list.
+            dispatch_to_event_target(ctx, state, &obj, id, &listeners, &event_state, &event_obj);
+        }
+    }
+    let event_state = Rc::new(RefCell::new(crate::bindings::EventState::new(
+        "orientationchange".to_string(),
+        false,
+        false,
+        false,
+    )));
+    event_state.borrow_mut().is_trusted = true;
+    let event_obj = crate::bindings::wrap_event(event_state.clone(), ctx, state);
+    crate::events::dispatch_event_at_window(ctx, state, &event_state, &event_obj);
 }
 
 fn build_visual_viewport(

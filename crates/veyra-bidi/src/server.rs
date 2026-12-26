@@ -1018,6 +1018,7 @@ async fn run_connection(stream: TcpStream, state: Arc<ServerState>) {
     if let Some(id) = session.take() {
         let _ = resolve_session_intercepts(&state, &id);
         state.sessions.end(&id);
+        let _ = state.actor.clear_emulation_session(id.clone()).await;
         let _ = state.actor.remove_init_scripts_of_session(id).await;
     }
 }
