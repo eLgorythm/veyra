@@ -1387,7 +1387,7 @@ pub(crate) fn install_worker_globals(
     crate::navigator_window_bindings::install_event_target_ctor(&global, ctx, state)?;
     // M194 (issue 109): Symbol.toStringTag sweep, worker list.
     crate::bindings::install_to_string_tags(ctx, state, true);
-    crate::interface_registry::wire_interface_chains(ctx);
+    crate::interface_registry::wire_interface_chains(ctx, &[]);
 
     Ok(())
 }

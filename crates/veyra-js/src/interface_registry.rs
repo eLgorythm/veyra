@@ -28,9 +28,9 @@ use std::rc::Rc;
 
 use boa_engine::object::builtins::JsFunction;
 use boa_engine::object::FunctionObjectBuilder;
-use boa_engine::{Context, JsObject, JsString, JsValue as BoaValue};
+use boa_engine::{Context, JsObject, JsValue as BoaValue};
 
-use crate::bindings::{define_data, make_native, set_to_string_tag, type_error};
+use crate::bindings::{cached_js_string, define_data, set_to_string_tag, type_error};
 use crate::runtime::{HostState, JsError};
 
 /// How `new X()` / `X()` behaves for one interface.
@@ -225,7 +225,7 @@ pub(crate) fn wire_interface(
     if let Some(parent) = parent_of(name) {
         if let Some(parent_ctor) = ctx
             .global_object()
-            .get(JsString::from(parent), ctx)
+            .get(cached_js_string(parent), ctx)
             .ok()
             .and_then(|v| v.as_object())
         {
@@ -252,7 +252,10 @@ pub(crate) fn build_illegal_constructor(
         ),
         "{name} is constructible in the registry table"
     );
-    let native = make_native(state, |_this, _args, _state, _ctx| {
+    // M244: stateless fn pointer — no closure allocation per
+    // illegal constructor (~90 per realm incl. HTML*Element).
+    let _ = state;
+    let native = boa_engine::NativeFunction::from_fn_ptr(|_this, _args, _ctx| {
         Err(type_error("Illegal constructor"))
     });
     let ctor = FunctionObjectBuilder::new(ctx.realm(), native)
@@ -286,27 +289,23 @@ pub(crate) fn define_interface_global(
 /// `install_globals`) get `Object.getPrototypeOf(X) ===
 /// Parent` here. Absent names are skipped, so one sweep
 /// serves the window and worker realms.
-pub(crate) fn wire_interface_chains(ctx: &mut Context) {
+pub(crate) fn wire_interface_chains(ctx: &mut Context, extra_names: &[&str]) {
     let global = ctx.global_object();
-    let mut names: Vec<String> = INTERFACES.iter().map(|def| def.name.to_string()).collect();
-    // HTML*Element names present on the global (the tag
-    // table lives in bindings; discover, don't duplicate).
-    if let Ok(keys) = global.own_property_keys(ctx) {
-        for key in keys {
-            if let boa_engine::property::PropertyKey::String(s) = key {
-                let name = s.to_std_string_lossy();
-                if name.starts_with("HTML")
-                    && name.ends_with("Element")
-                    && !names.contains(&name)
-                {
-                    names.push(name);
-                }
-            }
-        }
-    }
-    for name in &names {
+    // M244: iterate the table + caller-supplied HTML*Element
+    // names directly; the old shape materialized every global
+    // own key and linear-scanned a Vec<String> per key.
+    let names = INTERFACES
+        .iter()
+        .map(|def| def.name)
+        .chain(
+            extra_names
+                .iter()
+                .copied()
+                .filter(|name| interface_def(name).is_none()),
+        );
+    for name in names {
         let Some(ctor) = global
-            .get(JsString::from(name.as_str()), ctx)
+            .get(cached_js_string(name), ctx)
             .ok()
             .and_then(|v| v.as_object())
         else {
@@ -324,7 +323,7 @@ pub(crate) fn wire_interface_chains(ctx: &mut Context) {
         // CSSStyleSheet): writable:false, enumerable:false,
         // configurable:false, value = the proto object.
         if let Some(proto) = ctor
-            .get(JsString::from("prototype"), ctx)
+            .get(cached_js_string("prototype"), ctx)
             .ok()
             .and_then(|v| v.as_object())
         {
@@ -349,7 +348,7 @@ pub(crate) fn wire_interface_chains(ctx: &mut Context) {
         }
         if let Some(parent) = parent_of(name) {
             if let Some(parent_ctor) = global
-                .get(JsString::from(parent), ctx)
+                .get(cached_js_string(parent), ctx)
                 .ok()
                 .and_then(|v| v.as_object())
             {

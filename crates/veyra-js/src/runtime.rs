@@ -3656,6 +3656,7 @@ impl BoaRuntime {
         state.borrow_mut().is_document_realm = true;
         let module_loader = Rc::new(crate::loader::VeyraModuleLoader::new(state.clone()));
         let timezone = veyra_core::timezone::new_timezone_cell();
+        let mut prof_t = std::time::Instant::now();
         let mut context = Context::builder()
             .module_loader(module_loader.clone())
             .host_hooks(Rc::new(crate::timezone::VeyraHostHooks::new(
@@ -3664,7 +3665,9 @@ impl BoaRuntime {
             )))
             .build()
             .map_err(|e| boa_error_to_js(&e, None))?;
+        crate::bindings::prof_install("boa-context-build", &mut prof_t);
         crate::bindings::install_globals(&mut context, &state)?;
+        crate::bindings::prof_install("install-globals-total", &mut prof_t);
         Ok(BoaRuntime {
             context,
             module_loader,
@@ -3687,6 +3690,7 @@ impl BoaRuntime {
         let state = Rc::new(RefCell::new(HostState::new(shared.clone())));
         let module_loader = Rc::new(crate::loader::VeyraModuleLoader::new(state.clone()));
         let timezone = veyra_core::timezone::new_timezone_cell();
+        let mut prof_t = std::time::Instant::now();
         let mut context = Context::builder()
             .module_loader(module_loader.clone())
             .host_hooks(Rc::new(crate::timezone::VeyraHostHooks::new(
@@ -3695,7 +3699,9 @@ impl BoaRuntime {
             )))
             .build()
             .map_err(|e| boa_error_to_js(&e, None))?;
+        crate::bindings::prof_install("boa-context-build", &mut prof_t);
         crate::bindings::install_globals(&mut context, &state)?;
+        crate::bindings::prof_install("install-globals-total", &mut prof_t);
         Ok(BoaRuntime {
             context,
             module_loader,

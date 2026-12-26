@@ -594,6 +594,71 @@ where
     unsafe { NativeFunction::from_closure(closure) }
 }
 
+
+
+/// M244: per-thread cache of JsString for install-time names.
+/// Install creates ~2.4k native functions and ~1.9k property
+/// keys per realm, almost all from a bounded set of static
+/// names; `JsString::from(&str)` allocates+copies each time.
+/// Strings are immutable and equality is by value, so sharing
+/// one JsString across realms is unobservable. Bounded: names
+/// longer than 64 bytes or a full cache bypass it (dynamic
+/// keys like `__cb_<id>` stay uncached once full).
+pub(crate) fn cached_js_string(name: &str) -> JsString {
+    use std::collections::HashMap;
+    use std::hash::{BuildHasherDefault, Hasher};
+    // FxHash-style hasher: SipHash in debug costs more than
+    // the allocation this cache saves.
+    #[derive(Default)]
+    struct FastHasher(u64);
+    impl Hasher for FastHasher {
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+            }
+        }
+        fn finish(&self) -> u64 {
+            self.0
+        }
+    }
+    thread_local! {
+        static CACHE: RefCell<HashMap<Box<str>, JsString, BuildHasherDefault<FastHasher>>> =
+            RefCell::new(HashMap::default());
+    }
+    if name.len() > 64 {
+        return JsString::from(name);
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(s) = cache.get(name) {
+            return s.clone();
+        }
+        let s = JsString::from(name);
+        if cache.len() < 8192 {
+            cache.insert(name.into(), s.clone());
+        }
+        s
+    })
+}
+
+/// M244 install profiler: env-gated (`VEYRA_PROFILE_INSTALL=1`),
+/// zero cost when off beyond one cached atomic load per call.
+pub(crate) fn prof_install(label: &str, t: &mut std::time::Instant) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ON: AtomicBool = AtomicBool::new(false);
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        ON.store(
+            std::env::var_os("VEYRA_PROFILE_INSTALL").is_some(),
+            Ordering::Relaxed,
+        );
+    });
+    if ON.load(Ordering::Relaxed) {
+        eprintln!("[prof-install] {label}: {:.2}ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+    *t = std::time::Instant::now();
+}
+
 /// Build a named `JsFunction` from a binding closure.
 pub(crate) fn native_fn<F>(ctx: &mut Context, name: &str, length: usize, state: &Rc<RefCell<HostState>>, f: F) -> JsFunction
 where
@@ -601,7 +666,7 @@ where
         + 'static,
 {
     FunctionObjectBuilder::new(ctx.realm(), make_native(state, f))
-        .name(name)
+        .name(cached_js_string(name))
         .length(length)
         .build()
 }
@@ -622,7 +687,7 @@ where
         + 'static,
 {
     FunctionObjectBuilder::new(ctx.realm(), make_native_id(state, id, f))
-        .name(name)
+        .name(cached_js_string(name))
         .length(length)
         .build()
 }
@@ -639,7 +704,18 @@ pub(crate) fn set_method(
         + 'static,
 ) {
     let func = native_fn(ctx, name, length, state, f);
-    let _ = obj.set(JsString::from(name), func, false, ctx);
+    // M244: direct insert with the exact descriptor
+    // `obj.set` creates for a fresh key (writable,
+    // enumerable, configurable) — install targets are fresh
+    // host protos, so OrdinarySet's proto-chain setter walk
+    // is pure overhead here.
+    let desc = PropertyDescriptor::builder()
+        .value(BoaValue::from(func))
+        .writable(true)
+        .enumerable(true)
+        .configurable(true)
+        .build();
+    obj.insert_property(cached_js_string(name), desc);
 }
 
 /// Define an accessor property (`get` and/or `set`).
@@ -648,16 +724,22 @@ pub(crate) fn define_accessor(
     name: &str,
     get: Option<JsFunction>,
     set: Option<JsFunction>,
-    ctx: &mut Context,
+    _ctx: &mut Context,
 ) -> Result<(), JsError> {
+    // Both accessor fields must be PRESENT (undefined when
+    // absent): insert_property stores the descriptor as-is,
+    // unlike define_property_or_throw which completes it —
+    // a missing [[set]] field panics Boa on assignment to a
+    // get-only accessor (modern-probe, M244 regression run).
     let desc = PropertyDescriptor::builder()
-        .maybe_get(get)
-        .maybe_set(set)
+        .get(get.map(BoaValue::from).unwrap_or_else(BoaValue::undefined))
+        .set(set.map(BoaValue::from).unwrap_or_else(BoaValue::undefined))
         .enumerable(true)
         .configurable(true)
         .build();
-    obj.define_property_or_throw(JsString::from(name), desc, ctx)
-        .map_err(|e| boa_error_to_js(&e, None))?;
+    // M244: direct insert; install targets are fresh host
+    // objects (see set_method). Descriptor is unchanged.
+    obj.insert_property(cached_js_string(name), desc);
     Ok(())
 }
 
@@ -674,16 +756,15 @@ pub(crate) fn define_accessor_full(
     set: Option<JsFunction>,
     enumerable: bool,
     configurable: bool,
-    ctx: &mut Context,
+    _ctx: &mut Context,
 ) -> Result<(), JsError> {
     let desc = PropertyDescriptor::builder()
-        .maybe_get(get)
-        .maybe_set(set)
+        .get(get.map(BoaValue::from).unwrap_or_else(BoaValue::undefined))
+        .set(set.map(BoaValue::from).unwrap_or_else(BoaValue::undefined))
         .enumerable(enumerable)
         .configurable(configurable)
         .build();
-    obj.define_property_or_throw(JsString::from(name), desc, ctx)
-        .map_err(|e| boa_error_to_js(&e, None))?;
+    obj.insert_property(cached_js_string(name), desc);
     Ok(())
 }
 
@@ -695,7 +776,7 @@ pub(crate) fn define_data(
     writable: bool,
     enumerable: bool,
     configurable: bool,
-    ctx: &mut Context,
+    _ctx: &mut Context,
 ) -> Result<(), JsError> {
     let desc = PropertyDescriptor::builder()
         .value(value)
@@ -703,8 +784,7 @@ pub(crate) fn define_data(
         .enumerable(enumerable)
         .configurable(configurable)
         .build();
-    obj.define_property_or_throw(JsString::from(name), desc, ctx)
-        .map_err(|e| boa_error_to_js(&e, None))?;
+    obj.insert_property(cached_js_string(name), desc);
     Ok(())
 }
 
@@ -1499,10 +1579,16 @@ pub(crate) fn store_in_refs(
     state: &Rc<RefCell<HostState>>,
     key: &str,
     value: BoaValue,
-    ctx: &mut Context,
+    _ctx: &mut Context,
 ) {
     let refs = refs_object(state);
-    let _ = refs.set(JsString::from(key), value, false, ctx);
+    let desc = PropertyDescriptor::builder()
+        .value(value)
+        .writable(true)
+        .enumerable(true)
+        .configurable(true)
+        .build();
+    refs.insert_property(cached_js_string(key), desc);
 }
 
 pub(crate) fn get_from_refs(
@@ -11894,14 +11980,14 @@ pub(crate) fn this_is_constructed(this: &BoaValue) -> bool {
 /// non-enumerable / configurable, so
 /// `Object.prototype.toString.call(x)` reads
 /// `[object <Interface>]` instead of `[object Object]`.
-pub(crate) fn set_to_string_tag(obj: &JsObject, tag: &str, ctx: &mut Context) {
+pub(crate) fn set_to_string_tag(obj: &JsObject, tag: &str, _ctx: &mut Context) {
     let desc = PropertyDescriptor::builder()
-        .value(js_str(tag))
+        .value(BoaValue::from(cached_js_string(tag)))
         .writable(false)
         .enumerable(false)
         .configurable(true)
         .build();
-    let _ = obj.define_property_or_throw(boa_engine::JsSymbol::to_string_tag(), desc, ctx);
+    obj.insert_property(boa_engine::JsSymbol::to_string_tag(), desc);
 }
 
 /// `Symbol.toStringTag` sweep (M194, issue 109): run at the
@@ -11962,7 +12048,7 @@ pub(crate) fn install_to_string_tags(
     }
     for name in names {
         let Some(ctor) = global
-            .get(JsString::from(name), ctx)
+            .get(cached_js_string(name), ctx)
             .ok()
             .and_then(|v| v.as_object())
         else {
@@ -15159,6 +15245,7 @@ pub(crate) fn install_globals(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
 ) -> Result<(), JsError> {
+    let mut prof_t = std::time::Instant::now();
     let global = ctx.global_object();
 
     // The refs root: non-enumerable, non-writable, non-configurable,
@@ -15401,6 +15488,7 @@ pub(crate) fn install_globals(
     // M232: HTMLElement globals + Element ARIA reflection.
     crate::idl_reflect::install_html_element_globals(&html_element_proto, ctx, state)?;
     crate::idl_reflect::install_element_aria(&element_proto, ctx, state)?;
+    prof_install("protos-core(node/element/document/event/url)", &mut prof_t);
     crate::idl_reflect::install_offset_members(&element_proto, ctx, state)?;
     let dataset_proto = crate::dataset_bindings::dataset_proto(state, ctx);
     let dom_string_map_ctor =
@@ -15573,6 +15661,7 @@ pub(crate) fn install_globals(
         build_abstract_constructor(ctx, state, "ShadowRoot", &shadow_root_proto)?;
     // `HTMLSlotElement` members (M180) on the per-tag proto
     // built by the table loop above.
+    prof_install("element-family+range/domrect/treewalker/selection", &mut prof_t);
     crate::shadow_bindings::install_slot_members(ctx, state)?;
     store_in_refs(
         state,
@@ -15790,6 +15879,7 @@ pub(crate) fn install_globals(
 
     // M179: window frame members — `parent` / `top` /
     // `frames` / `length` / `frameElement` / `name`.
+    prof_install("shadow+media-query", &mut prof_t);
     crate::frame_bindings::install_window_frame_members(&global, ctx, state)?;
 
     let url_ctor = build_url_constructor(ctx, state)?;
@@ -15809,6 +15899,7 @@ pub(crate) fn install_globals(
         .map_err(|e| boa_error_to_js(&e, None))?;
 
     // M243: `DOMParser` (1b) — window realm only.
+    prof_install("protos+ctors+element-family", &mut prof_t);
     crate::dom_parser_bindings::install_dom_parser(ctx, state)?;
 
     let mo_ctor = build_mutation_observer_constructor(ctx, state)?;
@@ -15903,24 +15994,31 @@ pub(crate) fn install_globals(
     crate::scroll_bindings::install_scroll(ctx, state)?;
 
     // `XMLHttpRequest` (M81): async only, over the fetch hook.
+    prof_install("domparser+blob..scroll", &mut prof_t);
     crate::xhr_bindings::install_xml_http_request(ctx, state)?;
 
     // `WebSocket` (M82): Tier 1 async client, one background
     // thread per connection (`veyra-net`).
+    prof_install("xhr", &mut prof_t);
     crate::ws_bindings::install_web_socket(ctx, state)?;
 
     // `Worker` (M120): Tier 1 dedicated workers — the
     // constructor queues a deferred create action for the
     // engine drain; `MessageEvent` rides with it (the event
     // `postMessage` delivers on both sides).
+    prof_install("ws", &mut prof_t);
     crate::worker_bindings::install_worker(ctx, state)?;
     crate::worker_bindings::install_message_event(ctx, state)?;
     // `structuredClone` + `MessageChannel`/`MessagePort`
     // (M193) — after MessageEvent (port delivery builds
     // MessageEvents from its prototype).
+    prof_install("worker+message-event", &mut prof_t);
     crate::message_channel_bindings::install_message_channel(ctx, state)?;
+    prof_install("message-channel", &mut prof_t);
     crate::broadcast_bindings::install_broadcast_channel(ctx, state)?;
+    prof_install("broadcast", &mut prof_t);
     crate::file_picker_bindings::install_file_picker(ctx, state)?;
+    prof_install("file-picker", &mut prof_t);
     crate::rejection_bindings::install_promise_rejection_event(ctx, state)?;
 
     // M67: minimal `IntersectionObserver` (initial entries
@@ -15968,6 +16066,7 @@ pub(crate) fn install_globals(
 
     // M103: `XPathResult` (abstract constructor + 10 constants;
     // prototype in `__veyra_refs` as `__xpath_result_proto`).
+    prof_install("xhr/ws/worker/message/filepicker", &mut prof_t);
     crate::xpath_bindings::install_xpath_result(ctx, state)?;
 
     // `Element` / `HTMLElement` / `HTML*Element` / `Range`
@@ -16177,6 +16276,7 @@ pub(crate) fn install_globals(
 
     // IndexedDB (M51): factory + `IDBKeyRange` on the global
     // object (see `indexed_db_bindings::install_indexed_db`).
+    prof_install("mid-modules(blob..xpath+window/document)", &mut prof_t);
     crate::indexed_db_bindings::install_indexed_db(ctx, state)?;
 
     // Window EventTarget (M24): `window` IS the global object, so
@@ -16333,6 +16433,7 @@ pub(crate) fn install_globals(
     // `onpopstate` pattern (M57) — see
     // `install_window_event_handlers`. `onpopstate` is one row
     // of the table; its behavior is unchanged.
+    prof_install("indexeddb", &mut prof_t);
     install_window_event_handlers(&global, ctx, state)?;
 
     // `fetch` — last (see the install-order invariant above).
@@ -16499,6 +16600,7 @@ pub(crate) fn install_globals(
     // EventTarget/Image/Audio/Option/DOMMatrix/DOMPoint) +
     // performance entries. Augments the navigator /
     // performance singletons installed above.
+    prof_install("window-handlers+misc", &mut prof_t);
     crate::navigator_window_bindings::install_navigator_window(&global, ctx, state)?;
 
     // M240: canvas globals (ImageData constructor +
@@ -16514,10 +16616,19 @@ pub(crate) fn install_globals(
 
     // M194 (issue 109): Symbol.toStringTag on every host
     // prototype + singleton, once all constructors exist.
+    prof_install("navigator+canvas+event-ctors", &mut prof_t);
     install_to_string_tags(ctx, state, false);
     // M242: finish interface-object parent chains +
     // global descriptors from the registry table.
-    crate::interface_registry::wire_interface_chains(ctx);
+    prof_install("toStringTag-sweep", &mut prof_t);
+    crate::interface_registry::wire_interface_chains(
+        ctx,
+        &HTML_ELEMENT_TABLE
+            .iter()
+            .map(|(ctor, _)| *ctor)
+            .collect::<Vec<_>>(),
+    );
+    prof_install("registry-sweep", &mut prof_t);
 
     Ok(())
 }
