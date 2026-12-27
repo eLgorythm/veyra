@@ -19,6 +19,8 @@ pub mod cookies;
 pub mod decode;
 pub mod redirect;
 #[cfg(feature = "network")]
+pub mod sse_client;
+#[cfg(feature = "network")]
 pub mod ws_client;
 
 pub use cache::{CachedResponse, MemoryCache};

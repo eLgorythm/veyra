@@ -2554,6 +2554,10 @@ pub(crate) struct HostState {
     /// JS-only: the stub build has no bindings, hence no sockets.
     #[cfg(feature = "js")]
     pub ws_poll: Vec<Weak<RefCell<crate::ws_bindings::WsState>>>,
+    /// Live `EventSource` instances (M254): weak handles for
+    /// the tick poll, same shape as `ws_poll`.
+    #[cfg(feature = "js")]
+    pub es_poll: Vec<Weak<RefCell<crate::eventsource_bindings::EsState>>>,
     /// M208 (A200-H11): in-flight async `fetch()` / XHR
     /// requests of THIS realm (deferred resolvers and XHR
     /// objects live in this realm's `__veyra_refs`), polled
@@ -2738,6 +2742,8 @@ impl HostState {
             rejection_tracker: Default::default(),
             #[cfg(feature = "js")]
             ws_poll: Vec::new(),
+            #[cfg(feature = "js")]
+            es_poll: Vec::new(),
             #[cfg(feature = "js")]
             pending_async: Vec::new(),
             #[cfg(feature = "js")]
@@ -3056,6 +3062,13 @@ impl BoaRuntime {
             // conditions: error + close 1006), before the
             // `offline` event so handlers see final states.
             crate::ws_bindings::disconnect_all_ws(&mut self.context, &self.state);
+            // M254: offline aborts live EventSource streams
+            // and holds reconnect until online.
+            crate::eventsource_bindings::set_sse_offline(&self.state, true);
+        }
+        #[cfg(feature = "js")]
+        if _changed && !offline {
+            crate::eventsource_bindings::set_sse_offline(&self.state, false);
         }
         #[cfg(feature = "js")]
         if _changed {
@@ -5694,6 +5707,8 @@ impl BoaRuntime {
         // this is the pump point that delivers messages to an
         // idle page (Risk #1, resolved — see `ws_bindings.rs`).
         crate::ws_bindings::poll_ws_inbound(&mut self.context, &self.state);
+        // `EventSource` inbound poll (M254): same pump point.
+        crate::eventsource_bindings::poll_sse_inbound(&mut self.context, &self.state);
         // M208 (A200-H11): async fetch/XHR completion poll —
         // same pump point as the WS poll; settlements enqueue
         // as jobs / resolve deferreds and run on the

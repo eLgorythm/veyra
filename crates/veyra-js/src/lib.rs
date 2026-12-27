@@ -154,6 +154,10 @@ mod xhr_bindings;
 /// state); the socket thread lives in `veyra-net`.
 #[cfg(feature = "js")]
 mod ws_bindings;
+/// `EventSource` (M254): Boa-only, gated like `ws_bindings`;
+/// the connection thread lives in `veyra-net` (`sse_client`).
+#[cfg(feature = "js")]
+mod eventsource_bindings;
 /// Iframe Tier 1 (M179): WindowProxy + HTMLIFrameElement IDL.
 #[cfg(feature = "js")]
 mod frame_bindings;

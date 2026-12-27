@@ -177,6 +177,10 @@ pub(crate) struct EventState {
     pub target_ws_id: Option<u64>,
     /// Same, for `currentTarget` — cleared when the dispatch ends.
     pub current_target_ws_id: Option<u64>,
+    /// `target` is an `EventSource` (M254): same shape; the
+    /// id looks the object up in `__veyra_refs` (`__es_<id>`).
+    pub target_es_id: Option<u64>,
+    pub current_target_es_id: Option<u64>,
     /// `target` is an `AbortSignal` (M83): same shape as the
     /// XHR fields. The id looks the object up in `__veyra_refs`
     /// (`__abort_signal_<id>`).
@@ -371,6 +375,8 @@ impl EventState {
             current_target_xhr_id: None,
             target_ws_id: None,
             current_target_ws_id: None,
+            target_es_id: None,
+            current_target_es_id: None,
             target_abort_signal_id: None,
             current_target_abort_signal_id: None,
             target_filereader_id: None,
@@ -8514,6 +8520,11 @@ pub(crate) fn build_event_proto(
                 get_from_refs(state, &format!("__ws_{id}"), ctx).unwrap_or(BoaValue::null())
             );
         }
+        if let Some(id) = borrowed.target_es_id {
+            return Ok(
+                get_from_refs(state, &format!("__es_{id}"), ctx).unwrap_or(BoaValue::null())
+            );
+        }
         if let Some(id) = borrowed.target_abort_signal_id {
             return Ok(
                 get_from_refs(state, &format!("__abort_signal_{id}"), ctx)
@@ -8610,6 +8621,11 @@ pub(crate) fn build_event_proto(
         if let Some(id) = borrowed.current_target_ws_id {
             return Ok(
                 get_from_refs(state, &format!("__ws_{id}"), ctx).unwrap_or(BoaValue::null())
+            );
+        }
+        if let Some(id) = borrowed.current_target_es_id {
+            return Ok(
+                get_from_refs(state, &format!("__es_{id}"), ctx).unwrap_or(BoaValue::null())
             );
         }
         if let Some(id) = borrowed.current_target_abort_signal_id {
@@ -8781,6 +8797,7 @@ pub(crate) fn build_event_proto(
             for (id, prefix) in [
                 (borrowed.target_xhr_id, "__xhr_"),
                 (borrowed.target_ws_id, "__ws_"),
+                (borrowed.target_es_id, "__es_"),
                 (borrowed.target_abort_signal_id, "__abort_signal_"),
                 (borrowed.target_filereader_id, "__filereader_"),
                 (borrowed.target_worker_id, "__worker_"),
@@ -16325,6 +16342,8 @@ pub(crate) fn install_globals(
     // thread per connection (`veyra-net`).
     prof_install("xhr", &mut prof_t);
     crate::ws_bindings::install_web_socket(ctx, state)?;
+    // `EventSource` (M254): lazy accessor, thread in veyra-net.
+    crate::eventsource_bindings::install_event_source_lazy(ctx, state)?;
 
     // `Worker` (M120): Tier 1 dedicated workers — the
     // constructor queues a deferred create action for the
