@@ -7006,6 +7006,7 @@ impl BoaRuntime {
             if prevented {
                 return;
             }
+            veyra_dom::validity::mark_user_interacted(&editable);
             let mut state = ensure_input_state(&editable, &self.state);
             replace_selection(&mut state, "\n");
             set_input_state(&editable, &self.state, state);
@@ -7043,6 +7044,7 @@ impl BoaRuntime {
             if prevented {
                 return;
             }
+            veyra_dom::validity::mark_user_interacted(&editable);
             let mut state = ensure_input_state(&editable, &self.state);
             let deleted = delete_selection_or_char(&mut state, key == "Backspace");
             if !deleted {
@@ -7104,6 +7106,7 @@ impl BoaRuntime {
             if prevented {
                 return;
             }
+            veyra_dom::validity::mark_user_interacted(&editable);
             let mut state = ensure_input_state(&editable, &self.state);
             replace_selection(&mut state, text);
             set_input_state(&editable, &self.state, state);

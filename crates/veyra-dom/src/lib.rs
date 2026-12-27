@@ -11,6 +11,7 @@ pub mod node;
 pub mod reactions;
 pub mod serialize;
 pub mod traversal;
+pub mod validity;
 
 pub use document::Document;
 pub use event::{

@@ -36,6 +36,18 @@ pub enum PseudoClass {
     Empty,
     Modal,
     Defined,
+    // M252: form validity + sibling pseudos.
+    Valid,
+    Invalid,
+    UserValid,
+    UserInvalid,
+    Required,
+    Optional,
+    ReadOnly,
+    ReadWrite,
+    PlaceholderShown,
+    Default,
+    Indeterminate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +224,17 @@ impl CompoundSelector {
                 PseudoClass::Empty => "empty".to_string(),
                 PseudoClass::Modal => "modal".to_string(),
                 PseudoClass::Defined => "defined".to_string(),
+                PseudoClass::Valid => "valid".to_string(),
+                PseudoClass::Invalid => "invalid".to_string(),
+                PseudoClass::UserValid => "user-valid".to_string(),
+                PseudoClass::UserInvalid => "user-invalid".to_string(),
+                PseudoClass::Required => "required".to_string(),
+                PseudoClass::Optional => "optional".to_string(),
+                PseudoClass::ReadOnly => "read-only".to_string(),
+                PseudoClass::ReadWrite => "read-write".to_string(),
+                PseudoClass::PlaceholderShown => "placeholder-shown".to_string(),
+                PseudoClass::Default => "default".to_string(),
+                PseudoClass::Indeterminate => "indeterminate".to_string(),
             });
         }
         if let Some(pe) = &self.pseudo_element {
@@ -553,6 +576,21 @@ impl SelParser {
                         "empty" => comp.pseudo_classes.push(PseudoClass::Empty),
                         "modal" => comp.pseudo_classes.push(PseudoClass::Modal),
                         "defined" => comp.pseudo_classes.push(PseudoClass::Defined),
+                        "valid" => comp.pseudo_classes.push(PseudoClass::Valid),
+                        "invalid" => comp.pseudo_classes.push(PseudoClass::Invalid),
+                        "user-valid" => comp.pseudo_classes.push(PseudoClass::UserValid),
+                        "user-invalid" => comp.pseudo_classes.push(PseudoClass::UserInvalid),
+                        "required" => comp.pseudo_classes.push(PseudoClass::Required),
+                        "optional" => comp.pseudo_classes.push(PseudoClass::Optional),
+                        "read-only" => comp.pseudo_classes.push(PseudoClass::ReadOnly),
+                        "read-write" => comp.pseudo_classes.push(PseudoClass::ReadWrite),
+                        "placeholder-shown" => {
+                            comp.pseudo_classes.push(PseudoClass::PlaceholderShown)
+                        }
+                        "default" => comp.pseudo_classes.push(PseudoClass::Default),
+                        "indeterminate" => {
+                            comp.pseudo_classes.push(PseudoClass::Indeterminate)
+                        }
                         "nth-child" | "nth-last-child" | "nth-of-type" => {
                             self.skip_ws();
                             if self.bump() != Some('(') {

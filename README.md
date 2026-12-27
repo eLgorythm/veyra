@@ -203,6 +203,7 @@ raw protocol checks, and the JS compatibility suite.
 | M249 | 2026-12-26 | BiDi emulation 1a: scoped store (global/userContext/context), timezone/locale partial, UA, touch, orientation, screenSettings, 4 explicit unsupported (58/69 commands known: 4 real, 2 partial, 4 unsupported of 10 emulation) |
 | M250 | 2026-12-26 | BiDi emulation 1b: geolocation (+ navigator.geolocation API), mediaFeatures partial (2/29), network offline per tab + WebSocket disconnect, scripting per tab (62/69 commands known; emulation 14/14 known: 7 real, 3 partial, 4 unsupported) |
 | M251 | 2026-12-27 | customElements autonomous Tier 1: registry define/get/getName/whenDefined/upgrade, lifecycle connected/disconnected/attributeChanged/adopted, parser upgrade, :defined; customized built-ins/form-associated explicit NotSupportedError, ElementInternals absent |
+| M252 | 2026-12-27 | :valid/:invalid/:user-valid/:user-invalid + required/optional/read-only/read-write/placeholder-shown/default/indeterminate in selector matching and computed style (form/fieldset aggregation); getComputedStyle completed to all 72 modeled properties + derived border widths + margin/padding shorthand + custom properties in length/item/cssText, pseudo-element argument validated |
 
 ## Project Structure
 

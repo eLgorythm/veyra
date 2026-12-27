@@ -555,6 +555,9 @@ pub(crate) fn set_select_state(
 ) {
     let key = Rc::as_ptr(node) as usize;
     state.borrow_mut().shared.borrow_mut().select_state.insert(key, selected);
+    // M252: refresh the validity overlay + restyle.
+    crate::validation::refresh_select_overlay(node, state);
+    crate::bindings::bump_style_generation(state);
 }
 
 /// An option's text: its text content with whitespace
@@ -1290,6 +1293,7 @@ pub(crate) fn click_default_action(
         return;
     }
     if is_checkbox(target) {
+        veyra_dom::validity::mark_user_interacted(target);
         let checked = !is_checked(target, state);
         set_checked(target, state, checked);
         dispatch_js_event(ctx, state, target, "input", true, false);
@@ -1297,6 +1301,7 @@ pub(crate) fn click_default_action(
         return;
     }
     if is_radio(target) {
+        veyra_dom::validity::mark_user_interacted(target);
         if is_checked(target, state) {
             return;
         }

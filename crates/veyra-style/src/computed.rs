@@ -1496,6 +1496,20 @@ fn sharing_sensitivity(compiled: &[CompiledRule]) -> u8 {
                 // :defined depends on upgrade state (M251):
                 // bit 32 adds it to the sharing key.
                 PseudoClass::Defined => *bits |= 32,
+                // M252: validity/sibling pseudos depend on
+                // live control state: bit 64 hashes the
+                // pseudo signature into the sharing key.
+                PseudoClass::Valid
+                | PseudoClass::Invalid
+                | PseudoClass::UserValid
+                | PseudoClass::UserInvalid
+                | PseudoClass::Required
+                | PseudoClass::Optional
+                | PseudoClass::ReadOnly
+                | PseudoClass::ReadWrite
+                | PseudoClass::PlaceholderShown
+                | PseudoClass::Default
+                | PseudoClass::Indeterminate => *bits |= 64,
             }
         }
     }
@@ -1593,6 +1607,11 @@ fn sharing_key(
     if sens & 32 != 0 {
         drop(borrowed);
         h.write_u8(veyra_dom::reactions::is_defined(node) as u8);
+        borrowed = node.borrow();
+    }
+    if sens & 64 != 0 {
+        drop(borrowed);
+        h.write_u16(veyra_dom::validity::pseudo_signature(node));
         borrowed = node.borrow();
     }
     if sens & 8 != 0 {

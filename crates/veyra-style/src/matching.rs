@@ -282,6 +282,19 @@ fn matches_pseudo(node: &NodeRef, pc: &PseudoClass, ctx: &mut MatchContext) -> b
             b.dialog_modal && b.get_attribute("open").is_some()
         }
         PseudoClass::Defined => veyra_dom::reactions::is_defined(node),
+        PseudoClass::Valid => veyra_dom::validity::matches_valid(node),
+        PseudoClass::Invalid => veyra_dom::validity::matches_invalid(node),
+        PseudoClass::UserValid => veyra_dom::validity::matches_user_valid(node),
+        PseudoClass::UserInvalid => veyra_dom::validity::matches_user_invalid(node),
+        PseudoClass::Required => veyra_dom::validity::matches_required(node),
+        PseudoClass::Optional => veyra_dom::validity::matches_optional(node),
+        PseudoClass::ReadOnly => veyra_dom::validity::matches_read_only(node),
+        PseudoClass::ReadWrite => veyra_dom::validity::matches_read_write(node),
+        PseudoClass::PlaceholderShown => {
+            veyra_dom::validity::matches_placeholder_shown(node)
+        }
+        PseudoClass::Default => veyra_dom::validity::matches_default(node),
+        PseudoClass::Indeterminate => veyra_dom::validity::matches_indeterminate(node),
         PseudoClass::Not(inner) => !matches_compound(node, inner, ctx),
     }
 }

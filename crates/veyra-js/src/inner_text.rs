@@ -66,6 +66,32 @@ use veyra_style::{ComputedStyle, PropertyId};
 /// `bindings` is js-gated, this module is not). `None` style
 /// falls back to initial values, never to a guessed hidden state.
 pub(crate) fn computed_prop_string(style: Option<&ComputedStyle>, kebab: &str) -> String {
+    // M252: custom properties resolve from the computed
+    // custom map (inherited); absent = "" (guaranteed
+    // invalid at computed-value time serializes empty).
+    if kebab.starts_with("--") {
+        return style
+            .and_then(|s| s.custom(kebab))
+            .map(|v| v.to_css())
+            .unwrap_or_default();
+    }
+    // M252: margin/padding shorthand serialization from
+    // the four longhands (CSS shorthand collapsing).
+    if kebab == "margin" || kebab == "padding" {
+        let side = |suffix: &str| {
+            computed_prop_string(style, &format!("{kebab}-{suffix}"))
+        };
+        let (t, r, b, l) = (side("top"), side("right"), side("bottom"), side("left"));
+        return if t == r && r == b && b == l {
+            t
+        } else if t == b && r == l {
+            format!("{t} {r}")
+        } else if r == l {
+            format!("{t} {r} {b}")
+        } else {
+            format!("{t} {r} {b} {l}")
+        };
+    }
     match kebab {
         // Per-side border widths are not modeled as their own
         // properties — derive them from the `border-width`

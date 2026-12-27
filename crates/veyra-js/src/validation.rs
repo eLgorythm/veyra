@@ -17,9 +17,9 @@
 //!   tooLong until script/user changes the value.
 //! - `reportValidity` focuses the first invalid control; there
 //!   is no validation bubble UI.
-//! - `:valid` / `:invalid` pseudo-classes are NOT installed: the
-//!   style engine has no live value/checkedness state, so matching
-//!   from attributes alone would lie after script edits.
+//! - `:valid` / `:invalid` (M252) match in veyra-dom's
+//!   validity module from attributes + a live overlay this
+//!   layer pushes (value/checked/files/custom/pattern).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -99,10 +99,74 @@ fn set_custom_message(node: &NodeRef, state: &Rc<RefCell<HostState>>, message: S
     let key = Rc::as_ptr(node) as usize;
     let shared = state.borrow().shared.clone();
     let mut shared = shared.borrow_mut();
+    let on = !message.is_empty();
     if message.is_empty() {
         shared.custom_validity.remove(&key);
     } else {
         shared.custom_validity.insert(key, message);
+    }
+    drop(shared);
+    veyra_dom::validity::set_custom_error(node, on);
+    crate::bindings::bump_style_generation(state);
+}
+
+/// M252: recompute the overlay fields only this layer can
+/// derive (pattern via Boa RegExp, select missing from
+/// live selection) for one control.
+pub(crate) fn refresh_overlay(
+    ctx: &mut Context,
+    node: &NodeRef,
+    state: &Rc<RefCell<HostState>>,
+) {
+    match tag_of(node).as_deref() {
+        Some("input") => {
+            let ty = input_type_of(node);
+            if PATTERN_TYPES.contains(&ty.as_str()) {
+                let value = ensure_input_state(node, state).value;
+                let mismatch = match attr(node, "pattern") {
+                    Some(pattern) if !value.is_empty() => {
+                        Some(pattern_mismatch(ctx, &pattern, &value))
+                    }
+                    _ => Some(false),
+                };
+                veyra_dom::validity::set_pattern_mismatch(node, mismatch);
+            }
+        }
+        Some("select") => refresh_select_overlay(node, state),
+        _ => {}
+    }
+}
+
+pub(crate) fn refresh_select_overlay(
+    node: &NodeRef,
+    state: &Rc<RefCell<HostState>>,
+) {
+    let missing = select_value_missing(node, state);
+    veyra_dom::validity::update_control(
+        node,
+        veyra_dom::validity::ControlState {
+            select_missing: Some(missing),
+            ..Default::default()
+        },
+    );
+}
+
+/// M252: refresh pattern/select overlay for every control
+/// under `root` before a style read, so :valid never lies
+/// about a pattern script has not touched yet.
+pub(crate) fn refresh_overlay_tree(
+    ctx: &mut Context,
+    root: &NodeRef,
+    state: &Rc<RefCell<HostState>>,
+) {
+    for node in descendants_inclusive(root) {
+        match tag_of(&node).as_deref() {
+            Some("input") if has_attr(&node, "pattern") => {
+                refresh_overlay(ctx, &node, state)
+            }
+            Some("select") => refresh_select_overlay(&node, state),
+            _ => {}
+        }
     }
 }
 
@@ -685,6 +749,12 @@ pub(crate) fn check_validity_form(
     form: &NodeRef,
     state: &Rc<RefCell<HostState>>,
 ) -> bool {
+    // M252: a submit attempt counts as user interaction
+    // for :user-valid/:user-invalid on every candidate.
+    for control in form_controls(form) {
+        veyra_dom::validity::mark_user_interacted(&control);
+    }
+    crate::bindings::bump_style_generation(state);
     let invalid = invalid_controls(ctx, form, state);
     for control in &invalid {
         dispatch_js_event(ctx, state, control, "invalid", false, true);
@@ -701,6 +771,12 @@ pub(crate) fn interactively_validate_form(
     form: &NodeRef,
     state: &Rc<RefCell<HostState>>,
 ) -> bool {
+    // M252: a submit attempt counts as user interaction
+    // for :user-valid/:user-invalid on every candidate.
+    for control in form_controls(form) {
+        veyra_dom::validity::mark_user_interacted(&control);
+    }
+    crate::bindings::bump_style_generation(state);
     let invalid = invalid_controls(ctx, form, state);
     let mut first_uncanceled: Option<NodeRef> = None;
     for control in &invalid {
@@ -833,7 +909,7 @@ fn install_bool_reflect(
         } else {
             node.borrow_mut().remove_attribute(attribute);
         }
-        crate::bindings::mark_mutated(state);
+        crate::bindings::bump_style_generation(state);
         Ok(BoaValue::undefined())
     });
     define_accessor(proto, prop, Some(get), Some(set), ctx)?;

@@ -1226,6 +1226,22 @@ pub(crate) fn init_number(obj: &JsObject, name: &str, ctx: &mut Context, default
 /// Mark the document dirty: `Engine` polls this after every JS
 /// entry point and invalidates style/layout/paint/compositor.
 /// `pub(crate)` (M95): `style_bindings` marks the same way.
+/// M252: bump only the forced-reflow generation (the
+/// style hook cache key), NOT `mutated`: marking the
+/// document mutated from a value/selection/custom-validity
+/// write broke popup-from-iframe (M214 gate) — the
+/// engine's post-JS invalidation path is for DOM
+/// mutations, and a control-state write is not one. The
+/// generation bump alone restyles synchronously on the
+/// next style read, which is all :valid needs.
+pub(crate) fn bump_style_generation(state: &Rc<RefCell<HostState>>) {
+    let shared = state.borrow().shared.clone();
+    let shared = shared.borrow();
+    shared
+        .mutation_generation
+        .set(shared.mutation_generation.get().wrapping_add(1));
+}
+
 pub(crate) fn mark_mutated(state: &Rc<RefCell<HostState>>) {
     let shared = state.borrow().shared.clone();
     let mut shared = shared.borrow_mut();
@@ -1323,8 +1339,24 @@ pub(crate) fn set_input_state(
     state: &Rc<RefCell<HostState>>,
     s: crate::runtime::InputState,
 ) {
+    // M252: push live fields to the validity overlay the
+    // style engine reads, and invalidate style — a value /
+    // checkedness change can flip :valid / :placeholder-
+    // shown without any DOM mutation.
+    veyra_dom::validity::update_control(
+        node,
+        veyra_dom::validity::ControlState {
+            value: Some(s.value.clone()),
+            default_value: Some(s.default_value.clone()),
+            checked: Some(s.checked),
+            indeterminate: s.indeterminate,
+            files_len: Some(s.files.len()),
+            ..Default::default()
+        },
+    );
     let key = Rc::as_ptr(node) as usize;
     state.borrow().shared.borrow().input_state.borrow_mut().insert(key, s);
+    bump_style_generation(state);
 }
 
 /// Chrome's number-input sanitization: `""` stays `""`; anything
@@ -6753,6 +6785,7 @@ fn build_element_proto(
         |this, args, state, ctx| {
             let node = this_node(this)?;
             let selector = arg_string(args, 0, ctx)?;
+            crate::validation::refresh_overlay_tree(ctx, &node, state);
             let found = select_descendants(&node, &selector)?;
             match found.into_iter().next() {
                 Some(first) => Ok(BoaValue::from(wrap_node(&first, ctx, state))),
@@ -6769,6 +6802,7 @@ fn build_element_proto(
         |this, args, state, ctx| {
             let node = this_node(this)?;
             let selector = arg_string(args, 0, ctx)?;
+            crate::validation::refresh_overlay_tree(ctx, &node, state);
             let found = select_descendants(&node, &selector)?;
             // M158: a STATIC `NodeList` — the snapshot a
             // querySelectorAll call takes is frozen by spec.
@@ -6920,8 +6954,9 @@ fn build_element_proto(
     // matches — one call to the same engine `querySelector`
     // uses. Playwright's `retarget` calls this first in the
     // stability path; an invalid selector is a SyntaxError.
-    set_method(&proto, ctx, state, "matches", 1, |this, args, _state, ctx| {
+    set_method(&proto, ctx, state, "matches", 1, |this, args, state, ctx| {
         let node = this_node(this)?;
+        crate::validation::refresh_overlay(ctx, &node, state);
         // Parent correction (M36 §7): stringify like `querySelector`
         // (`arg_string`) and Chrome — a non-string argument is
         // ToString'd, not a TypeError.
@@ -6939,6 +6974,11 @@ fn build_element_proto(
         let node = this_node(this)?;
         // Parent correction (M36 §7): same stringify as `matches`.
         let selector = arg_string(args, 0, ctx)?;
+        crate::validation::refresh_overlay_tree(
+            ctx,
+            &crate::form::tree_root(&node),
+            state,
+        );
         let mut current = Some(node);
         while let Some(candidate) = current {
             if matches_element(&candidate, &selector)? {
@@ -7531,6 +7571,7 @@ fn build_document_proto(
         |this, args, state, ctx| {
             let root = this_node(this)?;
             let selector = arg_string(args, 0, ctx)?;
+            crate::validation::refresh_overlay_tree(ctx, &root, state);
             let found = select_descendants(&root, &selector)?;
             match found.into_iter().next() {
                 Some(first) => Ok(BoaValue::from(wrap_node(&first, ctx, state))),
@@ -7547,6 +7588,7 @@ fn build_document_proto(
         |this, args, state, ctx| {
             let root = this_node(this)?;
             let selector = arg_string(args, 0, ctx)?;
+            crate::validation::refresh_overlay_tree(ctx, &root, state);
             let found = select_descendants(&root, &selector)?;
             // M158: a STATIC `NodeList` — frozen by spec.
             static_node_list(state, found, ctx)
@@ -8064,41 +8106,98 @@ fn point_args(args: &[BoaValue], ctx: &mut Context) -> Option<(f64, f64)> {
 
 /// The driver-read camelCase properties (plan §3.1): the
 /// camelCase name and the kebab-case property it reads.
-const COMPUTED_CAMEL_PROPS: [(&str, &str); 31] = [
+/// M252: every modeled property (72) + derived border
+/// side widths + margin/padding shorthand serialization
+/// + cursor (unmodeled, reads "" — recorded).
+const COMPUTED_CAMEL_PROPS: [(&str, &str); 88] = [
     ("display", "display"),
-    ("visibility", "visibility"),
-    ("cursor", "cursor"),
-    ("transform", "transform"),
-    ("opacity", "opacity"),
-    ("borderLeftWidth", "border-left-width"),
-    ("borderTopWidth", "border-top-width"),
-    // M184: Puppeteer boundingBox offset chain reads these;
-    // absent = undefined -> parseInt NaN -> click misses.
-    ("borderRightWidth", "border-right-width"),
-    ("borderBottomWidth", "border-bottom-width"),
-    ("paddingLeft", "padding-left"),
+    ("color", "color"),
+    ("backgroundColor", "background-color"),
+    ("background", "background"),
+    ("fontFamily", "font-family"),
+    ("fontSize", "font-size"),
+    ("fontWeight", "font-weight"),
+    ("fontStyle", "font-style"),
+    ("lineHeight", "line-height"),
+    ("textAlign", "text-align"),
+    ("width", "width"),
+    ("height", "height"),
+    ("marginTop", "margin-top"),
+    ("marginRight", "margin-right"),
+    ("marginBottom", "margin-bottom"),
+    ("marginLeft", "margin-left"),
     ("paddingTop", "padding-top"),
     ("paddingRight", "padding-right"),
     ("paddingBottom", "padding-bottom"),
-    ("containerType", "container-type"),
-    ("containerName", "container-name"),
-    // M232: the geometry/text props standard scripts read.
-    ("width", "width"),
-    ("height", "height"),
-    ("color", "color"),
-    ("backgroundColor", "background-color"),
-    ("fontSize", "font-size"),
-    ("fontFamily", "font-family"),
-    ("fontWeight", "font-weight"),
-    ("lineHeight", "line-height"),
+    ("paddingLeft", "padding-left"),
+    ("borderWidth", "border-width"),
+    ("borderStyle", "border-style"),
+    ("borderColor", "border-color"),
+    ("opacity", "opacity"),
+    ("visibility", "visibility"),
+    ("whiteSpace", "white-space"),
     ("position", "position"),
     ("top", "top"),
-    ("left", "left"),
     ("right", "right"),
     ("bottom", "bottom"),
-    ("marginTop", "margin-top"),
-    ("marginLeft", "margin-left"),
+    ("left", "left"),
     ("overflow", "overflow"),
+    ("overflowX", "overflow-x"),
+    ("overflowY", "overflow-y"),
+    ("boxSizing", "box-sizing"),
+    ("minWidth", "min-width"),
+    ("maxWidth", "max-width"),
+    ("minHeight", "min-height"),
+    ("maxHeight", "max-height"),
+    ("flexDirection", "flex-direction"),
+    ("flexWrap", "flex-wrap"),
+    ("justifyContent", "justify-content"),
+    ("alignItems", "align-items"),
+    ("alignContent", "align-content"),
+    ("alignSelf", "align-self"),
+    ("flexGrow", "flex-grow"),
+    ("flexShrink", "flex-shrink"),
+    ("flexBasis", "flex-basis"),
+    ("order", "order"),
+    ("flex", "flex"),
+    ("flexFlow", "flex-flow"),
+    ("gap", "gap"),
+    ("rowGap", "row-gap"),
+    ("columnGap", "column-gap"),
+    ("zIndex", "z-index"),
+    ("verticalAlign", "vertical-align"),
+    ("gridTemplateColumns", "grid-template-columns"),
+    ("gridTemplateRows", "grid-template-rows"),
+    ("gridAutoColumns", "grid-auto-columns"),
+    ("gridAutoRows", "grid-auto-rows"),
+    ("gridAutoFlow", "grid-auto-flow"),
+    ("gridColumn", "grid-column"),
+    ("gridRow", "grid-row"),
+    ("gridColumnStart", "grid-column-start"),
+    ("gridColumnEnd", "grid-column-end"),
+    ("gridRowStart", "grid-row-start"),
+    ("gridRowEnd", "grid-row-end"),
+    ("justifyItems", "justify-items"),
+    ("justifySelf", "justify-self"),
+    ("backgroundImage", "background-image"),
+    ("borderRadius", "border-radius"),
+    ("borderTopLeftRadius", "border-top-left-radius"),
+    ("borderTopRightRadius", "border-top-right-radius"),
+    ("borderBottomRightRadius", "border-bottom-right-radius"),
+    ("borderBottomLeftRadius", "border-bottom-left-radius"),
+    ("boxShadow", "box-shadow"),
+    ("textShadow", "text-shadow"),
+    ("transform", "transform"),
+    ("transformOrigin", "transform-origin"),
+    ("containerType", "container-type"),
+    ("containerName", "container-name"),
+    ("borderLeftWidth", "border-left-width"),
+    ("borderTopWidth", "border-top-width"),
+    ("borderRightWidth", "border-right-width"),
+    ("borderBottomWidth", "border-bottom-width"),
+    ("margin", "margin"),
+    ("padding", "padding"),
+    ("cursor", "cursor"),
 ];
 
 /// Build the snapshot `CSSStyleDeclaration`-like object for
@@ -8154,6 +8253,29 @@ fn computed_live_value(
     }
 }
 
+/// M252: sorted custom property names on the computed
+/// style (Chrome's declaration length/item/cssText
+/// include them after the standard properties).
+fn computed_custom_names(
+    state: &Rc<RefCell<HostState>>,
+    node: &NodeRef,
+    empty: bool,
+) -> Vec<String> {
+    if empty {
+        return Vec::new();
+    }
+    let hook = state.borrow().shared.borrow().style_hook.clone();
+    match hook.and_then(|h| h(node)) {
+        Some(style) => {
+            let mut names: Vec<String> =
+                style.custom_properties.keys().cloned().collect();
+            names.sort();
+            names
+        }
+        None => Vec::new(),
+    }
+}
+
 /// `getComputedStyle` declaration (M242): a live readonly
 /// `CSSStyleProperties` object chaining to
 /// `CSSStyleDeclaration.prototype`, one accessor per
@@ -8202,9 +8324,12 @@ fn computed_style_object(
         });
         define_accessor(&obj, &i.to_string(), Some(get), None, ctx)?;
     }
-    let get = native_fn(ctx, "get length", 0, state, |this, _a, _s, _c| {
-        this_computed_style(this)?;
-        Ok(BoaValue::from(COMPUTED_CAMEL_PROPS.len() as f64))
+    let get = native_fn(ctx, "get length", 0, state, |this, _a, state, _c| {
+        let (node, empty) = this_computed_style(this)?;
+        let customs = computed_custom_names(state, &node, empty).len();
+        Ok(BoaValue::from(
+            (COMPUTED_CAMEL_PROPS.len() + customs) as f64,
+        ))
     });
     define_accessor(&obj, "length", Some(get), None, ctx)?;
     let get = native_fn(ctx, "get cssText", 0, state, |this, _a, state, _c| {
@@ -8222,6 +8347,15 @@ fn computed_style_object(
                 out.push_str("; ");
             }
         }
+        for name in computed_custom_names(state, &node, false) {
+            let value = computed_live_value(state, &node, false, &name);
+            if !value.is_empty() {
+                out.push_str(&name);
+                out.push_str(": ");
+                out.push_str(&value);
+                out.push_str("; ");
+            }
+        }
         Ok(js_str(out.trim_end()))
     });
     define_accessor(&obj, "cssText", Some(get), None, ctx)?;
@@ -8232,7 +8366,14 @@ fn computed_style_object(
     define_accessor(&obj, "parentRule", Some(get), None, ctx)?;
     set_method(&obj, ctx, state, "getPropertyValue", 1, |this, args, state, ctx| {
         let (node, empty) = this_computed_style(this)?;
-        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        let raw = arg_string(args, 0, ctx)?;
+        // Custom property names are case-sensitive; standard
+        // names are ASCII case-insensitive.
+        let name = if raw.starts_with("--") {
+            raw
+        } else {
+            raw.to_ascii_lowercase()
+        };
         Ok(js_str(&computed_live_value(state, &node, empty, &name)))
     });
     set_method(&obj, ctx, state, "getPropertyPriority", 1, |this, _a, _s, _c| {
@@ -8248,14 +8389,19 @@ fn computed_style_object(
         this_computed_style(this)?;
         Ok(js_str(""))
     });
-    set_method(&obj, ctx, state, "item", 1, |this, args, _s, _c| {
-        this_computed_style(this)?;
+    set_method(&obj, ctx, state, "item", 1, |this, args, state, _c| {
+        let (node, empty) = this_computed_style(this)?;
         let idx = args.first().and_then(|v| v.as_number()).unwrap_or(f64::NAN);
         if !idx.is_finite() || idx < 0.0 {
             return Ok(js_str(""));
         }
-        Ok(match COMPUTED_CAMEL_PROPS.get(idx as usize) {
-            Some((_camel, kebab)) => js_str(kebab),
+        let idx = idx as usize;
+        if let Some((_camel, kebab)) = COMPUTED_CAMEL_PROPS.get(idx) {
+            return Ok(js_str(kebab));
+        }
+        let customs = computed_custom_names(state, &node, empty);
+        Ok(match customs.get(idx - COMPUTED_CAMEL_PROPS.len()) {
+            Some(name) => js_str(name),
             None => js_str(""),
         })
     });
@@ -16687,14 +16833,51 @@ pub(crate) fn install_globals(
                     "getComputedStyle requires an Element argument",
                 ));
             }
+            // M252: a pseudo argument must name a real
+            // pseudo-element (Chrome throws SyntaxError
+            // otherwise); valid ones return the honest
+            // empty declaration (no pseudo style computed).
             let pseudo_non_empty = match args.get(1) {
                 None => false,
                 Some(v) if v.is_null() || v.is_undefined() => false,
-                Some(v) => v
-                    .to_string(ctx)
-                    .map(|s| !s.to_std_string_lossy().is_empty())
-                    .unwrap_or(false),
+                Some(v) => {
+                    let raw = v
+                        .to_string(ctx)
+                        .map(|s| s.to_std_string_lossy())
+                        .unwrap_or_default();
+                    if raw.is_empty() {
+                        false
+                    } else {
+                        let name = raw.trim_start_matches(':').to_ascii_lowercase();
+                        const PSEUDOS: &[&str] = &[
+                            "before", "after", "first-line", "first-letter",
+                            "selection", "marker", "placeholder", "backdrop",
+                            "file-selector-button", "grammar-error",
+                            "spelling-error", "target-text", "highlight",
+                            "view-transition", "view-transition-group",
+                            "view-transition-image-pair",
+                            "view-transition-old", "view-transition-new",
+                        ];
+                        if !raw.starts_with(':') || !PSEUDOS.contains(&name.as_str()) {
+                            return Err(throw_dom_exception(
+                                ctx,
+                                "SyntaxError",
+                                &format!(
+                                    "Failed to execute 'getComputedStyle' on 'Window': The pseudo-element provided, '{raw}', is not a valid pseudo-element."
+                                ),
+                            ));
+                        }
+                        true
+                    }
+                }
             };
+            // M252: pattern/select overlay fresh before the
+            // style read, so :valid in the sheet is honest.
+            crate::validation::refresh_overlay_tree(
+                ctx,
+                &crate::form::tree_root(&node),
+                state,
+            );
             let hook = state.borrow().shared.borrow().style_hook.clone();
             let Some(hook) = hook else {
                 return Err(type_error(
