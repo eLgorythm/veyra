@@ -31,7 +31,8 @@ pub use raster::{encode_png, TinySkiaRasterizer};
 #[cfg(feature = "skia")]
 pub use canvas::{
     CanvasFillRule, CanvasFont, CanvasLineCap, CanvasLineJoin, CanvasPaint, CanvasSurface,
-    CompositeOp, GradientSpec, PatternRepeat, PatternSpec, TextAlign, TextBaseline,
+    CompositeOp, FilterOp, GradientSpec, PathSeg, PatternRepeat, PatternSpec, TextAlign,
+    TextBaseline, TextMetricsData,
     DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_IMAGE_DATA_PIXELS, MAX_PATH_SEGMENTS, MAX_PIXELS,
     MAX_SAVE_DEPTH,
 };

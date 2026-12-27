@@ -446,7 +446,7 @@ try {
     return r;
   });
 
-  await runCheck('8 spec errors, invalid setters silent, absent surface', async () => {
+  await runCheck('8 spec errors, invalid setters silent, tier2 surface', async () => {
     const r = await ev(() => {
       const [c, x] = window.__mk(60, 60);
       const name = fn => { try { fn(); return 'none'; } catch (e) { return e.name; } };
@@ -499,7 +499,7 @@ try {
         && out.imageDataZero === 'IndexSizeError'
         && out.imageDataMismatch === 'IndexSizeError'
         && out.imageDataWrongType === 'TypeError'
-        && out.absent === 'undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined';
+        && out.absent === 'string,number,function,undefined,function,function,function,string';
       return { ok, before, afterNonFinite, dashCopy, out };
     });
     return r;

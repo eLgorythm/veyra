@@ -124,6 +124,8 @@ pub enum CanvasPaint {
     Solid(PaintColor),
     Linear(Rc<RefCell<GradientSpec>>),
     Radial(Rc<RefCell<GradientSpec>>),
+    /// Conic: spec x0/y0 = centre, r0 = start angle (rad).
+    Conic(Rc<RefCell<GradientSpec>>),
     Pattern(Rc<PatternSpec>),
 }
 
@@ -256,6 +258,35 @@ pub enum CanvasFillRule {
     EvenOdd,
 }
 
+/// One parsed `ctx.filter` function (M256).
+#[cfg(feature = "skia")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FilterOp {
+    Blur(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Grayscale(f32),
+    Sepia(f32),
+    Invert(f32),
+    Opacity(f32),
+    Saturate(f32),
+    HueRotate(f32),
+    DropShadow(f32, f32, f32, PaintColor),
+}
+
+/// Honest TextMetrics values (M256), px, baseline-relative.
+#[cfg(feature = "skia")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TextMetricsData {
+    pub width: f32,
+    pub actual_left: f32,
+    pub actual_right: f32,
+    pub actual_ascent: f32,
+    pub actual_descent: f32,
+    pub font_ascent: f32,
+    pub font_descent: f32,
+}
+
 /// The parsed `font` state (binding parses the CSS font
 /// shorthand; `raw` is the serialized value the getter
 /// returns).
@@ -284,7 +315,7 @@ impl Default for CanvasFont {
 
 #[cfg(feature = "skia")]
 #[derive(Debug, Clone, Copy)]
-enum PathSeg {
+pub enum PathSeg {
     MoveTo(f32, f32),
     LineTo(f32, f32),
     QuadTo(f32, f32, f32, f32),
@@ -313,6 +344,20 @@ struct DrawingState {
     text_align: TextAlign,
     text_baseline: TextBaseline,
     clip: Option<Mask>,
+    shadow_color: PaintColor,
+    shadow_blur: f64,
+    shadow_ox: f64,
+    shadow_oy: f64,
+    filter: Vec<FilterOp>,
+    filter_raw: String,
+    direction: String,
+    smoothing_quality: String,
+    letter_spacing: f64,
+    word_spacing: f64,
+    font_kerning: String,
+    font_stretch: String,
+    font_variant_caps: String,
+    text_rendering: String,
 }
 
 #[cfg(feature = "skia")]
@@ -335,6 +380,20 @@ impl Default for DrawingState {
             text_align: TextAlign::Start,
             text_baseline: TextBaseline::Alphabetic,
             clip: None,
+            shadow_color: PaintColor::new(0, 0, 0, 0),
+            shadow_blur: 0.0,
+            shadow_ox: 0.0,
+            shadow_oy: 0.0,
+            filter: Vec::new(),
+            filter_raw: "none".to_string(),
+            direction: "inherit".to_string(),
+            smoothing_quality: "low".to_string(),
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            font_kerning: "auto".to_string(),
+            font_stretch: "normal".to_string(),
+            font_variant_caps: "normal".to_string(),
+            text_rendering: "auto".to_string(),
         }
     }
 }
@@ -444,9 +503,20 @@ impl CanvasSurface {
     /// destination inside the clip. `draw` returns whether
     /// anything was actually painted — a no-op draw (invalid
     /// geometry, empty gradient) must not erase the bitmap.
+    fn shadow_visible(&self) -> bool {
+        self.state.shadow_color.a > 0
+            && (self.state.shadow_blur > 0.0
+                || self.state.shadow_ox != 0.0
+                || self.state.shadow_oy != 0.0)
+    }
+
     fn with_source_layer(&mut self, draw: impl FnOnce(&mut Self) -> bool) {
         let op = self.state.composite;
-        if !op.needs_source_layer() || self.in_composite_layer || self.pixmap.is_none() {
+        let effects = self.shadow_visible() || !self.state.filter.is_empty();
+        if (!op.needs_source_layer() && !effects)
+            || self.in_composite_layer
+            || self.pixmap.is_none()
+        {
             draw(self);
             return;
         }
@@ -460,9 +530,47 @@ impl CanvasSurface {
         let drew = draw(self);
         self.state.composite = op;
         self.in_composite_layer = false;
-        let layer = self.pixmap.replace(dest).expect("layer installed above");
+        let mut layer = self.pixmap.replace(dest).expect("layer installed above");
         if !drew {
             return;
+        }
+        if effects {
+            // Shadow first (from the unfiltered silhouette),
+            // then filter the layer, then composite it.
+            let clip = self.state.clip.clone();
+            if self.shadow_visible() {
+                if let Some(shadow) = Self::shadow_pixmap(
+                    &layer,
+                    self.state.shadow_ox as f32,
+                    self.state.shadow_oy as f32,
+                    self.state.shadow_blur as f32,
+                    self.state.shadow_color,
+                ) {
+                    if let Some(target) = self.pixmap.as_mut() {
+                        let paint = PixmapPaint {
+                            opacity: 1.0,
+                            blend_mode: BlendMode::SourceOver,
+                            quality: FilterQuality::Bilinear,
+                        };
+                        target.draw_pixmap(0, 0, shadow.as_ref(), &paint, SkTransform::identity(), clip.as_ref());
+                    }
+                }
+            }
+            let filter = self.state.filter.clone();
+            Self::apply_filter(&mut layer, &filter, self.pixmap.as_mut(), clip.as_ref());
+            if !op.needs_source_layer() {
+                if let Some(target) = self.pixmap.as_mut() {
+                    let paint = PixmapPaint {
+                        opacity: 1.0,
+                        blend_mode: op.blend_mode(),
+                        quality: FilterQuality::Bilinear,
+                    };
+                    // Layer already carries the clip from the
+                    // inner draw; do not clip twice.
+                    target.draw_pixmap(0, 0, layer.as_ref(), &paint, SkTransform::identity(), None);
+                }
+                return;
+            }
         }
         // Composite manually: tiny-skia's mask only scales
         // source alpha, so a masked-out pixel would still be
@@ -503,6 +611,178 @@ impl CanvasSurface {
                 let b = chan(src_px.blue(), dest_px.blue()).min(a);
                 *dest_px = PremultipliedColorU8::from_rgba(r, g, b, a)
                     .unwrap_or_else(|| PremultipliedColorU8::from_rgba(0, 0, 0, 0).unwrap());
+            }
+        }
+    }
+
+    /// Silhouette of `layer` tinted `color`, offset + blurred.
+    fn shadow_pixmap(
+        layer: &SkPixmap,
+        ox: f32,
+        oy: f32,
+        blur: f32,
+        color: PaintColor,
+    ) -> Option<SkPixmap> {
+        let (w, h) = (layer.width(), layer.height());
+        let mut out = SkPixmap::new(w, h)?;
+        let (dx, dy) = (ox.round() as i32, oy.round() as i32);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let (sx, sy) = (x - dx, y - dy);
+                if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
+                    continue;
+                }
+                let a = layer.pixel(sx as u32, sy as u32).map(|p| p.alpha()).unwrap_or(0);
+                let alpha = (a as u32 * color.a as u32 / 255) as u8;
+                let pm = |c: u8| (c as u32 * alpha as u32 / 255) as u8;
+                {
+                    let px = &mut out.pixels_mut()[(y * w as i32 + x) as usize];
+                    *px = PremultipliedColorU8::from_rgba(pm(color.r), pm(color.g), pm(color.b), alpha)
+                        .unwrap_or_else(|| PremultipliedColorU8::from_rgba(0, 0, 0, 0).unwrap());
+                }
+            }
+        }
+        if blur > 0.0 {
+            Self::box_blur(&mut out, (blur / 2.0).ceil() as i32);
+        }
+        Some(out)
+    }
+
+    /// Separable box blur (3 passes ~ gaussian), premultiplied.
+    fn box_blur(pixmap: &mut SkPixmap, radius: i32) {
+        if radius <= 0 {
+            return;
+        }
+        let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
+        for _ in 0..3 {
+            for horizontal in [true, false] {
+                let src: Vec<[u8; 4]> = pixmap
+                    .pixels()
+                    .iter()
+                    .map(|p| [p.red(), p.green(), p.blue(), p.alpha()])
+                    .collect();
+                let get = |x: i32, y: i32| -> [u8; 4] {
+                    let (x, y) = (x.clamp(0, w - 1), y.clamp(0, h - 1));
+                    src[(y * w + x) as usize]
+                };
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut acc = [0u32; 4];
+                        let mut n = 0u32;
+                        for d in -radius..=radius {
+                            let px = if horizontal { get(x + d, y) } else { get(x, y + d) };
+                            for c in 0..4 {
+                                acc[c] += px[c] as u32;
+                            }
+                            n += 1;
+                        }
+                        let v = |c: usize| (acc[c] / n) as u8;
+                        {
+                            let px = &mut pixmap.pixels_mut()[(y * w + x) as usize];
+                            *px = PremultipliedColorU8::from_rgba(
+                                v(0).min(v(3)),
+                                v(1).min(v(3)),
+                                v(2).min(v(3)),
+                                v(3),
+                            )
+                            .unwrap_or_else(|| PremultipliedColorU8::from_rgba(0, 0, 0, 0).unwrap());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply parsed filter ops to a rendered layer in place;
+    /// drop-shadow paints under the layer onto `dest`.
+    fn apply_filter(
+        layer: &mut SkPixmap,
+        ops: &[FilterOp],
+        mut dest: Option<&mut SkPixmap>,
+        clip: Option<&Mask>,
+    ) {
+        for op in ops {
+            match *op {
+                FilterOp::Blur(px) => Self::box_blur(layer, (px / 2.0).ceil() as i32),
+                FilterOp::DropShadow(ox, oy, blur, color) => {
+                    if let (Some(shadow), Some(target)) =
+                        (Self::shadow_pixmap(layer, ox, oy, blur, color), dest.as_deref_mut())
+                    {
+                        let paint = PixmapPaint {
+                            opacity: 1.0,
+                            blend_mode: BlendMode::SourceOver,
+                            quality: FilterQuality::Bilinear,
+                        };
+                        target.draw_pixmap(0, 0, shadow.as_ref(), &paint, SkTransform::identity(), clip);
+                    }
+                }
+                _ => {
+                    for px in layer.pixels_mut().iter_mut() {
+                        let c = px.demultiply();
+                        let (mut r, mut g, mut b, mut a) = (
+                            c.red() as f32 / 255.0,
+                            c.green() as f32 / 255.0,
+                            c.blue() as f32 / 255.0,
+                            c.alpha() as f32 / 255.0,
+                        );
+                        match *op {
+                            FilterOp::Brightness(k) => {
+                                r *= k; g *= k; b *= k;
+                            }
+                            FilterOp::Contrast(k) => {
+                                let f = |v: f32| (v - 0.5) * k + 0.5;
+                                r = f(r); g = f(g); b = f(b);
+                            }
+                            FilterOp::Grayscale(k) => {
+                                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                                r += (lum - r) * k; g += (lum - g) * k; b += (lum - b) * k;
+                            }
+                            FilterOp::Sepia(k) => {
+                                let (sr, sg, sb) = (
+                                    0.393 * r + 0.769 * g + 0.189 * b,
+                                    0.349 * r + 0.686 * g + 0.168 * b,
+                                    0.272 * r + 0.534 * g + 0.131 * b,
+                                );
+                                r += (sr - r) * k; g += (sg - g) * k; b += (sb - b) * k;
+                            }
+                            FilterOp::Invert(k) => {
+                                r += (1.0 - 2.0 * r) * k;
+                                g += (1.0 - 2.0 * g) * k;
+                                b += (1.0 - 2.0 * b) * k;
+                            }
+                            FilterOp::Opacity(k) => a *= k,
+                            FilterOp::Saturate(k) => {
+                                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                                r = lum + (r - lum) * k;
+                                g = lum + (g - lum) * k;
+                                b = lum + (b - lum) * k;
+                            }
+                            FilterOp::HueRotate(deg) => {
+                                let rad = deg.to_radians();
+                                let (cos, sin) = (rad.cos(), rad.sin());
+                                let (nr, ng, nb) = (
+                                    (0.213 + cos * 0.787 - sin * 0.213) * r
+                                        + (0.715 - cos * 0.715 - sin * 0.715) * g
+                                        + (0.072 - cos * 0.072 + sin * 0.928) * b,
+                                    (0.213 - cos * 0.213 + sin * 0.143) * r
+                                        + (0.715 + cos * 0.285 + sin * 0.140) * g
+                                        + (0.072 - cos * 0.072 - sin * 0.283) * b,
+                                    (0.213 - cos * 0.213 - sin * 0.787) * r
+                                        + (0.715 - cos * 0.715 + sin * 0.715) * g
+                                        + (0.072 + cos * 0.928 + sin * 0.072) * b,
+                                );
+                                r = nr; g = ng; b = nb;
+                            }
+                            _ => {}
+                        }
+                        let a8 = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let pm = |v: f32| {
+                            (v.clamp(0.0, 1.0) * a.clamp(0.0, 1.0) * 255.0).round() as u8
+                        };
+                        *px = PremultipliedColorU8::from_rgba(pm(r), pm(g), pm(b), a8)
+                            .unwrap_or_else(|| PremultipliedColorU8::from_rgba(0, 0, 0, 0).unwrap());
+                    }
+                }
             }
         }
     }
@@ -622,6 +902,68 @@ impl CanvasSurface {
     }
     pub fn set_text_baseline(&mut self, v: TextBaseline) {
         self.state.text_baseline = v;
+    }
+    // M256 tier-2 state accessors.
+    pub fn shadow_color(&self) -> PaintColor { self.state.shadow_color }
+    pub fn set_shadow_color(&mut self, c: PaintColor) { self.state.shadow_color = c; }
+    pub fn shadow_blur(&self) -> f64 { self.state.shadow_blur }
+    pub fn set_shadow_blur(&mut self, v: f64) {
+        if v.is_finite() && v >= 0.0 { self.state.shadow_blur = v; }
+    }
+    pub fn shadow_ox(&self) -> f64 { self.state.shadow_ox }
+    pub fn set_shadow_ox(&mut self, v: f64) {
+        if v.is_finite() { self.state.shadow_ox = v; }
+    }
+    pub fn shadow_oy(&self) -> f64 { self.state.shadow_oy }
+    pub fn set_shadow_oy(&mut self, v: f64) {
+        if v.is_finite() { self.state.shadow_oy = v; }
+    }
+    pub fn filter_raw(&self) -> &str { &self.state.filter_raw }
+    pub fn set_filter(&mut self, ops: Vec<FilterOp>, raw: String) {
+        self.state.filter = ops;
+        self.state.filter_raw = raw;
+    }
+    pub fn direction(&self) -> &str { &self.state.direction }
+    pub fn set_direction(&mut self, v: &str) {
+        if matches!(v, "ltr" | "rtl" | "inherit") { self.state.direction = v.to_string(); }
+    }
+    pub fn smoothing_quality(&self) -> &str { &self.state.smoothing_quality }
+    pub fn set_smoothing_quality(&mut self, v: &str) {
+        if matches!(v, "low" | "medium" | "high") {
+            self.state.smoothing_quality = v.to_string();
+        }
+    }
+    pub fn letter_spacing(&self) -> f64 { self.state.letter_spacing }
+    pub fn set_letter_spacing(&mut self, v: f64) {
+        if v.is_finite() { self.state.letter_spacing = v; }
+    }
+    pub fn word_spacing(&self) -> f64 { self.state.word_spacing }
+    pub fn set_word_spacing(&mut self, v: f64) {
+        if v.is_finite() { self.state.word_spacing = v; }
+    }
+    pub fn font_kerning(&self) -> &str { &self.state.font_kerning }
+    pub fn set_font_kerning(&mut self, v: &str) {
+        if matches!(v, "auto" | "normal" | "none") { self.state.font_kerning = v.to_string(); }
+    }
+    pub fn font_stretch(&self) -> &str { &self.state.font_stretch }
+    pub fn set_font_stretch(&mut self, v: &str) {
+        if matches!(v, "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed"
+            | "normal" | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded") {
+            self.state.font_stretch = v.to_string();
+        }
+    }
+    pub fn font_variant_caps(&self) -> &str { &self.state.font_variant_caps }
+    pub fn set_font_variant_caps(&mut self, v: &str) {
+        if matches!(v, "normal" | "small-caps" | "all-small-caps" | "petite-caps"
+            | "all-petite-caps" | "unicase" | "titling-caps") {
+            self.state.font_variant_caps = v.to_string();
+        }
+    }
+    pub fn text_rendering(&self) -> &str { &self.state.text_rendering }
+    pub fn set_text_rendering(&mut self, v: &str) {
+        if matches!(v, "auto" | "optimizeSpeed" | "optimizeLegibility" | "geometricPrecision") {
+            self.state.text_rendering = v.to_string();
+        }
     }
 
     pub fn save(&mut self) {
@@ -767,7 +1109,7 @@ impl CanvasSurface {
                     )?
                 }
             }
-            CanvasPaint::Pattern(_) => return None,
+            CanvasPaint::Pattern(_) | CanvasPaint::Conic(_) => return None,
         };
         Some(Paint {
             shader,
@@ -823,7 +1165,7 @@ impl CanvasSurface {
     }
 
     fn fill_rect_inner(&mut self, rect: SkRect) -> bool {
-        if matches!(self.state.fill, CanvasPaint::Pattern(_)) {
+        if matches!(self.state.fill, CanvasPaint::Pattern(_) | CanvasPaint::Conic(_)) {
             let mut b = PathBuilder::new();
             b.push_rect(rect);
             return match b.finish() {
@@ -1237,7 +1579,97 @@ impl CanvasSurface {
     /// Fill a built geometry path with the current fill paint
     /// (pattern tiles exactly; other paints go through the
     /// shader), honouring CTM, clip, alpha, composite.
+    /// Rasterise a conic gradient through a geometry mask:
+    /// per-pixel angle around the centre (user space, CTM
+    /// inverse-mapped), stop interpolation in straight RGBA.
+    fn fill_conic(&mut self, spec: &GradientSpec, mask: &Mask) -> bool {
+        if spec.stops.is_empty() || self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let mut stops = spec.stops.clone();
+        stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let alpha = self.state.global_alpha as f32;
+        let inv = self.state.transform.invert();
+        let (w, h) = (self.width, self.height);
+        let Some(mut layer) = SkPixmap::new(w, h) else { return false };
+        for y in 0..h {
+            for x in 0..w {
+                let cov = mask.data().get((y * w + x) as usize).copied().unwrap_or(0);
+                if cov == 0 {
+                    continue;
+                }
+                let (ux, uy) = match inv {
+                    Some(t) => {
+                        let mut pt = SkPoint::from_xy(x as f32 + 0.5, y as f32 + 0.5);
+                        t.map_point(&mut pt);
+                        (pt.x, pt.y)
+                    }
+                    None => (x as f32 + 0.5, y as f32 + 0.5),
+                };
+                let mut t = ((uy - spec.y0).atan2(ux - spec.x0) - spec.r0)
+                    / std::f32::consts::TAU;
+                t -= t.floor();
+                let color = Self::sample_stops(&stops, t);
+                let a = color.a as f32 / 255.0 * alpha * cov as f32 / 255.0;
+                let pm = |c: u8| (c as f32 * a).round() as u8;
+                {
+                    let px = &mut layer.pixels_mut()[(y * w + x) as usize];
+                    *px = PremultipliedColorU8::from_rgba(
+                        pm(color.r), pm(color.g), pm(color.b),
+                        (a * 255.0).round() as u8,
+                    )
+                    .unwrap_or_else(|| PremultipliedColorU8::from_rgba(0, 0, 0, 0).unwrap());
+                }
+            }
+        }
+        match self.pixmap.as_mut() {
+            Some(target) => {
+                let paint = PixmapPaint {
+                    opacity: 1.0,
+                    blend_mode: self.state.composite.blend_mode(),
+                    quality: FilterQuality::Bilinear,
+                };
+                target.draw_pixmap(0, 0, layer.as_ref(), &paint, SkTransform::identity(), None);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn sample_stops(stops: &[(f32, PaintColor)], t: f32) -> PaintColor {
+        if t <= stops[0].0 {
+            return stops[0].1;
+        }
+        for pair in stops.windows(2) {
+            let (o0, c0) = pair[0];
+            let (o1, c1) = pair[1];
+            if t <= o1 {
+                let k = if o1 > o0 { (t - o0) / (o1 - o0) } else { 0.0 };
+                let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k).round() as u8;
+                return PaintColor::new(mix(c0.r, c1.r), mix(c0.g, c1.g), mix(c0.b, c1.b), mix(c0.a, c1.a));
+            }
+        }
+        stops[stops.len() - 1].1
+    }
+
+    fn geometry_mask_clipped(&self, path: &tiny_skia::Path, rule: CanvasFillRule) -> Option<Mask> {
+        let mut mask = self.geometry_mask(path, rule)?;
+        if let Some(clip) = &self.state.clip {
+            for (a, b) in mask.data_mut().iter_mut().zip(clip.data().iter()) {
+                *a = ((*a as u16 * *b as u16) / 255) as u8;
+            }
+        }
+        Some(mask)
+    }
+
     fn fill_geometry(&mut self, path: &tiny_skia::Path, rule: CanvasFillRule) -> bool {
+        if let CanvasPaint::Conic(spec) = self.state.fill.clone() {
+            let Some(mask) = self.geometry_mask_clipped(path, rule) else {
+                return false;
+            };
+            let spec = spec.borrow().clone();
+            return self.fill_conic(&spec, &mask);
+        }
         if let CanvasPaint::Pattern(pattern) = self.state.fill.clone() {
             // Mask = clip ∩ geometry, then tile the pattern in
             // user space over the geometry bounds.
@@ -1375,6 +1807,16 @@ impl CanvasSurface {
     }
 
     fn stroke_built_path(&mut self, path: &tiny_skia::Path) -> bool {
+        if let CanvasPaint::Conic(spec) = self.state.stroke.clone() {
+            let Some(outline) = path.stroke(&self.stroke_settings(), 1.0) else {
+                return false;
+            };
+            let Some(mask) = self.geometry_mask_clipped(&outline, CanvasFillRule::NonZero) else {
+                return false;
+            };
+            let spec = spec.borrow().clone();
+            return self.fill_conic(&spec, &mask);
+        }
         if let CanvasPaint::Pattern(pattern) = self.state.stroke.clone() {
             // Stroke outline geometry, filled with the pattern.
             let Some(outline) = path.stroke(&self.stroke_settings(), 1.0) else {
@@ -1576,6 +2018,53 @@ impl CanvasSurface {
             CanvasFillRule::NonZero => winding != 0,
             CanvasFillRule::EvenOdd => crossings % 2 == 1,
         }
+    }
+
+    // --- Path2D segment API (M256) ---
+    pub fn current_path(&self) -> Vec<PathSeg> { self.path.clone() }
+    /// Run path-building ops against an external segment list
+    /// (Path2D methods reuse the surface path machinery).
+    pub fn edit_path(&mut self, segs: &mut Vec<PathSeg>, f: impl FnOnce(&mut Self)) {
+        std::mem::swap(&mut self.path, segs);
+        f(self);
+        std::mem::swap(&mut self.path, segs);
+    }
+    pub fn fill_segs(&mut self, segs: &[PathSeg], rule: CanvasFillRule) {
+        let Some(path) = self.build_path_from(segs) else { return };
+        self.with_source_layer(|s| s.fill_geometry(&path, rule));
+    }
+    pub fn stroke_segs(&mut self, segs: &[PathSeg]) {
+        let Some(path) = self.build_path_from(segs) else { return };
+        self.with_source_layer(|s| s.stroke_built_path(&path));
+    }
+    pub fn clip_segs(&mut self, segs: &[PathSeg], rule: CanvasFillRule) {
+        let saved = std::mem::replace(&mut self.path, segs.to_vec());
+        self.clip_path(rule);
+        self.path = saved;
+    }
+    pub fn is_point_in_segs(&self, segs: &[PathSeg], x: f32, y: f32, rule: CanvasFillRule) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        Self::point_in_subpaths(&Self::flatten_segs(segs), x, y, rule)
+    }
+    pub fn is_point_in_stroke_segs(&self, segs: &[PathSeg], x: f32, y: f32) -> bool {
+        let saved_path = segs.to_vec();
+        let Some(path) = self.build_path_from(&saved_path) else { return false };
+        let mut settings = self.stroke_settings();
+        settings.dash = None;
+        let Some(outline) = path.stroke(&settings, 1.0) else { return false };
+        let mut outline_segs: Vec<PathSeg> = Vec::new();
+        for seg in outline.segments() {
+            match seg {
+                tiny_skia::PathSegment::MoveTo(p) => outline_segs.push(PathSeg::MoveTo(p.x, p.y)),
+                tiny_skia::PathSegment::LineTo(p) => outline_segs.push(PathSeg::LineTo(p.x, p.y)),
+                tiny_skia::PathSegment::QuadTo(c, p) => outline_segs.push(PathSeg::QuadTo(c.x, c.y, p.x, p.y)),
+                tiny_skia::PathSegment::CubicTo(c1, c2, p) => outline_segs.push(PathSeg::CubicTo(c1.x, c1.y, c2.x, c2.y, p.x, p.y)),
+                tiny_skia::PathSegment::Close => outline_segs.push(PathSeg::Close),
+            }
+        }
+        Self::point_in_subpaths(&Self::flatten_segs(&outline_segs), x, y, CanvasFillRule::NonZero)
     }
 
     pub fn is_point_in_path(&self, x: f32, y: f32, rule: CanvasFillRule) -> bool {
@@ -1880,14 +2369,57 @@ impl CanvasSurface {
     /// fontdue advances; 0.5em/char fallback when no font
     /// file resolves — the FallbackShaper rule).
     pub fn measure_text(&mut self, text: &str) -> f32 {
+        self.measure_text_metrics(text).width
+    }
+
+    /// Width + bounding boxes from real glyph metrics
+    /// (fontdue bounds; spacing state applied).
+    pub fn measure_text_metrics(&mut self, text: &str) -> TextMetricsData {
         let size = self.state.font.size;
+        let (ascent, descent) = self.font_metrics();
+        let mut m = TextMetricsData {
+            font_ascent: ascent,
+            font_descent: -descent,
+            ..Default::default()
+        };
+        let ls = self.state.letter_spacing as f32;
+        let ws = self.state.word_spacing as f32;
         match self.resolve_font() {
-            Some(font) => text
-                .chars()
-                .map(|c| font.metrics(c, size).advance_width)
-                .sum(),
-            None => text.chars().count() as f32 * size * 0.5,
+            Some(font) => {
+                let mut pen = 0.0f32;
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_ascent = 0.0f32;
+                let mut max_descent = 0.0f32;
+                for c in text.chars() {
+                    let gm = font.metrics(c, size);
+                    if gm.width > 0 {
+                        min_x = min_x.min(pen + gm.xmin as f32);
+                        max_x = max_x.max(pen + gm.xmin as f32 + gm.width as f32);
+                        max_ascent = max_ascent.max(gm.ymin as f32 + gm.height as f32);
+                        max_descent = max_descent.max(-(gm.ymin as f32));
+                    }
+                    pen += gm.advance_width + ls;
+                    if c == ' ' {
+                        pen += ws;
+                    }
+                }
+                m.width = if text.is_empty() { 0.0 } else { pen - ls };
+                if min_x.is_finite() {
+                    m.actual_left = -min_x;
+                    m.actual_right = max_x;
+                    m.actual_ascent = max_ascent;
+                    m.actual_descent = max_descent;
+                }
+            }
+            None => {
+                m.width = text.chars().count() as f32 * (size * 0.5 + ls);
+                m.actual_right = m.width;
+                m.actual_ascent = ascent;
+                m.actual_descent = -descent;
+            }
         }
+        m
     }
 
     /// `(ascent, descent)` of the current font (descent ≤ 0).
@@ -1935,9 +2467,12 @@ impl CanvasSurface {
             _ => 1.0,
         };
         let drawn_width = width * condense;
+        let rtl = self.state.direction == "rtl";
         let start_x = match self.state.text_align {
-            TextAlign::Start | TextAlign::Left => x,
-            TextAlign::End | TextAlign::Right => x - drawn_width,
+            TextAlign::Start => if rtl { x - drawn_width } else { x },
+            TextAlign::End => if rtl { x } else { x - drawn_width },
+            TextAlign::Left => x,
+            TextAlign::Right => x - drawn_width,
             TextAlign::Center => x - drawn_width / 2.0,
         };
         let baseline_y = y + baseline_offset;
@@ -1986,7 +2521,8 @@ impl CanvasSurface {
                     }
                 }
             }
-            pen += metrics.advance_width;
+            pen += metrics.advance_width + self.state.letter_spacing as f32
+                + if ch == ' ' { self.state.word_spacing as f32 } else { 0.0 };
         }
         if stroke {
             // Outline approximation: dilate coverage by the
@@ -2106,7 +2642,7 @@ impl CanvasSurface {
             _ => {
                 // Shift gradient geometry into temp space.
                 let shifted = match &paint_spec {
-                    CanvasPaint::Linear(g) | CanvasPaint::Radial(g) => {
+                    CanvasPaint::Linear(g) | CanvasPaint::Radial(g) | CanvasPaint::Conic(g) => {
                         let mut spec = g.borrow().clone();
                         spec.x0 -= origin_x;
                         spec.x1 -= origin_x;
@@ -2115,6 +2651,12 @@ impl CanvasSurface {
                         let cell = Rc::new(RefCell::new(spec));
                         if matches!(paint_spec, CanvasPaint::Linear(_)) {
                             CanvasPaint::Linear(cell)
+                        } else if matches!(paint_spec, CanvasPaint::Conic(_)) {
+                            // Conic text: solid first-stop
+                            // approximation in temp space is
+                            // avoided — use radial fold as the
+                            // honest fallback, recorded M256.
+                            CanvasPaint::Radial(cell)
                         } else {
                             CanvasPaint::Radial(cell)
                         }
