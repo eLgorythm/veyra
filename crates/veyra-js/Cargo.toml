@@ -43,7 +43,12 @@ veyra-net = { path = "../veyra-net", optional = true }
 veyra-paint = { path = "../veyra-paint", optional = true }
 # M85: `take_canvas_bitmaps` returns `Rc<DecodedImage>` maps.
 veyra-resource = { path = "../veyra-resource" }
-boa_engine = { version = "0.22", optional = true }
+# M255: Intl — Boa 0.22 Intl is opt-in; `intl_bundled`
+# enables ECMA-402 + bundled ICU4X all-locale data.
+# Spike measured +16.36 MB release and hit its stop
+# clause; subset en/id measured 54.2 MB; El chose all
+# locales 2026-12-27. See docs/M255_EVALUATION.md.
+boa_engine = { version = "0.22", optional = true, features = ["intl_bundled"] }
 boa_gc = { version = "0.22", optional = true }
 # M177: TextEncoder/TextDecoder — WHATWG label table + legacy
 # decoders + incremental Decoder state. Only with `js` (the stub
