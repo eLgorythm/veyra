@@ -234,6 +234,9 @@ mod crypto_bindings;
 /// like `bindings`.
 #[cfg(feature = "js")]
 mod text_encoding_bindings;
+/// Streams Tier 1 (M253): lazy JS factory, window + worker.
+#[cfg(feature = "js")]
+mod streams_bindings;
 /// Canvas 2d (M85): `HTMLCanvasElement` +
 /// `CanvasRenderingContext2D` Tier 1 — the drawing surface
 /// lives in `veyra-paint` (`CanvasSurface`), this module is the

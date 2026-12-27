@@ -501,6 +501,9 @@ pub(crate) struct ResponseData {
     /// The disturbed flag — `true` once `text()` / `json()` has
     /// consumed a non-null body. A null body never sets it.
     pub used: Cell<bool>,
+    /// M253: refs id of the cached `body` ReadableStream
+    /// (0 = not created; stream over buffered bytes).
+    pub body_stream: Cell<u64>,
     /// The projected status (0 for an opaque filtered response).
     pub status: u16,
     /// M170: the projected `statusText`. Fetch responses
@@ -8853,13 +8856,23 @@ fn this_url_shared(this: &BoaValue) -> Result<(Rc<RefCell<VeyraUrl>>, u64), BoaE
 /// non-Response `TypeError`; the inner `Err` is the
 /// already-used rejection (the caller turns it into a
 /// rejected promise via `reject_type_error`).
-fn try_consume_this(this: &BoaValue) -> Result<Result<Vec<u8>, String>, BoaError> {
+fn try_consume_this(
+    this: &BoaValue,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<Result<Vec<u8>, String>, BoaError> {
     let Some(obj) = this.as_object() else {
         return Err(type_error("method called on a non-Response object"));
     };
     let Some(data) = obj.downcast_ref::<ResponseData>() else {
         return Err(type_error("method called on a non-Response object"));
     };
+    // M253: a disturbed or locked body stream is unusable.
+    let (disturbed, locked) =
+        crate::streams_bindings::body_stream_state(&data.body_stream, ctx, state);
+    if disturbed || locked {
+        return Ok(Err("Response body already used".to_string()));
+    }
     Ok(try_consume(&data))
 }
 
@@ -9293,32 +9306,46 @@ fn build_response_proto(
     // (i.e. the `used` flag); a null-body response is never
     // used. Assigning `r.bodyUsed = true` does not stick (no
     // setter; the property is get-only).
-    let get = native_fn(ctx, "get bodyUsed", 0, state, |this, _args, _state, _ctx| {
+    let get = native_fn(ctx, "get bodyUsed", 0, state, |this, _args, state, ctx| {
         let Some(obj) = this.as_object() else {
             return Err(type_error("method called on a non-Response object"));
         };
         let Some(data) = obj.downcast_ref::<ResponseData>() else {
             return Err(type_error("method called on a non-Response object"));
         };
-        Ok(js_bool(data.used.get()))
+        let (disturbed, _) =
+            crate::streams_bindings::body_stream_state(&data.body_stream, ctx, state);
+        Ok(js_bool(data.used.get() || disturbed))
     });
     define_accessor(&proto, "bodyUsed", Some(get), None, ctx)?;
-    set_method(&proto, ctx, state, "text", 0, |this, _args, _state, ctx| {
-        let body = match try_consume_this(this)? {
+    // M253: `body` — ReadableStream over the buffered bytes
+    // (null for a null body), same object every get.
+    let get = native_fn(ctx, "get body", 0, state, |this, _args, state, ctx| {
+        let Some(obj) = this.as_object() else {
+            return Err(type_error("method called on a non-Response object"));
+        };
+        let Some(data) = obj.downcast_ref::<ResponseData>() else {
+            return Err(type_error("method called on a non-Response object"));
+        };
+        crate::streams_bindings::body_stream(&data.body, &data.body_stream, ctx, state)
+    });
+    define_accessor(&proto, "body", Some(get), None, ctx)?;
+    set_method(&proto, ctx, state, "text", 0, |this, _args, state, ctx| {
+        let body = match try_consume_this(this, ctx, state)? {
             Ok(body) => body,
             Err(msg) => return reject_type_error(ctx, &msg),
         };
         let text = String::from_utf8_lossy(&body).into_owned();
         promise_resolve(ctx, js_str(&text))
     });
-    set_method(&proto, ctx, state, "json", 0, |this, _args, _state, ctx| {
+    set_method(&proto, ctx, state, "json", 0, |this, _args, state, ctx| {
         // Consume FIRST: the body is marked used before parsing
         // (consume-body's `successSteps` runs the converter
         // AFTER the stream is disturbed), so `json()` on
         // invalid JSON rejects with the `SyntaxError` from
         // `JSON.parse` AND leaves `bodyUsed` true (gate check
         // 10 pins both halves).
-        let body = match try_consume_this(this)? {
+        let body = match try_consume_this(this, ctx, state)? {
             Ok(body) => body,
             Err(msg) => return reject_type_error(ctx, &msg),
         };
@@ -9347,7 +9374,13 @@ fn build_response_proto(
             let type_ = crate::headers::get_from_list(&data.headers, "content-type")
                 .map(|v| crate::blob_bindings::sanitize_blob_type(&v))
                 .unwrap_or_default();
-            let body = match try_consume(&data) {
+            let (disturbed, locked) =
+                crate::streams_bindings::body_stream_state(&data.body_stream, ctx, state);
+            let body = match if disturbed || locked {
+                Err("Response body already used".to_string())
+            } else {
+                try_consume(&data)
+            } {
                 Ok(body) => body,
                 Err(msg) => return reject_type_error(ctx, &msg),
             };
@@ -9369,8 +9402,8 @@ fn build_response_proto(
         state,
         "arrayBuffer",
         0,
-        |this, _args, _state, ctx| {
-            let body = match try_consume_this(this)? {
+        |this, _args, state, ctx| {
+            let body = match try_consume_this(this, ctx, state)? {
                 Ok(body) => body,
                 Err(msg) => return reject_type_error(ctx, &msg),
             };
@@ -9399,7 +9432,9 @@ fn build_response_proto(
         let Some(data) = obj.downcast_ref::<ResponseData>() else {
             return Err(type_error("method called on a non-Response object"));
         };
-        if data.used.get() {
+        let (disturbed, locked) =
+            crate::streams_bindings::body_stream_state(&data.body_stream, ctx, state);
+        if data.used.get() || disturbed || locked {
             return Err(type_error("Response body already used"));
         }
         let (body, status, status_text, url, response_type, redirected, headers, headers_guard) = (
@@ -9493,6 +9528,7 @@ fn build_response_object(
             // even when the original was used — except `clone()`
             // refuses a used original before reaching this.
             used: Cell::new(false),
+            body_stream: Cell::new(0),
             status,
             status_text: status_text.clone(),
             url: url.clone(),
@@ -16272,6 +16308,9 @@ pub(crate) fn install_globals(
     // `TextEncoder` / `TextDecoder` (M177) — `[Exposed=*]`;
     // the worker scope installs the same pair.
     crate::text_encoding_bindings::install_text_encoding(ctx, state)?;
+    // Streams Tier 1 (M253) — lazy accessors only; the JS
+    // factory parses on first stream-global access.
+    crate::streams_bindings::install_streams_lazy(ctx, state)?;
 
     // Scrolling (M88): `window.scrollTo` / `Element.scroll*`
     // / `scrollIntoView` / `document.scrollingElement`.
@@ -17796,6 +17835,7 @@ mod response_body_tests {
         ResponseData {
             body,
             used: Cell::new(false),
+            body_stream: Cell::new(0),
             status: 200,
             status_text: "OK".to_string(),
             url: "http://example.com/x".to_string(),

@@ -64,6 +64,7 @@ pub(crate) struct RequestData {
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Option<Vec<u8>>,
     pub(crate) used: Cell<bool>,
+    pub(crate) body_stream: Cell<u64>,
     pub(crate) mode: String,
     pub(crate) credentials: String,
     pub(crate) cache: String,
@@ -574,6 +575,7 @@ pub(crate) fn construct_request(
         headers: final_headers,
         body: final_body,
         used: Cell::new(false),
+            body_stream: Cell::new(0),
         mode,
         credentials,
         cache,
@@ -603,29 +605,42 @@ pub(crate) fn build_request_proto(
     let proto = JsObject::with_object_proto(ctx.intrinsics());
     // `bodyUsed` — get-only accessor over the data's `used`
     // (Fetch §5.3, same shape as `Response.bodyUsed`).
-    let get = native_fn(ctx, "get bodyUsed", 0, state, |this, _args, _state, _ctx| {
+    let get = native_fn(ctx, "get bodyUsed", 0, state, |this, _args, state, ctx| {
         let Some(obj) = this.as_object() else {
             return Err(type_error("method called on a non-Request object"));
         };
         let Some(data) = obj.downcast_ref::<RequestData>() else {
             return Err(type_error("method called on a non-Request object"));
         };
-        Ok(js_bool(data.used.get()))
+        let (disturbed, _) =
+            crate::streams_bindings::body_stream_state(&data.body_stream, ctx, state);
+        Ok(js_bool(data.used.get() || disturbed))
     });
     define_accessor(&proto, "bodyUsed", Some(get), None, ctx)?;
-    set_method(&proto, ctx, state, "text", 0, |this, _args, _state, ctx| {
-        let body = match try_consume_this(this)? {
+    // M253: `body` stream over buffered bytes (null if none).
+    let get = native_fn(ctx, "get body", 0, state, |this, _args, state, ctx| {
+        let Some(obj) = this.as_object() else {
+            return Err(type_error("method called on a non-Request object"));
+        };
+        let Some(data) = obj.downcast_ref::<RequestData>() else {
+            return Err(type_error("method called on a non-Request object"));
+        };
+        crate::streams_bindings::body_stream(&data.body, &data.body_stream, ctx, state)
+    });
+    define_accessor(&proto, "body", Some(get), None, ctx)?;
+    set_method(&proto, ctx, state, "text", 0, |this, _args, state, ctx| {
+        let body = match try_consume_this(this, ctx, state)? {
             Ok(body) => body,
             Err(msg) => return reject_type_error(ctx, &msg),
         };
         let text = String::from_utf8_lossy(&body).into_owned();
         promise_resolve(ctx, js_str(&text))
     });
-    set_method(&proto, ctx, state, "json", 0, |this, _args, _state, ctx| {
+    set_method(&proto, ctx, state, "json", 0, |this, _args, state, ctx| {
         // Consume FIRST (same order as `Response.json()`):
         // invalid JSON rejects with the `SyntaxError` from
         // `JSON.parse` AND leaves `bodyUsed` true.
-        let body = match try_consume_this(this)? {
+        let body = match try_consume_this(this, ctx, state)? {
             Ok(body) => body,
             Err(msg) => return reject_type_error(ctx, &msg),
         };
@@ -652,7 +667,13 @@ pub(crate) fn build_request_proto(
             let type_ = get_from_list(&data.headers, "content-type")
                 .map(|v| crate::blob_bindings::sanitize_blob_type(&v))
                 .unwrap_or_default();
-            let body = match try_consume_body(&data.body, &data.used, "Request") {
+            let (disturbed, locked) =
+                crate::streams_bindings::body_stream_state(&data.body_stream, ctx, state);
+            let body = match if disturbed || locked {
+                Err("Request body already used".to_string())
+            } else {
+                try_consume_body(&data.body, &data.used, "Request")
+            } {
                 Ok(body) => body,
                 Err(msg) => return reject_type_error(ctx, &msg),
             };
@@ -674,8 +695,8 @@ pub(crate) fn build_request_proto(
         state,
         "arrayBuffer",
         0,
-        |this, _args, _state, ctx| {
-            let body = match try_consume_this(this)? {
+        |this, _args, state, ctx| {
+            let body = match try_consume_this(this, ctx, state)? {
                 Ok(body) => body,
                 Err(msg) => return reject_type_error(ctx, &msg),
             };
@@ -696,7 +717,9 @@ pub(crate) fn build_request_proto(
         let Some(data) = obj.downcast_ref::<RequestData>() else {
             return Err(type_error("method called on a non-Request object"));
         };
-        if data.used.get() {
+        let (disturbed, locked) =
+            crate::streams_bindings::body_stream_state(&data.body_stream, ctx, state);
+        if data.used.get() || disturbed || locked {
             return Err(type_error("Request body already used"));
         }
         let signal_obj = get_from_refs(
@@ -720,6 +743,7 @@ pub(crate) fn build_request_proto(
             headers: data.headers.clone(),
             body: data.body.clone(),
             used: Cell::new(false),
+            body_stream: Cell::new(0),
             mode: data.mode.clone(),
             credentials: data.credentials.clone(),
             cache: data.cache.clone(),
@@ -746,13 +770,22 @@ pub(crate) fn build_request_proto(
 /// outer `Result` is a non-Request `this`; the inner
 /// `Result` is the consume outcome (a used body is a
 /// `TypeError` message, rejected by the caller).
-fn try_consume_this(this: &BoaValue) -> Result<Result<Vec<u8>, String>, BoaError> {
+fn try_consume_this(
+    this: &BoaValue,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<Result<Vec<u8>, String>, BoaError> {
     let Some(obj) = this.as_object() else {
         return Err(type_error("method called on a non-Request object"));
     };
     let Some(data) = obj.downcast_ref::<RequestData>() else {
         return Err(type_error("method called on a non-Request object"));
     };
+    let (disturbed, locked) =
+        crate::streams_bindings::body_stream_state(&data.body_stream, ctx, state);
+    if disturbed || locked {
+        return Ok(Err("Request body already used".to_string()));
+    }
     Ok(try_consume_body(&data.body, &data.used, "Request"))
 }
 

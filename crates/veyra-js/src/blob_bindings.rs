@@ -17,8 +17,8 @@
 //!
 //! `type` is lowercased and sanitized (non-ASCII / controls
 //! stripped); anything else in `options` is ignored
-//! (documented). `stream()` is NOT installed (no
-//! `ReadableStream` in Veyra) — honest absence, not a stub.
+//! (documented). `stream()` (M253) wraps the shared bytes in
+//! a ReadableStream (64 KiB chunks).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -294,6 +294,11 @@ fn build_blob_proto(
             ctx,
             _state,
         )?))
+    });
+
+    set_method(&proto, ctx, state, "stream", 0, |this, _args, state, ctx| {
+        let blob = this_blob(this)?;
+        crate::streams_bindings::make_bytes_stream(&blob.bytes, ctx, state)
     });
 
     set_method(&proto, ctx, state, "text", 0, |this, _args, state, ctx| {

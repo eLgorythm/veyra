@@ -1174,6 +1174,7 @@ pub(crate) fn install_worker_globals(
     // (`[Exposed=*]`) — the same constructors as the page
     // realm (reuse, not a second implementation).
     crate::text_encoding_bindings::install_text_encoding(ctx, state)?;
+    crate::streams_bindings::install_streams_lazy(ctx, state)?;
 
     // M172: `Headers` in the worker scope (the M166
     // follow-up that belongs with item 16) — the same

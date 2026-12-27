@@ -29,10 +29,18 @@ use crate::runtime::HostState;
 pub(crate) fn extract_request_body(
     value: &BoaValue,
     ctx: &mut Context,
-    _state: &Rc<RefCell<HostState>>,
+    state: &Rc<RefCell<HostState>>,
 ) -> Result<Option<(Vec<u8>, Option<String>)>, BoaError> {
     if value.is_undefined() || value.is_null() {
         return Ok(None);
+    }
+    // M253: a ReadableStream body is rejected explicitly —
+    // no upload streaming, `duplex` not claimed, and never
+    // silently stringified.
+    if crate::streams_bindings::is_readable_stream(value, ctx, state) {
+        return Err(type_error(
+            "ReadableStream body is not supported (no upload streaming)",
+        ));
     }
     if value.is_string() {
         return Ok(Some((
