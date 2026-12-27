@@ -17011,6 +17011,10 @@ pub(crate) fn install_globals(
     // CanvasPattern interface objects).
     crate::canvas_bindings::install_canvas_globals(&global, ctx, state)?;
 
+    // M257: media globals (TimeRanges/track lists/TextTrack/
+    // VTTCue/RemotePlayback/MediaError interface objects).
+    crate::media_bindings::install_media_globals(&global, ctx, state)?;
+
     // M235: event constructor batch (UIEvent/Pointer/Wheel/
     // Focus/Drag/Clipboard/Composition/HashChange/PopState/
     // Storage/Close/Animation/Transition/BeforeUnload/

@@ -855,6 +855,39 @@ pub(crate) struct MediaState {
     pub volume: f64,
     pub playback_rate: f64,
     pub default_playback_rate: f64,
+    /// M257: `muted` IDL state. `None` until first write —
+    /// the getter then reads the `muted` content attribute
+    /// (which is `defaultMuted`, the initial value).
+    pub muted: Option<bool>,
+    /// M257: `sinkId` — always "" (no output-device routing;
+    /// `setSinkId` rejects honestly, so it never changes).
+    pub sink_id: String,
+    /// M257: text tracks created via `addTextTrack` (the
+    /// only tracks that can exist — no decoder, no <track>
+    /// loading; recorded remainder).
+    pub text_tracks: Vec<TextTrackState>,
+    /// M257: monotonic id source for text tracks.
+    pub next_track_id: u64,
+}
+
+/// One `addTextTrack`-created text track (M257).
+#[derive(Debug, Clone)]
+pub(crate) struct TextTrackState {
+    pub id: u64,
+    pub kind: String,
+    pub label: String,
+    pub language: String,
+    pub mode: String,
+    pub cues: Vec<TextCueState>,
+}
+
+/// One cue on a text track (M257, VTTCue subset).
+#[derive(Debug, Clone)]
+pub(crate) struct TextCueState {
+    pub id: String,
+    pub start_time: f64,
+    pub end_time: f64,
+    pub text: String,
 }
 
 impl Default for MediaState {
@@ -863,6 +896,10 @@ impl Default for MediaState {
             volume: 1.0,
             playback_rate: 1.0,
             default_playback_rate: 1.0,
+            muted: None,
+            sink_id: String::new(),
+            text_tracks: Vec::new(),
+            next_track_id: 1,
         }
     }
 }
