@@ -57,7 +57,8 @@ use boa_gc::{custom_trace, Finalize, Trace};
 use veyra_dom::Node;
 
 use crate::bindings::{
-    arg_string, call_listener_callback, define_accessor, deferred_promise, delete_from_refs,
+    arg_string, call_listener_callback, call_stored_callback_thrown, define_accessor, define_data,
+    deferred_promise, delete_from_refs,
     get_from_refs, js_bool, js_str, native_fn, next_ref_id, parse_listener_options,
     promise_resolve, reject_deferred, reject_dom_exception, resolve_deferred, resolve_url_input,
     set_method, set_to_string_tag, store_in_refs, this_event_state, this_is_constructed,
@@ -66,7 +67,7 @@ use crate::bindings::{
 use crate::message_channel_bindings::PortListeners;
 use crate::runtime::{
     boa_error_to_js, ConsoleEntry, ConsoleLevel, HostState, JsError, ListenerEntry, LockRequest,
-    PerfEntry,
+    PerfEntry, PerfObserverState,
 };
 use crate::storage::{origin_of, StorageKind, MAX_STORAGE_BYTES_PER_ORIGIN};
 use crate::CredentialsMode;
@@ -2644,7 +2645,16 @@ fn perf_entry_object(
     state: &Rc<RefCell<HostState>>,
     entry: &PerfEntry,
 ) -> JsObject {
-    let obj = ObjectInitializer::new(ctx).build();
+    ensure_perf_protos(ctx, state);
+    let proto_key = match entry.entry_type {
+        "mark" => "__perf_mark_proto",
+        "measure" => "__perf_measure_proto",
+        _ => "__perf_nav_proto",
+    };
+    let proto = get_from_refs(state, proto_key, ctx)
+        .and_then(|v| v.as_object())
+        .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
+    let obj = JsObject::from_proto_and_data(Some(proto), ());
     set_to_string_tag(
         &obj,
         match entry.entry_type {
@@ -2690,13 +2700,454 @@ fn navigation_entry(state: &Rc<RefCell<HostState>>) -> PerfEntry {
         .document_url
         .clone()
         .unwrap_or_else(|| "about:blank".to_string());
+    // M259: duration freezes at first synthesis (no
+    // loadEventEnd signal in state); it no longer grows
+    // with every read. Labelled approximation.
+    let duration = {
+        let mut borrowed = state.borrow_mut();
+        match borrowed.perf_nav_duration {
+            Some(d) => d,
+            None => {
+                let d = {
+                    let shared = borrowed.shared.borrow();
+                    (borrowed.now - shared.time_origin).as_secs_f64() * 1000.0
+                };
+                borrowed.perf_nav_duration = Some(d);
+                d
+            }
+        }
+    };
     PerfEntry {
         name,
         entry_type: "navigation",
         start_time: 0.0,
-        duration: perf_now(state),
+        duration,
         detail_ref: None,
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// PerformanceObserver (M259 Tier 1)
+// ---------------------------------------------------------------------------
+
+/// Entry types this engine actually produces. Honest list:
+/// no resource/paint/longtask source exists yet.
+const PERF_SUPPORTED: [&str; 3] = ["mark", "measure", "navigation"];
+
+pub(crate) struct PerfObserverData {
+    pub id: u64,
+}
+unsafe impl Trace for PerfObserverData {
+    custom_trace!(this, _mark, {});
+}
+impl Finalize for PerfObserverData {}
+impl JsData for PerfObserverData {}
+
+pub(crate) struct PerfEntryListData {
+    pub entries: Vec<PerfEntry>,
+}
+unsafe impl Trace for PerfEntryListData {
+    custom_trace!(this, _mark, {});
+}
+impl Finalize for PerfEntryListData {}
+impl JsData for PerfEntryListData {}
+
+fn perf_proto(state: &Rc<RefCell<HostState>>, key: &str, ctx: &mut Context) -> Option<JsObject> {
+    get_from_refs(state, key, ctx).and_then(|v| v.as_object())
+}
+
+fn ensure_perf_protos(ctx: &mut Context, state: &Rc<RefCell<HostState>>) {
+    if perf_proto(state, "__perf_entry_proto", ctx).is_some() {
+        return;
+    }
+    let object_proto = ctx.intrinsics().constructors().object().prototype();
+    let entry_proto = JsObject::from_proto_and_data(Some(object_proto), ());
+    set_to_string_tag(&entry_proto, "PerformanceEntry", ctx);
+    store_in_refs(state, "__perf_entry_proto", BoaValue::from(entry_proto.clone()), ctx);
+    for (key, name) in [
+        ("__perf_mark_proto", "PerformanceMark"),
+        ("__perf_measure_proto", "PerformanceMeasure"),
+        ("__perf_nav_proto", "PerformanceNavigationTiming"),
+        ("__perf_resource_proto", "PerformanceResourceTiming"),
+    ] {
+        let proto = JsObject::from_proto_and_data(Some(entry_proto.clone()), ());
+        set_to_string_tag(&proto, name, ctx);
+        store_in_refs(state, key, BoaValue::from(proto), ctx);
+    }
+    // PerformanceObserverEntryList
+    let list_proto = JsObject::from_proto_and_data(
+        Some(ctx.intrinsics().constructors().object().prototype()),
+        (),
+    );
+    set_to_string_tag(&list_proto, "PerformanceObserverEntryList", ctx);
+    for name in ["getEntries", "getEntriesByType", "getEntriesByName"] {
+        set_method(&list_proto, ctx, state, name, 0, move |this, args, state, ctx| {
+            let entries = this_perf_entry_list(this)?;
+            let wanted = match args.first() {
+                Some(v) if !v.is_undefined() => Some(v.to_string(ctx)?.to_std_string_lossy()),
+                _ => None,
+            };
+            let wanted_type = match args.get(1) {
+                Some(v) if !v.is_undefined() => Some(v.to_string(ctx)?.to_std_string_lossy()),
+                _ => None,
+            };
+            let values: Vec<BoaValue> = entries
+                .iter()
+                .filter(|e| match name {
+                    "getEntriesByType" => wanted.as_deref() == Some(e.entry_type),
+                    "getEntriesByName" => {
+                        wanted.as_deref() == Some(e.name.as_str())
+                            && wanted_type.as_deref().is_none_or(|t| e.entry_type == t)
+                    }
+                    _ => true,
+                })
+                .map(|e| BoaValue::from(perf_entry_object(ctx, state, e)))
+                .collect();
+            Ok(BoaValue::from(JsArray::from_iter(values, ctx)))
+        });
+    }
+    store_in_refs(state, "__perf_entry_list_proto", BoaValue::from(list_proto), ctx);
+    // PerformanceObserver
+    let observer_proto = JsObject::from_proto_and_data(
+        Some(ctx.intrinsics().constructors().object().prototype()),
+        (),
+    );
+    set_to_string_tag(&observer_proto, "PerformanceObserver", ctx);
+    set_method(&observer_proto, ctx, state, "observe", 1, |this, args, state, ctx| {
+        let id = this_perf_observer(this)?;
+        perf_observe(id, args, state, ctx)
+    });
+    set_method(&observer_proto, ctx, state, "disconnect", 0, |this, _args, state, _ctx| {
+        let id = this_perf_observer(this)?;
+        if let Some(o) = state.borrow_mut().perf_observers.iter_mut().find(|o| o.id == id) {
+            o.types.clear();
+            o.queue.clear();
+        }
+        Ok(BoaValue::undefined())
+    });
+    set_method(&observer_proto, ctx, state, "takeRecords", 0, |this, _args, state, ctx| {
+        let id = this_perf_observer(this)?;
+        let drained: Vec<PerfEntry> = match state
+            .borrow_mut()
+            .perf_observers
+            .iter_mut()
+            .find(|o| o.id == id)
+        {
+            Some(o) => std::mem::take(&mut o.queue),
+            None => Vec::new(),
+        };
+        let values: Vec<BoaValue> = drained
+            .iter()
+            .map(|e| BoaValue::from(perf_entry_object(ctx, state, e)))
+            .collect();
+        Ok(BoaValue::from(JsArray::from_iter(values, ctx)))
+    });
+    store_in_refs(state, "__perf_observer_proto", BoaValue::from(observer_proto), ctx);
+}
+
+fn this_perf_observer(this: &BoaValue) -> Result<u64, boa_engine::JsError> {
+    this.as_object()
+        .and_then(|o| o.downcast_ref::<PerfObserverData>().map(|d| d.id))
+        .ok_or_else(|| type_error("Illegal invocation"))
+}
+
+fn this_perf_entry_list(this: &BoaValue) -> Result<Vec<PerfEntry>, boa_engine::JsError> {
+    this.as_object()
+        .and_then(|o| {
+            o.downcast_ref::<PerfEntryListData>()
+                .map(|d| d.entries.clone())
+        })
+        .ok_or_else(|| type_error("Illegal invocation"))
+}
+
+fn schedule_perf_delivery(ctx: &mut Context, state: &Rc<RefCell<HostState>>, id: u64) {
+    let should = {
+        let mut borrowed = state.borrow_mut();
+        match borrowed.perf_observers.iter_mut().find(|o| o.id == id) {
+            Some(o) if !o.scheduled && !o.queue.is_empty() => {
+                o.scheduled = true;
+                true
+            }
+            _ => false,
+        }
+    };
+    if !should {
+        return;
+    }
+    let state2 = state.clone();
+    let realm = ctx.realm().clone();
+    ctx.enqueue_job(
+        boa_engine::job::GenericJob::new(
+            move |ctx: &mut Context| {
+                deliver_perf_entries(ctx, &state2, id);
+                state2.borrow_mut().host_jobs_run += 1;
+                Ok(BoaValue::undefined())
+            },
+            realm,
+        )
+        .into(),
+    );
+}
+
+fn deliver_perf_entries(ctx: &mut Context, state: &Rc<RefCell<HostState>>, id: u64) {
+    let taken = {
+        let mut borrowed = state.borrow_mut();
+        match borrowed.perf_observers.iter_mut().find(|o| o.id == id) {
+            Some(o) => {
+                o.scheduled = false;
+                if o.queue.is_empty() {
+                    None
+                } else {
+                    Some((std::mem::take(&mut o.queue), o.callback_ref))
+                }
+            }
+            None => None,
+        }
+    };
+    let Some((entries, callback_ref)) = taken else { return };
+    ensure_perf_protos(ctx, state);
+    let list_proto = perf_proto(state, "__perf_entry_list_proto", ctx)
+        .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
+    let list = ObjectInitializer::with_native_data_and_proto(
+        PerfEntryListData { entries },
+        list_proto,
+        ctx,
+    )
+    .build();
+    let observer = get_from_refs(state, &format!("__perf_observer_{id}"), ctx)
+        .unwrap_or_else(BoaValue::undefined);
+    if let Err((err, thrown)) = call_stored_callback_thrown(
+        ctx,
+        state,
+        callback_ref,
+        &observer,
+        &[BoaValue::from(list), observer.clone()],
+    ) {
+        crate::events::record_and_report_callback_error(ctx, state, err, thrown);
+    }
+}
+
+/// Queue a freshly created mark/measure to observing
+/// PerformanceObservers; delivery is a microtask, never
+/// synchronous from mark()/measure().
+fn queue_perf_entry(ctx: &mut Context, state: &Rc<RefCell<HostState>>, entry: &PerfEntry) {
+    let ids: Vec<u64> = {
+        let mut borrowed = state.borrow_mut();
+        let mut ids = Vec::new();
+        for o in borrowed.perf_observers.iter_mut() {
+            if o.types.contains(&entry.entry_type) {
+                o.queue.push(entry.clone());
+                ids.push(o.id);
+            }
+        }
+        ids
+    };
+    for id in ids {
+        schedule_perf_delivery(ctx, state, id);
+    }
+}
+
+fn perf_observe(
+    id: u64,
+    args: &[BoaValue],
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+) -> Result<BoaValue, boa_engine::JsError> {
+    let Some(opts) = args.first().and_then(|v| v.as_object()) else {
+        return Err(type_error(
+            "Failed to execute 'observe' on 'PerformanceObserver': 1 argument required.",
+        ));
+    };
+    let mut get = |key: &str| opts.get(js_string!(key), ctx).ok().filter(|v| !v.is_undefined());
+    let entry_types = get("entryTypes");
+    let single_type = get("type");
+    let buffered = get("buffered").map(|v| v.to_boolean()).unwrap_or(false);
+    let mut types: Vec<&'static str> = Vec::new();
+    if let Some(list) = entry_types {
+        if single_type.is_some() || get("buffered").is_some() {
+            return Err(type_error(
+                "Failed to execute 'observe' on 'PerformanceObserver': entryTypes cannot be combined with type or buffered.",
+            ));
+        }
+        let Some(arr) = list.as_object() else {
+            return Err(type_error(
+                "Failed to execute 'observe' on 'PerformanceObserver': entryTypes must be a sequence.",
+            ));
+        };
+        let len = arr
+            .get(js_string!("length"), ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0) as usize;
+        if len == 0 {
+            return Err(type_error(
+                "Failed to execute 'observe' on 'PerformanceObserver': entryTypes must not be empty.",
+            ));
+        }
+        for i in 0..len {
+            let v = arr.get(i as u32, ctx).unwrap_or_else(|_| BoaValue::undefined());
+            let name = v.to_string(ctx)?.to_std_string_lossy();
+            match PERF_SUPPORTED.iter().find(|t| **t == name) {
+                Some(t) => {
+                    if !types.contains(t) {
+                        types.push(t);
+                    }
+                }
+                None => {
+                    return Err(type_error(format!(
+                        "Failed to execute 'observe' on 'PerformanceObserver': unsupported entry type '{name}'."
+                    )))
+                }
+            }
+        }
+    } else if let Some(t) = single_type {
+        let name = t.to_string(ctx)?.to_std_string_lossy();
+        match PERF_SUPPORTED.iter().find(|x| **x == name) {
+            Some(x) => types.push(x),
+            None => {
+                return Err(type_error(format!(
+                    "Failed to execute 'observe' on 'PerformanceObserver': unsupported entry type '{name}'."
+                )))
+            }
+        }
+    } else {
+        return Err(type_error(
+            "Failed to execute 'observe' on 'PerformanceObserver': either entryTypes or type must be specified.",
+        ));
+    }
+    {
+        let mut borrowed = state.borrow_mut();
+        if let Some(o) = borrowed.perf_observers.iter_mut().find(|o| o.id == id) {
+            for t in &types {
+                if !o.types.contains(t) {
+                    o.types.push(t);
+                }
+            }
+        }
+    }
+    if buffered {
+        let mut existing: Vec<PerfEntry> = Vec::new();
+        if types.contains(&"navigation") {
+            existing.push(navigation_entry(state));
+        }
+        existing.extend(
+            state
+                .borrow()
+                .perf_entries
+                .iter()
+                .filter(|e| types.contains(&e.entry_type))
+                .cloned(),
+        );
+        existing.sort_by(|a, b| a.start_time.partial_cmp(&b.start_time).unwrap());
+        if !existing.is_empty() {
+            let mut borrowed = state.borrow_mut();
+            if let Some(o) = borrowed.perf_observers.iter_mut().find(|o| o.id == id) {
+                o.queue.extend(existing);
+            }
+            drop(borrowed);
+            schedule_perf_delivery(ctx, state, id);
+        }
+    }
+    Ok(BoaValue::undefined())
+}
+
+/// Install PerformanceObserver + entry interfaces (M259).
+pub(crate) fn install_perf_observer(
+    global: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    ensure_perf_protos(ctx, state);
+    // Illegal-constructor entry interfaces.
+    for (name, key) in [
+        ("PerformanceEntry", "__perf_entry_proto"),
+        ("PerformanceMark", "__perf_mark_proto"),
+        ("PerformanceMeasure", "__perf_measure_proto"),
+        ("PerformanceNavigationTiming", "__perf_nav_proto"),
+        ("PerformanceResourceTiming", "__perf_resource_proto"),
+        ("PerformanceObserverEntryList", "__perf_entry_list_proto"),
+    ] {
+        let proto = perf_proto(state, key, ctx)
+            .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
+        let ctor = crate::interface_registry::build_illegal_constructor(ctx, state, name, &proto)?;
+        crate::interface_registry::define_interface_global(ctx, name, BoaValue::from(ctor))?;
+    }
+    // PerformanceObserver(callback)
+    let proto = perf_proto(state, "__perf_observer_proto", ctx)
+        .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
+    let native = crate::bindings::make_native(state, |this, args, state, ctx| {
+        if !this_is_constructed(this) {
+            return Err(type_error(
+                "Failed to construct 'PerformanceObserver': Please use the 'new' operator.",
+            ));
+        }
+        let Some(cb) = args.first().filter(|v| v.as_object().is_some_and(|o| o.is_callable())) else {
+            return Err(type_error(
+                "Failed to construct 'PerformanceObserver': callback must be a function.",
+            ));
+        };
+        let callback_ref = next_ref_id(state);
+        store_in_refs(state, &format!("__cb_{callback_ref}"), cb.clone(), ctx);
+        let id = next_ref_id(state);
+        state.borrow_mut().perf_observers.push(PerfObserverState {
+            id,
+            callback_ref,
+            types: Vec::new(),
+            queue: Vec::new(),
+            scheduled: false,
+        });
+        ensure_perf_protos(ctx, state);
+        let proto = perf_proto(state, "__perf_observer_proto", ctx)
+            .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
+        let obj = ObjectInitializer::with_native_data_and_proto(
+            PerfObserverData { id },
+            proto,
+            ctx,
+        )
+        .build();
+        store_in_refs(state, &format!("__perf_observer_{id}"), BoaValue::from(obj.clone()), ctx);
+        Ok(BoaValue::from(obj))
+    });
+    let ctor = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), native)
+        .name("PerformanceObserver")
+        .length(1)
+        .constructor(true)
+        .build();
+    if let Some(ctor_obj) = BoaValue::from(ctor.clone()).as_object() {
+        crate::interface_registry::wire_interface(ctx, "PerformanceObserver", &proto, &ctor_obj)?;
+        let supported: Vec<BoaValue> = PERF_SUPPORTED.iter().map(|t| js_str(t)).collect();
+        let arr = JsArray::from_iter(supported, ctx);
+        let _ = arr.set(js_string!("length"), BoaValue::from(3.0), false, ctx);
+        // Freeze: supportedEntryTypes is a frozen array.
+        let freeze = ctx
+            .global_object()
+            .get(js_string!("Object"), ctx)
+            .ok()
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get(js_string!("freeze"), ctx).ok())
+            .and_then(|v| v.as_object())
+            .and_then(JsFunction::from_object);
+        if let Some(freeze) = freeze {
+            let _ = freeze.call(&BoaValue::undefined(), &[BoaValue::from(arr.clone())], ctx);
+        }
+        define_data(
+            &ctor_obj,
+            "supportedEntryTypes",
+            BoaValue::from(arr),
+            false,
+            true,
+            true,
+            ctx,
+        )?;
+    }
+    crate::interface_registry::define_interface_global(
+        ctx,
+        "PerformanceObserver",
+        BoaValue::from(ctor),
+    )?;
+    let _ = global;
+    Ok(())
 }
 
 fn augment_performance(
@@ -2740,6 +3191,7 @@ fn augment_performance(
             detail_ref,
         };
         state.borrow_mut().perf_entries.push(entry.clone());
+        queue_perf_entry(ctx, state, &entry);
         Ok(BoaValue::from(perf_entry_object(ctx, state, &entry)))
     });
     set_method(performance, ctx, state, "measure", 1, |_this, args, state, ctx| {
@@ -2860,6 +3312,7 @@ fn augment_performance(
             detail_ref,
         };
         state.borrow_mut().perf_entries.push(entry.clone());
+        queue_perf_entry(ctx, state, &entry);
         Ok(BoaValue::from(perf_entry_object(ctx, state, &entry)))
     });
     set_method(performance, ctx, state, "getEntries", 0, |_this, _args, state, ctx| {
@@ -3509,6 +3962,7 @@ pub(crate) fn install_navigator_window(
     state: &Rc<RefCell<HostState>>,
 ) -> Result<(), JsError> {
     install_geolocation_interfaces(ctx, state)?;
+    install_perf_observer(global, ctx, state)?;
     // navigator + performance augmentation.
     if let Some(nav) = global
         .get(js_string!("navigator"), ctx)

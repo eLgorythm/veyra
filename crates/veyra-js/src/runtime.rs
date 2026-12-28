@@ -2637,6 +2637,13 @@ pub(crate) struct HostState {
     /// synthesized on read).
     #[cfg(feature = "js")]
     pub perf_entries: Vec<PerfEntry>,
+    /// M259: live PerformanceObservers in this realm.
+    #[cfg(feature = "js")]
+    pub perf_observers: Vec<PerfObserverState>,
+    /// M259: frozen navigation-entry duration (first read);
+    /// no loadEventEnd signal exists in state yet.
+    #[cfg(feature = "js")]
+    pub perf_nav_duration: Option<f64>,
     /// M234: Web Locks state for this realm (held + queue).
     #[cfg(feature = "js")]
     pub locks: std::collections::HashMap<String, LockEntry>,
@@ -2675,6 +2682,16 @@ pub(crate) struct PerfEntry {
     pub duration: f64,
     /// `__cb_<id>` refs key holding the `detail` value.
     pub detail_ref: Option<u64>,
+}
+
+/// M259: one live `PerformanceObserver` in this realm.
+#[cfg(feature = "js")]
+pub(crate) struct PerfObserverState {
+    pub id: u64,
+    pub callback_ref: u64,
+    pub types: Vec<&'static str>,
+    pub queue: Vec<PerfEntry>,
+    pub scheduled: bool,
 }
 
 /// M234: Web Locks per-name state (one realm; cross-tab
@@ -2800,6 +2817,10 @@ impl HostState {
             next_idle_id: 1,
             #[cfg(feature = "js")]
             perf_entries: Vec::new(),
+            #[cfg(feature = "js")]
+            perf_observers: Vec::new(),
+            #[cfg(feature = "js")]
+            perf_nav_duration: None,
             #[cfg(feature = "js")]
             locks: std::collections::HashMap::new(),
             #[cfg(feature = "js")]

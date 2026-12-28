@@ -183,6 +183,14 @@ pub(crate) const INTERFACES: &[InterfaceDef] = &[
     illegal("AnimationTimeline", Some("EventTarget")),
     illegal("DocumentTimeline", Some("AnimationTimeline")),
     constructible("AnimationPlaybackEvent", Some("Event")),
+    // M259 PerformanceObserver interfaces.
+    constructible("PerformanceObserver", None),
+    illegal("PerformanceObserverEntryList", None),
+    illegal("PerformanceEntry", None),
+    illegal("PerformanceMark", Some("PerformanceEntry")),
+    illegal("PerformanceMeasure", Some("PerformanceEntry")),
+    illegal("PerformanceNavigationTiming", Some("PerformanceEntry")),
+    illegal("PerformanceResourceTiming", Some("PerformanceEntry")),
 ];
 
 pub(crate) fn interface_def(name: &str) -> Option<&'static InterfaceDef> {
