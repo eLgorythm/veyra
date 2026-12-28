@@ -1244,21 +1244,28 @@ pub(crate) fn init_number(obj: &JsObject, name: &str, ctx: &mut Context, default
 /// generation bump alone restyles synchronously on the
 /// next style read, which is all :valid needs.
 pub(crate) fn bump_style_generation(state: &Rc<RefCell<HostState>>) {
+    // M260: style generation only — a control-state write
+    // restyles on the next style read but never forces the
+    // layout hook's full restyle+layout flush.
     let shared = state.borrow().shared.clone();
     let shared = shared.borrow();
     shared
-        .mutation_generation
-        .set(shared.mutation_generation.get().wrapping_add(1));
+        .style_generation
+        .set(shared.style_generation.get().wrapping_add(1));
 }
 
 pub(crate) fn mark_mutated(state: &Rc<RefCell<HostState>>) {
     let shared = state.borrow().shared.clone();
     let mut shared = shared.borrow_mut();
     shared.mutated = true;
-    // M232: forced-reflow generation (layout/style hooks).
+    // M232: forced-reflow generation (layout hook); M260:
+    // a DOM mutation also moves the style generation.
     shared
         .mutation_generation
         .set(shared.mutation_generation.get().wrapping_add(1));
+    shared
+        .style_generation
+        .set(shared.style_generation.get().wrapping_add(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -6657,6 +6664,12 @@ fn build_element_proto(
         let name = arg_string(args, 0, ctx)?;
         let value = arg_string(args, 1, ctx)?;
         let old_value = node.borrow().get_attribute(&name).map(|v| v.to_string());
+        // M260: an unchanged value raises nothing — no
+        // generation bump, no mutation record (spec), no
+        // forced reflow on the next geometry read.
+        if old_value.as_deref() == Some(value.as_str()) {
+            return Ok(BoaValue::undefined());
+        }
         node.borrow_mut().set_attribute(&name, &value);
         // M202: a setAttribute('style') write is attribute
         // provenance for CSP style-src-attr (not CSSOM).

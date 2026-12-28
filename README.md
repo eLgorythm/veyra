@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M259 (2026-12-28).**
+> **Development status: work in progress, milestone M260 (2026-12-28).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -224,6 +224,7 @@ raw protocol checks, and the JS compatibility suite.
 | M257 | 2026-12-28 | Media batch: TimeRanges buffered/seekable/played, track lists + addTextTrack/VTTCue, reflection fixes; no decoder, play() rejects honest |
 | M258 | 2026-12-28 | Web Animations API Tier 1: element.animate, KeyframeEffect timing/easing, getAnimations, animated values in computed style/layout/paint |
 | M259 | 2026-12-28 | PerformanceObserver Tier 1: observe/disconnect/takeRecords, supportedEntryTypes mark/measure/navigation honest, buffered delivery, PerformanceEntry interface chain |
+| M260 | 2026-12-28 | Flush hemat: split style/layout generations, same-value setAttribute no-op, layout flush reuses style cache, cache-before-fingerprint; thrash same-value 5420->25ms |
 
 ## Project Structure
 
