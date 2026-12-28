@@ -56,6 +56,8 @@ parse, style, layout, paint, composite — with each stage in its own crate
 and the public facade (`veyra-engine-api`) as the only API embedders program
 against.
 
+![Veyra architecture](docs/assets/veyra-architecture.svg)
+
 ```mermaid
 flowchart LR
     A[Parse<br/>HTML tokenizer + tree builder] --> B[Style<br/>CSS cascade + computed style]
