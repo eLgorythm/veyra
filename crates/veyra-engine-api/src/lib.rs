@@ -59,7 +59,7 @@ pub use veyra_paint::{encode_png, TinySkiaRasterizer};
 pub use veyra_js::{
     collect_scripts, collect_scripts_with_sources, count_skipped_scripts, run_scripts,
     BoaRuntime, CallArgument, ConsoleEntry, ConsoleLevel, CredentialsMode, FetchHook, FetchResult,
-    HitTestHook, HistoryAction, IdbHook, IdbMaps, IdbOrigin, IdbValue, ImageHook, ImageState,
+    CacheHook, CacheMaps, HitTestHook, HistoryAction, IdbHook, IdbMaps, IdbOrigin, IdbValue, ImageHook, ImageState,
     JsError, JsObjectId, JsRuntime, JsValue, KeyEventKind, LayoutHook, ModuleFetchHook,
     MouseEventInit, ObjectProperty, ReadyState, SerializedValue, ScriptEntry, ScriptKind, ScriptRunOutcome,
     ScrollHook, SelectedFile, SkippedCounts, StorageHook, StorageKind, StorageMaps, StyleHook, TouchEventInit,
@@ -1478,6 +1478,8 @@ pub struct Engine {
     /// tab close and dies on context dispose / `clear_data`.
     /// In-memory only (same as cookies and the HTTP cache).
     idb_maps: Rc<RefCell<IdbMaps>>,
+    /// M261: Cache Storage partitions (context + origin).
+    cache_maps: Rc<RefCell<CacheMaps>>,
     /// History state per tab (M57): tab id → one entry per
     /// history entry (`None` = no state, reads as `null`).
     /// Owned by the `Engine` (NOT a `HistoryEntry` field —
@@ -2058,6 +2060,7 @@ impl Engine {
             clipboard_stores: HashMap::new(),
             storage_maps: Rc::new(RefCell::new(StorageMaps::new())),
             idb_maps: Rc::new(RefCell::new(IdbMaps::new())),
+            cache_maps: Rc::new(RefCell::new(CacheMaps::new())),
             history_states: HashMap::new(),
             history_states_dropped: HashMap::new(),
             loaded_resources: Vec::new(),
@@ -2688,6 +2691,7 @@ impl Engine {
         self.storage_maps.borrow_mut().drop_context(id);
         // M51: the context's IndexedDB databases die with it.
         self.idb_maps.borrow_mut().drop_context(id);
+        self.cache_maps.borrow_mut().drop_context(id);
         // M203 A200-M4: the context's clipboard (text +
         // grants) and decoded images die with it too —
         // both used to outlive dispose.
@@ -4366,6 +4370,7 @@ impl Engine {
     // moves `storage_ctx_id` into its closure, so
     // the idb hook must take its own clone first.
     let idb_ctx_id = storage_ctx_id.clone();
+    let cache_ctx_id = storage_ctx_id.clone();
     let storage_hook: StorageHook = Rc::new(move |kind, origin| {
         let mut maps = storage_maps.borrow_mut();
         match kind {
@@ -4388,6 +4393,12 @@ impl Engine {
         origin: origin.to_string(),
     });
     runtime.set_idb_hook(idb_hook);
+    // M261: Cache Storage hook, same partition shape.
+    let cache_maps = self.cache_maps.clone();
+    let cache_hook: CacheHook = Rc::new(move |origin| {
+        cache_maps.borrow_mut().storage(&cache_ctx_id, origin)
+    });
+    runtime.set_cache_hook(cache_hook);
     // M37: the `elementFromPoint()` / `elementsFromPoint()`
     // hit-test hook, backed by the geometry map (the
     // M35 map — hit-testing reuses the border boxes

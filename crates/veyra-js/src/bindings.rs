@@ -9535,7 +9535,7 @@ enum ResponseTainting {
 /// fetch responses + `error()` / `redirect()`, `Response` for
 /// constructed ones. The `headers` property is a NEW
 /// `Headers` object from the list on every call.
-fn build_response_object(
+pub(crate) fn build_response_object(
     body: Option<Vec<u8>>,
     status: u16,
     status_text: Option<&str>,
@@ -16364,6 +16364,8 @@ pub(crate) fn install_globals(
     crate::ws_bindings::install_web_socket(ctx, state)?;
     // `EventSource` (M254): lazy accessor, thread in veyra-net.
     crate::eventsource_bindings::install_event_source_lazy(ctx, state)?;
+    // M261: Cache Storage Tier 1 (window only).
+    crate::cache_bindings::install_caches(ctx, state)?;
 
     // `Worker` (M120): Tier 1 dedicated workers — the
     // constructor queues a deferred create action for the

@@ -158,6 +158,10 @@ mod ws_bindings;
 /// the connection thread lives in `veyra-net` (`sse_client`).
 #[cfg(feature = "js")]
 mod eventsource_bindings;
+/// M261: Cache Storage Tier 1 (window, in-memory).
+mod cache_storage;
+#[cfg(feature = "js")]
+mod cache_bindings;
 /// Iframe Tier 1 (M179): WindowProxy + HTMLIFrameElement IDL.
 #[cfg(feature = "js")]
 mod frame_bindings;
@@ -381,6 +385,7 @@ pub use scroll::{
     ScrollUpdates, SivAncestor,
 };
 pub use indexed_db::{IdbHook, IdbMaps, IdbOrigin, IdbValue};
+pub use cache_storage::{CacheHook, CacheMaps};
 pub use inner_text::inner_text;
 pub use storage::{origin_of, StorageHook, StorageKind, StorageMaps, Store, MAX_STORAGE_BYTES_PER_ORIGIN};
 

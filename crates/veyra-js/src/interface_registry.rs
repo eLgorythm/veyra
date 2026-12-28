@@ -191,6 +191,9 @@ pub(crate) const INTERFACES: &[InterfaceDef] = &[
     illegal("PerformanceMeasure", Some("PerformanceEntry")),
     illegal("PerformanceNavigationTiming", Some("PerformanceEntry")),
     illegal("PerformanceResourceTiming", Some("PerformanceEntry")),
+    // M261 Cache Storage interfaces.
+    illegal("Cache", None),
+    illegal("CacheStorage", None),
 ];
 
 pub(crate) fn interface_def(name: &str) -> Option<&'static InterfaceDef> {
