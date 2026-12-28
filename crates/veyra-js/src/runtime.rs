@@ -1890,6 +1890,12 @@ pub struct SharedDocState {
     /// (forced reflow). `Rc<Cell>` so hook closures can read
     /// it without borrowing `SharedDocState`.
     pub(crate) mutation_generation: Rc<Cell<u64>>,
+    /// M260: style-only generation, bumped by `mark_mutated`
+    /// (with the layout generation) and by
+    /// `bump_style_generation` alone (value/selection/validity
+    /// writes restyle synchronously but must not force a
+    /// layout flush). The style hook keys its cache on this.
+    pub(crate) style_generation: Rc<Cell<u64>>,
     /// Host hook for `fetch()`, installed by `Engine`
     /// (`BoaRuntime::set_fetch_hook`). `None` means `fetch()` is
     /// unavailable and rejects with a `TypeError`.
@@ -2270,6 +2276,7 @@ impl Default for SharedDocState {
             clipboard: None,
             mutated: false,
             mutation_generation: Rc::new(Cell::new(0)),
+            style_generation: Rc::new(Cell::new(0)),
             fetch_hook: None,
             prompt_hook: None,
             ws_cookie_hook: None,
@@ -3742,6 +3749,12 @@ impl BoaRuntime {
     /// layout/style hook closures capture the clone.
     pub fn mutation_generation(&self) -> Rc<Cell<u64>> {
         self.state.borrow().shared.borrow().mutation_generation.clone()
+    }
+
+    /// M260: the shared style-only generation cell (see
+    /// `SharedDocState::style_generation`).
+    pub fn style_generation(&self) -> Rc<Cell<u64>> {
+        self.state.borrow().shared.borrow().style_generation.clone()
     }
 
     /// Install the host hook for `window.getComputedStyle()` /

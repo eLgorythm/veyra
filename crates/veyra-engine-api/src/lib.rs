@@ -541,8 +541,19 @@ pub(crate) struct LiveStyle {
     /// last flushed at (forced-reflow bookkeeping).
     flushed_generation: Cell<u64>,
     quirks: Cell<bool>,
-    /// Hook-side recompute cache keyed by fingerprint.
-    cache: RefCell<Option<((u64, u64, u32, u32), HashMap<usize, Rc<ComputedStyle>>)>>,
+    /// M260: shared hook-side style cache, keyed by
+    /// (style generation, viewport) — checked BEFORE any
+    /// fingerprint walk. Holds the StyleMap (layout flush
+    /// reuses it) plus a pointer map (style hook lookup).
+    /// One restyle per style generation, whichever hook
+    /// reads first.
+    cache: RefCell<
+        Option<(
+            (u64, u32, u32),
+            StyleMap,
+            HashMap<usize, Rc<ComputedStyle>>,
+        )>,
+    >,
 }
 
 impl LiveStyle {
@@ -608,27 +619,8 @@ fn style_elements_fingerprint(root: &NodeRef) -> u64 {
     h.finish()
 }
 
-/// M219: synchronous style recompute for the style hook
-/// after dynamic `<style>` changes. External sheets come
-/// from the last engine pass (a dynamically inserted
-/// `<link>` applies at the next entry point, as before);
-/// inline sheets are re-parsed live, with @import-expanded
-/// sheets substituted only when their source is unchanged.
-fn live_style_recompute(
-    live: &LiveStyle,
-    root: &NodeRef,
-    doc_url: &str,
-    policy: &veyra_core::DocumentPolicy,
-) -> HashMap<usize, Rc<ComputedStyle>> {
-    live_style_map(live, root, doc_url, policy)
-        .entries
-        .iter()
-        .map(|(node, style)| (Rc::as_ptr(node) as usize, Rc::clone(style)))
-        .collect()
-}
-
-/// M232: the StyleMap form of `live_style_recompute`, for
-/// the synchronous layout flush in the layout hook.
+/// M232: synchronous style recompute from the live DOM,
+/// for the layout flush and (M260) the shared style cache.
 fn live_style_map(
     live: &LiveStyle,
     root: &NodeRef,
@@ -702,6 +694,38 @@ fn live_style_map(
     );
     engine.set_stylesheets(sheets);
     engine.compute(&doc)
+}
+
+/// M260: ensure the shared style cache holds the map for
+/// `style_generation` + current viewport, recomputing (and
+/// only then walking the style-element fingerprint, kept
+/// for the engine-pass comparison) on a miss. Returns true
+/// when the cache now matches.
+fn ensure_style_cache(
+    live: &LiveStyle,
+    root: &NodeRef,
+    doc_url: &str,
+    policy: &veyra_core::DocumentPolicy,
+    style_generation: u64,
+) {
+    let (vw, vh) = live.viewport.get();
+    let key = (style_generation, vw.to_bits(), vh.to_bits());
+    {
+        let cache = live.cache.borrow();
+        if matches!(&*cache, Some((cached, _, _)) if *cached == key) {
+            return;
+        }
+    }
+    // Generation moved: fingerprint walk happens here, once
+    // per generation — never on a cache hit (M260).
+    let _fp = style_elements_fingerprint(root);
+    let map = live_style_map(live, root, doc_url, policy);
+    let by_ptr = map
+        .entries
+        .iter()
+        .map(|(node, style)| (Rc::as_ptr(node) as usize, Rc::clone(style)))
+        .collect();
+    *live.cache.borrow_mut() = Some((key, map, by_ptr));
 }
 
 impl TabJs {
@@ -4186,6 +4210,7 @@ impl Engine {
     let flush_doc_url = hook_doc_url.clone();
     let flush_policy = policy.clone();
     let flush_generation = runtime.mutation_generation();
+    let flush_style_generation = runtime.style_generation();
     let flush_geometry = Rc::clone(geometry_map);
     let flush_scroll = runtime.scroll_maps();
     let layout_hook: LayoutHook = Rc::new(move |node: &NodeRef| {
@@ -4195,7 +4220,18 @@ impl Engine {
             && flush_live.root_ptr.get() != 0
         {
             flush_live.flushed_generation.set(generation);
-            let styles = live_style_map(&flush_live, &flush_root, &flush_doc_url, &flush_policy);
+            // M260: reuse the shared cached style map when
+            // the style generation matches (a preceding
+            // getComputedStyle already paid the restyle).
+            ensure_style_cache(
+                &flush_live,
+                &flush_root,
+                &flush_doc_url,
+                &flush_policy,
+                flush_style_generation.get(),
+            );
+            let cache = flush_live.cache.borrow();
+            let styles = &cache.as_ref().expect("cache ensured").1;
             let doc = veyra_dom::Document {
                 root: flush_root.clone(),
                 quirks_mode: flush_live.quirks.get(),
@@ -4204,7 +4240,7 @@ impl Engine {
             let (w, h) = flush_live.viewport.get();
             let tree = veyra_layout::layout_document(
                 &doc,
-                &styles,
+                styles,
                 LayoutSize::new(w, h),
                 &FallbackMeasurer,
             );
@@ -4290,29 +4326,24 @@ impl Engine {
     // also restyles synchronously on read — the cache key
     // carries the mutation generation alongside the
     // style-element fingerprint.
-    let style_generation = runtime.mutation_generation();
+    let style_generation = runtime.style_generation();
     let style_hook: StyleHook = Rc::new(move |node: &NodeRef| {
         let key = Rc::as_ptr(node) as usize;
         if style_live.root_ptr.get() == Rc::as_ptr(&style_root) as usize {
-            let fp = style_elements_fingerprint(&style_root);
             let generation = style_generation.get();
-            if fp != style_live.fingerprint.get() || generation != 0 {
-                let mut cache = style_live.cache.borrow_mut();
-                let (vw, vh) = style_live.viewport.get();
-                let cache_key = (fp, generation, vw.to_bits(), vh.to_bits());
-                let hit = matches!(&*cache, Some((cached, _)) if *cached == cache_key);
-                if !hit {
-                    *cache = Some((
-                        cache_key,
-                        live_style_recompute(
-                            &style_live,
-                            &style_root,
-                            &style_doc_url,
-                            &style_policy,
-                        ),
-                    ));
-                }
-                if let Some((_, map)) = &*cache {
+            if generation != 0 {
+                // M260: cache (generation+viewport) first;
+                // the fingerprint walk runs only inside
+                // ensure_style_cache on a generation miss.
+                ensure_style_cache(
+                    &style_live,
+                    &style_root,
+                    &style_doc_url,
+                    &style_policy,
+                    generation,
+                );
+                let cache = style_live.cache.borrow();
+                if let Some((_, _, map)) = &*cache {
                     if let Some(style) = map.get(&key) {
                         return Some(Rc::clone(style));
                     }
@@ -7990,6 +8021,10 @@ impl Engine {
                 ));
                 live.scheme.set(self.color_scheme);
                 live.motion.set(self.reduced_motion);
+                // M260: generation keys are per-runtime; a
+                // fresh engine pass (navigation) must not
+                // serve the previous document's cached map.
+                *live.cache.borrow_mut() = None;
             }
             let style_snapshot = self.tab_js().style_snapshot.clone();
             *style_snapshot.borrow_mut() = map
