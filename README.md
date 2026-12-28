@@ -66,9 +66,6 @@ flowchart LR
     G[CDP / WebDriver BiDi] --> F
 ```
 
-Rendered by the engine itself (`veyra paint`, M258 binary, no browser involved):
-
-![Veyra paint demo](docs/assets/veyra-paint-demo.png)
 
 | Crate | Responsibility |
 |---|---|
