@@ -2252,8 +2252,6 @@ pub struct SharedDocState {
     /// M246: `document.designMode` ("on" = whole document
     /// editable through the contenteditable model).
     pub(crate) design_mode: bool,
-    /// M246: popover elements currently showing (node ptrs).
-    pub(crate) popover_open: std::collections::HashSet<usize>,
 }
 
 impl Default for SharedDocState {
@@ -2364,7 +2362,6 @@ impl Default for SharedDocState {
             user_last_activation: Cell::new(None),
             current_script: None,
             design_mode: false,
-            popover_open: std::collections::HashSet::new(),
         }
     }
 }
@@ -2481,6 +2478,9 @@ pub(crate) struct HostState {
     /// M227: queued dialog `close` events (spec queues a task;
     /// drained by `tick`, never fired synchronously from close()).
     pub pending_dialog_close: Vec<veyra_dom::NodeRef>,
+    /// M262: queued popover `toggle` events (spec task queue;
+    /// drained by `tick` like dialog close).
+    pub pending_popover_toggle: Vec<(veyra_dom::NodeRef, &'static str, &'static str)>,
     pub next_raf_id: u64,
     /// DOM node pointer (`Rc` address) → wrapper ref id in
     /// `__veyra_refs`. Preserves wrapper identity: the same node
@@ -2768,6 +2768,7 @@ impl HostState {
             now: Instant::now(),
             raf_callbacks: HashMap::new(),
             pending_dialog_close: Vec::new(),
+            pending_popover_toggle: Vec::new(),
             next_raf_id: 1,
             wrapper_cache: HashMap::new(),
             listeners: HashMap::new(),
@@ -5633,6 +5634,14 @@ impl BoaRuntime {
         for node in pending_close {
             crate::events::dispatch_js_event(&mut self.context, &self.state, &node, "close", false, false);
         }
+        // M262: popover toggle events are queued tasks.
+        let pending_toggle: Vec<_> =
+            std::mem::take(&mut self.state.borrow_mut().pending_popover_toggle);
+        for (node, old, new) in pending_toggle {
+            crate::document_batch::dispatch_toggle_event(
+                &node, "toggle", old, new, &self.state, &mut self.context,
+            );
+        }
         // M236: coalesced selectionchange task. A hook moving
         // the selection range (mutation) also queues it via
         // the range's `changed` flag.
@@ -6124,6 +6133,13 @@ impl BoaRuntime {
         // M234: trusted activation-triggering input.
         if matches!(event_type, "mousedown" | "click" | "pointerdown") {
             mark_user_activation(&self.state);
+        }
+        // M262: light-dismiss on trusted press (spec
+        // pointerdown; the engine press event is mousedown).
+        if event_type == "mousedown" {
+            crate::document_batch::popover_light_dismiss(
+                &self.state, &mut self.context, target,
+            );
         }
         use crate::bindings::{get_from_refs, wrap_event_with_proto, EventState};
         let Some(proto) = get_from_refs(&self.state, "__mouse_event_proto", &mut self.context)
@@ -7040,10 +7056,19 @@ impl BoaRuntime {
             }
             return;
         }
-        // M222: Escape closes the topmost modal dialog through
+        // M222/M262: Escape closes the topmost top-layer
+        // element: an auto/hint popover above the topmost
+        // modal closes first; else the modal dialog through
         // the cancelable `cancel` event (spec close watcher).
         if key == "Escape" {
-            if let Some(dialog) = crate::dialog_bindings::topmost_modal(&self.state) {
+            let pop = crate::document_batch::topmost_popover(&self.state)
+                .filter(|p| crate::document_batch::popover_kind(p) != Some("manual"));
+            let modal_seq = crate::dialog_bindings::topmost_modal(&self.state)
+                .map(|d| d.borrow().dialog_top_seq)
+                .unwrap_or(0);
+            if let Some(pop) = pop.filter(|p| p.borrow().popover_top_seq > modal_seq) {
+                crate::document_batch::popover_hide(&pop, &self.state, &mut self.context);
+            } else if let Some(dialog) = crate::dialog_bindings::topmost_modal(&self.state) {
                 let not_prevented = crate::events::dispatch_js_event(
                     &mut self.context, &self.state, &dialog, "cancel", false, true,
                 );

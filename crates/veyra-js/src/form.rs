@@ -1276,6 +1276,10 @@ pub(crate) fn click_default_action(
     if has_attr(target, "disabled") {
         return;
     }
+    // M262: popover invoker activation wins over submit/reset.
+    if crate::document_batch::popover_invoker_activate(ctx, state, target) {
+        return;
+    }
     // M214: an `<input type=file>` click opens the file
     // chooser — queued for the engine drain, which broadcasts
     // CDP `Page.fileChooserOpened` / BiDi

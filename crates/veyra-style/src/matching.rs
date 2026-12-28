@@ -282,6 +282,10 @@ fn matches_pseudo(node: &NodeRef, pc: &PseudoClass, ctx: &mut MatchContext) -> b
             b.dialog_modal && b.get_attribute("open").is_some()
         }
         PseudoClass::Defined => veyra_dom::reactions::is_defined(node),
+        PseudoClass::PopoverOpen => {
+            let b = node.borrow();
+            b.popover_open && b.get_attribute("popover").is_some()
+        }
         PseudoClass::Valid => veyra_dom::validity::matches_valid(node),
         PseudoClass::Invalid => veyra_dom::validity::matches_invalid(node),
         PseudoClass::UserValid => veyra_dom::validity::matches_user_valid(node),

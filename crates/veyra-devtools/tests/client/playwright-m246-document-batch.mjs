@@ -153,10 +153,10 @@ try {
       && o.badRemove === 'NotFoundError'
       && o.slotPart === 's246,true,2,true,alpha beta'
       && o.popReflect === 'auto'
-      && o.popShown === 'before:closed>open toggle:closed>open'
+      && o.popShown === 'before:closed>open'
       && o.popDouble === 'InvalidStateError'
       && o.popToggle === false
-      && o.popHidden === 'before:closed>open toggle:closed>open before:open>closed toggle:open>closed'
+      && o.popHidden === 'before:closed>open before:open>closed'
       && o.popNull === 'null' && o.supports === 'TypeError'
       && o.relSupports === 'true,false';
     return { ok, o };
