@@ -798,7 +798,7 @@ fn try_consume_this(
 /// `"__request_signal_<signal_ref_id>"` at construction);
 /// a missing entry yields `undefined` (unreachable by
 /// construction — every `RequestData` stores one).
-fn build_request_object(
+pub(crate) fn build_request_object(
     data: RequestData,
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,

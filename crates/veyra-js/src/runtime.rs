@@ -1953,6 +1953,8 @@ pub struct SharedDocState {
     /// bindings throw a `TypeError` instead of returning a
     /// fake empty factory.
     pub(crate) idb_hook: Option<crate::indexed_db::IdbHook>,
+    /// M261: Cache Storage hook (context+origin partition).
+    pub(crate) cache_hook: Option<crate::cache_storage::CacheHook>,
     /// Viewport in CSS px, set by `Engine` (M12 Fase B). Read by
     /// the `window.innerWidth` / `window.innerHeight` getters.
     /// `Cell` (not a plain field) so the getters can read it while
@@ -2289,6 +2291,7 @@ impl Default for SharedDocState {
             preflight_cache: crate::cors::PreflightCache::default(),
             storage_hook: None,
             idb_hook: None,
+            cache_hook: None,
             viewport: Cell::new((800.0, 600.0)),
             device_pixel_ratio: Cell::new(1.0),
             color_scheme: Cell::new(veyra_css::ColorScheme::Light),
@@ -3784,6 +3787,11 @@ impl BoaRuntime {
     /// throws a `TypeError` instead of returning a fake factory.
     pub fn set_idb_hook(&mut self, hook: crate::indexed_db::IdbHook) {
         self.state.borrow().shared.borrow_mut().idb_hook = Some(hook);
+    }
+
+    /// M261: install the Cache Storage hook.
+    pub fn set_cache_hook(&mut self, hook: crate::cache_storage::CacheHook) {
+        self.state.borrow().shared.borrow_mut().cache_hook = Some(hook);
     }
 
     /// Install the host hook for `document.elementFromPoint()` /
