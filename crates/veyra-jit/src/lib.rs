@@ -32,6 +32,11 @@ fn reg(r: boa_engine::jit_internals::RegisterOperand) -> usize { usize::from(r) 
 
 /// Compile if every instruction is in the arithmetic subset; else None.
 pub fn compile(bytecode: &Bytecode, bytecode_len: usize, register_count: usize) -> Option<Compiled> {
+    compile_osr(bytecode, bytecode_len, register_count, None)
+}
+/// OSR compile: entry jumps to `entry_pc` block instead of first pc.
+/// Register layout total rc+98: regs, acc@rc, 64 stack, sp@rc+65, args@rc+66..rc+98.
+pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>) -> Option<Compiled> {
     if bytecode_len > MAX_BYTECODE_BYTES { return None; }
     let instrs: Vec<(usize, Instruction)> = InstructionIterator::new(bytecode)
         .map(|(pc, _op, ins)| (pc, ins)).collect();
@@ -70,7 +75,7 @@ pub fn compile(bytecode: &Bytecode, bytecode_len: usize, register_count: usize) 
         b.switch_to_block(entry);
         let regs_ptr = b.block_params(entry)[0];
         // Spill-all: one stack slot per register, loaded from / stored to regs[].
-        let total = register_count.max(1) + 66;
+        let total = register_count.max(1) + 98;
         let slots: Vec<_> = (0..total).map(|_| {
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0))
         }).collect();
@@ -81,7 +86,7 @@ pub fn compile(bytecode: &Bytecode, bytecode_len: usize, register_count: usize) 
         let mut blocks: HashMap<usize, cranelift_codegen::ir::Block> = HashMap::new();
         for (pc, _) in &instrs { blocks.insert(*pc, b.create_block()); }
         let exit = b.create_block();
-        b.ins().jump(blocks[&instrs[0].0], &[]);
+        b.ins().jump(blocks[&entry_pc.unwrap_or(instrs[0].0)], &[]);
         let load = |b: &mut FunctionBuilder, slots: &[_], i: usize| b.ins().stack_load(types::I64, types::F64, slots[i], 0);
         for (idx, (pc, ins)) in instrs.iter().enumerate() {
             b.switch_to_block(blocks[pc]);
@@ -164,7 +169,7 @@ pub fn compile(bytecode: &Bytecode, bytecode_len: usize, register_count: usize) 
                     let c=b.ins().fcmp(FCC::Equal,lv,rv);
                     b.ins().brif(c,next,&[],blocks[&(address.as_u32() as usize)],&[]);
                 }
-                GetArgument{index,dst} => { let i = usize::from(*index); let v = if i < register_count { load(&mut b,&slots,i) } else { b.ins().f64const(0.0) }; b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
+                GetArgument{index,dst} => { let i = usize::from(*index); let v = if i < 32 { load(&mut b,&slots,register_count+66+i) } else { b.ins().f64const(0.0) }; b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 PushFromRegister{src} => { let v=load(&mut b,&slots,reg(*src)); let sp=load(&mut b,&slots,register_count+65); let spi=b.ins().fcvt_to_sint(types::I64, sp); let eight=b.ins().iconst(types::I64,8); let off=b.ins().imul(spi,eight); let base=b.ins().iadd_imm(regs_ptr, ((register_count+1)*8) as i64); let addr=b.ins().iadd(base,off); b.ins().store(MachMemFlags::new(), v, addr, 0); let one=b.ins().f64const(1.0); let nsp=b.ins().fadd(sp,one); b.ins().stack_store(types::I64, nsp,slots[register_count+65],0); b.ins().jump(next,&[]); }
                 PopIntoRegister{dst} => { let sp=load(&mut b,&slots,register_count+65); let one=b.ins().f64const(1.0); let nsp=b.ins().fsub(sp,one); b.ins().stack_store(types::I64, nsp,slots[register_count+65],0); let spi=b.ins().fcvt_to_sint(types::I64, nsp); let eight=b.ins().iconst(types::I64,8); let off=b.ins().imul(spi,eight); let base=b.ins().iadd_imm(regs_ptr, ((register_count+1)*8) as i64); let addr=b.ins().iadd(base,off); let v=b.ins().load(types::F64, MachMemFlags::new(), addr, 0); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 SetAccumulator{src} => { let v=load(&mut b,&slots,reg(*src)); b.ins().stack_store(types::I64, v,slots[register_count],0); b.ins().jump(next,&[]); }
@@ -203,12 +208,38 @@ impl TierUp {
         let compiled = compile(cb.jit_bytecode(), cb.jit_bytecode_bytes().len(), rc)?;
         Some(Self { compiled, register_count: rc })
     }
+    pub fn compile_osr(cb: &boa_engine::jit_internals::CodeBlock, entry_pc: u32) -> Option<Self> {
+        let rc = cb.jit_register_count() as usize;
+        if rc > 64 { return None; }
+        let compiled = compile_osr(cb.jit_bytecode(), cb.jit_bytecode_bytes().len(), rc, Some(entry_pc as usize))?;
+        Some(Self { compiled, register_count: rc })
+    }
+    /// Run OSR over a full rc+98 register file; returns accumulator.
+    pub fn run_osr(&self, regs_in: &[f64]) -> Option<f64> {
+        let mut regs = vec![0.0f64; self.register_count + 98];
+        let n = regs_in.len().min(regs.len());
+        regs[..n].copy_from_slice(&regs_in[..n]);
+        let rc = unsafe { self.compiled.run(&mut regs) };
+        if rc == 0 { Some(regs[self.register_count]) } else { None }
+    }
     /// Run from entry; returns (status, accumulator).
     pub fn run_entry(&self) -> (i32, f64) {
-        let mut regs = vec![0.0f64; self.register_count + 66];
+        let mut regs = vec![0.0f64; self.register_count + 98];
         let rc = unsafe { self.compiled.run(&mut regs) };
         (rc, regs[self.register_count])
     }
+}
+
+
+pub static COMPILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// VM tier-up hook: compile OSR at entry_pc and run; None = interpreter.
+pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &[f64]) -> Option<f64> {
+    let tier = TierUp::compile_osr(cb, pc)?;
+    COMPILES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    tier.run_osr(regs)
+}
+pub fn register_hook() {
+    boa_engine::jit_internals::register_tier_up_hook(tier_up_hook);
 }
 
 #[cfg(test)]
@@ -260,5 +291,31 @@ mod tests {
         println!("tierup rc={rc} acc={acc}");
         assert_eq!(rc, 0);
         assert_eq!(acc, interp);
+    }
+
+    #[test]
+    fn hook_osr_cold_and_hot() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        COMPILES.store(0, Ordering::SeqCst);
+        // Cold: loop 10x, no compile.
+        let cold = eval("function g(){ let s=0; for(let i=0;i<10;i++){ s+=i; } return s; } g();");
+        assert_eq!(cold, 45.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 0, "cold compiles");
+        // Hot: 2jt loop OSR at hot=1000, exactly 1 compile.
+        let mut ctx = Context::default();
+        let hot = ctx.eval(Source::from_bytes(
+            "function f(){ let s=0; for(let i=0;i<2000000;i++){ s+=i; } return s; } f();",
+        )).unwrap().as_number().unwrap();
+        println!("osr result={hot} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(hot, 1999999000000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "osr compiles");
+        // Differential: second context, same result.
+        let mut ctx2 = Context::default();
+        let hot2 = ctx2.eval(Source::from_bytes(
+            "function f(){ let s=0; for(let i=0;i<2000000;i++){ s+=i; } return s; } f();",
+        )).unwrap().as_number().unwrap();
+        assert_eq!(hot2, hot);
+        println!("differential ctx2={hot2} compiles={}", COMPILES.load(Ordering::SeqCst));
     }
 }
