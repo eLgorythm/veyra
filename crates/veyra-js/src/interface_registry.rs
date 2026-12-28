@@ -176,6 +176,13 @@ pub(crate) const INTERFACES: &[InterfaceDef] = &[
     illegal("GeolocationPosition", None),
     illegal("GeolocationCoordinates", None),
     illegal("GeolocationPositionError", None),
+    // M258 WAAPI interfaces.
+    constructible("Animation", Some("EventTarget")),
+    illegal("AnimationEffect", None),
+    constructible("KeyframeEffect", Some("AnimationEffect")),
+    illegal("AnimationTimeline", Some("EventTarget")),
+    illegal("DocumentTimeline", Some("AnimationTimeline")),
+    constructible("AnimationPlaybackEvent", Some("Event")),
 ];
 
 pub(crate) fn interface_def(name: &str) -> Option<&'static InterfaceDef> {

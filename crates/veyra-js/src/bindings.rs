@@ -6634,6 +6634,8 @@ fn build_element_proto(
 ) -> Result<JsObject, JsError> {
     let proto = JsObject::from_proto_and_data(Some(node_proto.clone()), ());
     install_parent_node_methods(&proto, ctx, state);
+    // M258: Element.animate / getAnimations (WAAPI).
+    crate::waapi_bindings::install_element_waapi(&proto, ctx, state);
     // M233: toggleAttribute/getAttributeNames/insertAdjacent*.
     crate::element_methods::install_element_methods(&proto, ctx, state);
     crate::document_batch::install_element_batch(&proto, ctx, state)?;
@@ -7320,6 +7322,8 @@ fn build_document_proto(
 ) -> Result<JsObject, JsError> {
     let proto = JsObject::from_proto_and_data(Some(node_proto.clone()), ());
     install_parent_node_methods(&proto, ctx, state);
+    // M258: Document.getAnimations (WAAPI).
+    crate::waapi_bindings::install_document_waapi(&proto, ctx, state);
     // M233: document.cookie over the context jar.
     crate::element_methods::install_document_cookie(&proto, ctx, state)?;
     crate::document_batch::install_document_batch(&proto, ctx, state)?;
@@ -11945,10 +11949,13 @@ fn build_timeline(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
 ) -> Result<JsObject, JsError> {
-    let proto = JsObject::from_proto_and_data(
-        Some(ctx.intrinsics().constructors().object().prototype()),
-        (),
-    );
+    // M258: chain to DocumentTimeline.prototype when the
+    // WAAPI globals are installed (they are, before page
+    // code runs; this builds lazily on first access).
+    let parent = get_from_refs(state, "__document_timeline_proto", ctx)
+        .and_then(|v| v.as_object())
+        .unwrap_or_else(|| ctx.intrinsics().constructors().object().prototype());
+    let proto = JsObject::from_proto_and_data(Some(parent), ());
     let get = native_fn(ctx, "get currentTime", 0, state, |_this, _args, state, _ctx| {
         let borrowed = state.borrow();
         let shared = borrowed.shared.borrow();
@@ -17014,6 +17021,10 @@ pub(crate) fn install_globals(
     // M257: media globals (TimeRanges/track lists/TextTrack/
     // VTTCue/RemotePlayback/MediaError interface objects).
     crate::media_bindings::install_media_globals(&global, ctx, state)?;
+
+    // M258: WAAPI globals (Animation/KeyframeEffect/
+    // AnimationEffect/AnimationTimeline/DocumentTimeline).
+    crate::waapi_bindings::install_waapi_globals(&global, ctx, state)?;
 
     // M235: event constructor batch (UIEvent/Pointer/Wheel/
     // Focus/Drag/Clipboard/Composition/HashChange/PopState/

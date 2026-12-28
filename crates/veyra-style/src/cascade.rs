@@ -32,6 +32,10 @@ pub enum Origin {
     UserAgent,
     Author,
     Inline,
+    /// M258: WAAPI animated values (CSS Cascade 5 animation
+    /// origin — above normal inline, below author
+    /// `!important`).
+    Animation,
 }
 
 #[derive(Debug, Clone)]
@@ -64,9 +68,14 @@ fn rank(important: bool, origin: Origin) -> u32 {
         (false, Origin::UserAgent) => 0,
         (false, Origin::Author) => 1,
         (false, Origin::Inline) => 2,
-        (true, Origin::Author) => 3,
-        (true, Origin::Inline) => 4,
-        (true, Origin::UserAgent) => 5,
+        // M258: normal animations sit between normal inline
+        // and author !important (CSS Cascade 5). Animated
+        // declarations are never important themselves.
+        (false, Origin::Animation) => 3,
+        (true, Origin::Author) => 4,
+        (true, Origin::Inline) => 5,
+        (true, Origin::Animation) => 3,
+        (true, Origin::UserAgent) => 6,
     }
 }
 
@@ -172,6 +181,33 @@ pub fn collect_matched_filtered(
                     origin: Origin::Inline,
                     specificity: (1, 0, 0),
                     order: 1_000_000 + order,
+                    layer: None,
+                });
+                order += 1;
+            }
+        }
+    }
+    // M258: WAAPI animated values from the overlay, in
+    // composite order (later animations win ties via the
+    // disjoint order range above inline's).
+    for (property, value) in crate::animation::animated_declarations(node) {
+        let decls = veyra_css::parse_inline_style(&format!("{property}: {value}"));
+        for decl in &decls.declarations {
+            for expanded in expand_shorthand(decl) {
+                let prop = PropertyId::from_name(&expanded.property);
+                if matches!(prop, PropertyId::Unknown(_)) {
+                    continue;
+                }
+                if !validate_value(&prop, &expanded.value) {
+                    continue;
+                }
+                out.push(MatchedDeclaration {
+                    property: prop,
+                    value: expanded.value.clone(),
+                    important: false,
+                    origin: Origin::Animation,
+                    specificity: (1, 0, 0),
+                    order: 2_000_000 + order,
                     layer: None,
                 });
                 order += 1;

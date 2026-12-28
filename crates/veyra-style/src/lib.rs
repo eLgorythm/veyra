@@ -4,6 +4,7 @@
 //! Depends on `veyra-css` (parsing/CSSOM) and `veyra-dom` only.
 //! No layout, paint, networking or JS here.
 
+pub mod animation;
 pub mod audit;
 pub mod cascade;
 pub mod compiled;

@@ -387,6 +387,19 @@ fn set_one(
     write_decls(state, node, ctx, &decls);
 }
 
+/// M258: write one inline property from the WAAPI
+/// `commitStyles()` path (same parse/validate/write shape
+/// as `style.setProperty`).
+pub(crate) fn set_inline_property(
+    state: &Rc<RefCell<HostState>>,
+    node: &NodeRef,
+    ctx: &mut Context,
+    kebab: &str,
+    value: &str,
+) {
+    set_one(state, node, ctx, kebab, value, false);
+}
+
 // ---------------------------------------------------------------------------
 // The proxy
 // ---------------------------------------------------------------------------

@@ -185,6 +185,11 @@ const CLASSES: &[Class] = &[
         fields: &[string("animationName"), num("elapsedTime"), string("pseudoElement")],
     },
     Class {
+        name: "AnimationPlaybackEvent",
+        parent: Parent::Event,
+        fields: &[num("currentTime"), num("timelineTime")],
+    },
+    Class {
         name: "TransitionEvent",
         parent: Parent::Event,
         fields: &[string("propertyName"), num("elapsedTime"), string("pseudoElement")],

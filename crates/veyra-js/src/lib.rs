@@ -263,6 +263,10 @@ mod cssom_bindings;
 /// `NotSupportedError`. Boa-only, gated like `bindings`.
 #[cfg(feature = "js")]
 mod media_bindings;
+/// WAAPI Tier 1 (M258): Animation/KeyframeEffect over the
+/// veyra-style animation overlay. Boa-only.
+#[cfg(feature = "js")]
+mod waapi_bindings;
 /// `Emulation.setTimezoneOverride` (M147): the `HostHooks`
 /// that move Boa's `Date` to an overridden zone. Boa-only,
 /// gated like `bindings` — the cell type itself is Boa-free
