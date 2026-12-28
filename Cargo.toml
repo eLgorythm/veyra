@@ -15,6 +15,7 @@ members = [
     "crates/veyra-resource",
     "crates/veyra-devtools",
     "crates/veyra-bidi",
+    "crates/veyra-jit",
 ]
 resolver = "2"
 
