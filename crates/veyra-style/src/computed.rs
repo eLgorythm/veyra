@@ -133,7 +133,9 @@ pub fn user_agent_stylesheet() -> Stylesheet {
          ul,ol { padding-left: 40px; } \
          p { margin-top: 16px; margin-bottom: 16px; } \
          dialog { display: none; } \
-         dialog[open] { display: block; position: absolute; left: 0px; right: 0px; margin-left: auto; margin-right: auto; background-color: #ffffff; color: #000000; border-width: 2px; border-style: solid; border-color: #000000; padding: 16px; }",
+         dialog[open] { display: block; position: absolute; left: 0px; right: 0px; margin-left: auto; margin-right: auto; background-color: #ffffff; color: #000000; border-width: 2px; border-style: solid; border-color: #000000; padding: 16px; } \
+         [popover]:not(:popover-open) { display: none; } \
+         [popover]:popover-open { position: fixed; left: 0px; right: 0px; top: 0px; bottom: 0px; width: fit-content; height: fit-content; margin-left: auto; margin-right: auto; margin-top: auto; margin-bottom: auto; background-color: #ffffff; color: #000000; border-width: 1px; border-style: solid; border-color: #000000; padding: 4px; }",
     )
 }
 
@@ -1492,6 +1494,8 @@ fn sharing_sensitivity(compiled: &[CompiledRule]) -> u8 {
                 PseudoClass::Empty => *bits |= 8,
                 PseudoClass::Not(inner) => scan_compound(inner, bits),
                 PseudoClass::Modal => *bits |= 16,
+                // M262: :popover-open depends on showing state.
+                PseudoClass::PopoverOpen => *bits |= 128,
                 PseudoClass::Root => {}
                 // :defined depends on upgrade state (M251):
                 // bit 32 adds it to the sharing key.
@@ -1603,6 +1607,9 @@ fn sharing_key(
     }
     if sens & 16 != 0 {
         h.write_u8(borrowed.dialog_modal as u8);
+    }
+    if sens & 128 != 0 {
+        h.write_u8(borrowed.popover_open as u8);
     }
     if sens & 32 != 0 {
         drop(borrowed);

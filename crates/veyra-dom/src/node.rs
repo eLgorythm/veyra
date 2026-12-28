@@ -369,6 +369,12 @@ pub struct Node {
     pub dialog_return_value: String,
     /// M222: top-layer sequence for modal dialogs (paint order).
     pub dialog_top_seq: u64,
+    /// M262: popover showing state (spec internal slot; the
+    /// single source style/paint/JS all read).
+    pub popover_open: bool,
+    /// M262: top-layer sequence for an open popover; shares
+    /// the sequence space with `dialog_top_seq`.
+    pub popover_top_seq: u64,
     /// M239: live CSSOM sheet state for a `<style>`/`<link>`
     /// element (a `veyra_css::cssom::SheetRef`, type-erased —
     /// `veyra-dom` depends on nothing, so the concrete type
@@ -421,6 +427,8 @@ impl Node {
             dialog_modal: false,
             dialog_return_value: String::new(),
             dialog_top_seq: 0,
+            popover_open: false,
+            popover_top_seq: 0,
             sheet_state: None,
             adopted_sheets: None,
             html_document: false,

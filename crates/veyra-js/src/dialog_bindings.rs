@@ -210,7 +210,7 @@ pub(crate) fn install_dialog_members(
         let root = state.borrow().shared.borrow().document_root.clone();
         let seq = descendants_inclusive(&root)
             .iter()
-            .map(|n| n.borrow().dialog_top_seq)
+            .map(|n| n.borrow().dialog_top_seq.max(n.borrow().popover_top_seq))
             .max()
             .unwrap_or(0)
             + 1;

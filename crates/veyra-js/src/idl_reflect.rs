@@ -360,6 +360,7 @@ pub(crate) fn install_input_reflect(
     string_reflect(proto, ctx, state, "step", "step")?;
     string_reflect(proto, ctx, state, "pattern", "pattern")?;
     string_reflect(proto, ctx, state, "title", "title")?;
+    install_popover_invoker_reflect(proto, ctx, state)?;
 
     // valueAsNumber: NaN for non-numeric/empty; setter
     // writes the value model (number/date types).
@@ -474,6 +475,31 @@ pub(crate) fn install_option_reflect(
     Ok(())
 }
 
+/// M262: popoverTargetAction reflection (enumerated,
+/// missing/invalid -> "toggle"). popoverTargetElement is a
+/// recorded remainder.
+pub(crate) fn install_popover_invoker_reflect(
+    proto: &JsObject,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    let get = native_fn(ctx, "get popoverTargetAction", 0, state, |this, _args, _state, _ctx| {
+        let node = this_node(this)?;
+        let v = attr(&node, "popovertargetaction").unwrap_or_default().to_ascii_lowercase();
+        Ok(js_str(match v.as_str() {
+            "show" | "hide" => &v,
+            _ => "toggle",
+        }))
+    });
+    let set = native_fn(ctx, "set popoverTargetAction", 1, state, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let value = arg_string(args, 0, ctx)?;
+        set_attr(state, &node, "popovertargetaction", &value);
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(proto, "popoverTargetAction", Some(get), Some(set), ctx)
+}
+
 /// Button: type/form/disabled/name/value.
 pub(crate) fn install_button_reflect(
     proto: &JsObject,
@@ -483,6 +509,7 @@ pub(crate) fn install_button_reflect(
     bool_reflect(proto, ctx, state, "disabled", "disabled")?;
     string_reflect(proto, ctx, state, "name", "name")?;
     string_reflect(proto, ctx, state, "value", "value")?;
+    install_popover_invoker_reflect(proto, ctx, state)?;
 
     // type: enumerated, missing/invalid → "submit".
     let get = native_fn(ctx, "get type", 0, state, |this, _args, _state, _ctx| {

@@ -22,7 +22,10 @@ use boa_engine::symbol::JsSymbol;
 use boa_gc::{custom_trace, Finalize, Trace};
 
 use veyra_dom::node::Namespace;
-use veyra_dom::{append_child, insert_before, parent_node, remove_child, Node, NodeKind, NodeRef};
+use veyra_dom::{
+    append_child, descendants_inclusive, insert_before, parent_node, remove_child, Node, NodeKind,
+    NodeRef,
+};
 
 use crate::attr_bindings::{attr_parts, detach_attr_wrapper, make_detached_attr, ns_arg, wrap_attr};
 use crate::bindings::{
@@ -507,6 +510,9 @@ pub(crate) fn install_element_batch(
         let node = this_node(this)?;
         match args.first() {
             Some(v) if v.is_null() => {
+                if node.borrow().popover_open {
+                    popover_hide(&node, state, ctx);
+                }
                 node.borrow_mut().remove_attribute("popover");
             }
             _ => {
@@ -519,10 +525,8 @@ pub(crate) fn install_element_batch(
     });
     define_accessor(proto, "popover", Some(get), Some(set), ctx)?;
 
-    // Popover show/hide/toggle: real showing state +
-    // beforetoggle/toggle events + spec InvalidStateError
-    // cases. Light-dismiss and top-layer stacking are the
-    // recorded remainder (no input routing for popovers yet).
+    // Popover show/hide/toggle (M246 state/events; M262 top
+    // layer, exclusivity, light-dismiss, invoker).
     set_method(proto, ctx, state, "showPopover", 0, |this, _args, state, ctx| {
         let node = this_node(this)?;
         popover_set_showing(&node, true, state, ctx)?;
@@ -535,12 +539,7 @@ pub(crate) fn install_element_batch(
     });
     set_method(proto, ctx, state, "togglePopover", 0, |this, args, state, ctx| {
         let node = this_node(this)?;
-        let showing = state
-            .borrow()
-            .shared
-            .borrow()
-            .popover_open
-            .contains(&(Rc::as_ptr(&node) as usize));
+        let showing = node.borrow().popover_open;
         let force = args.first().and_then(|v| {
             if v.is_undefined() {
                 None
@@ -562,21 +561,108 @@ pub(crate) fn install_element_batch(
     Ok(())
 }
 
+/// M262: normalized popover kind, None without the attribute.
+/// Unknown values are manual (spec enumerated reflection).
+pub(crate) fn popover_kind(node: &NodeRef) -> Option<&'static str> {
+    let attr = node.borrow().get_attribute("popover")?.to_ascii_lowercase();
+    Some(match attr.as_str() {
+        "" | "auto" => "auto",
+        "hint" => "hint",
+        _ => "manual",
+    })
+}
+
+fn open_popovers(state: &Rc<RefCell<HostState>>) -> Vec<NodeRef> {
+    let root = state.borrow().shared.borrow().document_root.clone();
+    descendants_inclusive(&root)
+        .into_iter()
+        .filter(|n| n.borrow().popover_open)
+        .collect()
+}
+
+/// Topmost open popover by shared top-layer sequence (Esc).
+pub(crate) fn topmost_popover(state: &Rc<RefCell<HostState>>) -> Option<NodeRef> {
+    open_popovers(state)
+        .into_iter()
+        .max_by_key(|n| n.borrow().popover_top_seq)
+}
+
+/// Hide without InvalidStateError (exclusivity/light-dismiss/
+/// Esc/attr-removal paths). beforetoggle is not cancelable on
+/// hide; toggle is queued as a task (spec).
+pub(crate) fn popover_hide(
+    node: &NodeRef,
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+) {
+    if !node.borrow().popover_open {
+        return;
+    }
+    dispatch_toggle_event(node, "beforetoggle", "open", "closed", state, ctx);
+    {
+        let mut b = node.borrow_mut();
+        b.popover_open = false;
+        b.popover_top_seq = 0;
+    }
+    mark_mutated(state);
+    state
+        .borrow_mut()
+        .pending_popover_toggle
+        .push((node.clone(), "open", "closed"));
+}
+
+/// M262 light-dismiss: a trusted press outside an open
+/// auto/hint popover (and outside its invoker) closes it.
+/// Manual popovers never light-dismiss. Nested-popover
+/// ancestor exceptions are a recorded remainder (flat rule).
+pub(crate) fn popover_light_dismiss(
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+    target: &NodeRef,
+) {
+    for pop in open_popovers(state) {
+        let kind = popover_kind(&pop).unwrap_or("manual");
+        if kind == "manual" {
+            continue;
+        }
+        if crate::dialog_bindings::is_within(target, &pop) {
+            continue;
+        }
+        // The invoker toggles on click; its press must not
+        // dismiss first (would reopen on the click).
+        let pop_id = pop.borrow().get_attribute("id").map(str::to_string);
+        let is_invoker = pop_id.is_some_and(|id| {
+            let mut cur = Some(target.clone());
+            let mut found = false;
+            while let Some(n) = cur {
+                if n.borrow().get_attribute("popovertarget") == Some(id.as_str()) {
+                    found = true;
+                    break;
+                }
+                cur = parent_node(&n);
+            }
+            found
+        });
+        if !is_invoker {
+            popover_hide(&pop, state, ctx);
+        }
+    }
+}
+
 fn popover_set_showing(
     node: &NodeRef,
     showing: bool,
     state: &Rc<RefCell<HostState>>,
     ctx: &mut Context,
 ) -> Result<(), BoaError> {
-    if node.borrow().get_attribute("popover").is_none() {
+    let Some(kind) = popover_kind(node) else {
         return Err(throw_dom_exception(
             ctx,
             "InvalidStateError",
             "popover: element has no popover attribute",
         ));
-    }
-    let key = Rc::as_ptr(node) as usize;
-    let currently = state.borrow().shared.borrow().popover_open.contains(&key);
+    };
+    let currently = node.borrow().popover_open;
     if currently == showing {
         return Err(throw_dom_exception(
             ctx,
@@ -588,36 +674,101 @@ fn popover_set_showing(
             },
         ));
     }
-    // beforetoggle (cancelable for show) + toggle (queued in
-    // spec; fired synchronously here — recorded remainder).
-    let (old_state, new_state) = if showing {
-        ("closed", "open")
-    } else {
-        ("open", "closed")
-    };
-    let proceed = dispatch_toggle_event(node, "beforetoggle", old_state, new_state, state, ctx);
-    if showing && !proceed {
+    if !showing {
+        popover_hide(node, state, ctx);
         return Ok(());
     }
-    {
-        let borrowed = state.borrow();
-        let mut shared = borrowed.shared.borrow_mut();
-        if showing {
-            shared.popover_open.insert(key);
-        } else {
-            shared.popover_open.remove(&key);
+    // beforetoggle, cancelable on show only.
+    let proceed = dispatch_toggle_event(node, "beforetoggle", "closed", "open", state, ctx);
+    if !proceed {
+        return Ok(());
+    }
+    // Auto exclusivity: showing auto closes other auto+hint;
+    // showing hint closes other hint; manual closes nothing.
+    // (Nested ancestor exceptions: recorded remainder.)
+    if kind != "manual" {
+        for other in open_popovers(state) {
+            if Rc::ptr_eq(&other, node) {
+                continue;
+            }
+            let other_kind = popover_kind(&other).unwrap_or("manual");
+            let close = match kind {
+                "auto" => other_kind != "manual",
+                _ => other_kind == "hint",
+            };
+            if close {
+                popover_hide(&other, state, ctx);
+            }
         }
     }
+    let root = state.borrow().shared.borrow().document_root.clone();
+    let seq = descendants_inclusive(&root)
+        .iter()
+        .map(|n| {
+            let b = n.borrow();
+            b.dialog_top_seq.max(b.popover_top_seq)
+        })
+        .max()
+        .unwrap_or(0)
+        + 1;
+    {
+        let mut b = node.borrow_mut();
+        b.popover_open = true;
+        b.popover_top_seq = seq;
+    }
     mark_mutated(state);
-    dispatch_toggle_event(node, "toggle", old_state, new_state, state, ctx);
+    state
+        .borrow_mut()
+        .pending_popover_toggle
+        .push((node.clone(), "closed", "open"));
     Ok(())
+}
+
+/// M262 invoker activation (`popovertarget`): toggle/show/
+/// hide the referenced popover. Returns true when handled.
+pub(crate) fn popover_invoker_activate(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    invoker: &NodeRef,
+) -> bool {
+    let Some(id) = invoker.borrow().get_attribute("popovertarget").map(str::to_string) else {
+        return false;
+    };
+    if id.is_empty() {
+        return false;
+    }
+    let root = state.borrow().shared.borrow().document_root.clone();
+    let Some(target) = descendants_inclusive(&root)
+        .into_iter()
+        .find(|n| n.borrow().get_attribute("id") == Some(id.as_str()))
+    else {
+        return false;
+    };
+    if popover_kind(&target).is_none() {
+        return false;
+    }
+    let action = invoker
+        .borrow()
+        .get_attribute("popovertargetaction")
+        .unwrap_or("toggle")
+        .to_ascii_lowercase();
+    let showing = target.borrow().popover_open;
+    let want = match action.as_str() {
+        "show" => true,
+        "hide" => false,
+        _ => !showing,
+    };
+    if want != showing {
+        let _ = popover_set_showing(&target, want, state, ctx);
+    }
+    true
 }
 
 /// Dispatch a ToggleEvent-shaped event; returns false when a
 /// cancelable event was prevented. ToggleEvent constructor
 /// exists (M235); build through the global so instanceof and
 /// oldState/newState are the real interface's.
-fn dispatch_toggle_event(
+pub(crate) fn dispatch_toggle_event(
     node: &NodeRef,
     event_type: &str,
     old_state: &str,
@@ -637,7 +788,7 @@ fn dispatch_toggle_event(
         .property(js_string!("newState"), js_str(new_state), boa_engine::property::Attribute::all())
         .property(
             js_string!("cancelable"),
-            BoaValue::from(event_type == "beforetoggle"),
+            BoaValue::from(event_type == "beforetoggle" && new_state == "open"),
             boa_engine::property::Attribute::all(),
         )
         .build();

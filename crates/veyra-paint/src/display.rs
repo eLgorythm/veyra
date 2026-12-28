@@ -928,15 +928,21 @@ pub fn build_display_list_with_shaper_and_images(
         top_layer_current: None,
     };
     ctx.paint_box(root);
-    // M222 top layer: modal dialogs paint above everything,
-    // each preceded by its ::backdrop over the viewport.
+    // M222/M262 top layer: modal dialogs and open popovers
+    // paint above everything in shared top-seq order, each
+    // preceded by its ::backdrop over the viewport (dialog
+    // default dim; popover default transparent per UA sheet).
     let mut modals: Vec<&LayoutNode> = Vec::new();
-    collect_modal_dialogs(root, &mut modals);
-    modals.sort_by_key(|n| n.node.as_ref().map(|d| d.borrow().dialog_top_seq).unwrap_or(0));
+    collect_top_layer(root, &mut modals);
+    modals.sort_by_key(|n| n.node.as_ref().map(|d| {
+        let b = d.borrow();
+        if b.dialog_modal { b.dialog_top_seq } else { b.popover_top_seq }
+    }).unwrap_or(0));
     for modal in modals {
+        let is_dialog = modal.node.as_ref().is_some_and(|d| d.borrow().dialog_modal);
         let backdrop = modal.style.custom_properties.get("--veyra-backdrop")
             .and_then(|v| match v { CssValue::Color(c) => Some(PaintColor::from_css(c)), _ => None })
-            .unwrap_or(PaintColor::new(0, 0, 0, 26));
+            .unwrap_or(if is_dialog { PaintColor::new(0, 0, 0, 26) } else { PaintColor::new(0, 0, 0, 0) });
         if !backdrop.is_transparent() {
             ctx.list.items.push(DisplayItem::Background {
                 rect: LayoutRect::new(0.0, 0.0, tree.viewport.width, tree.viewport.height),
@@ -963,12 +969,15 @@ pub fn build_display_list_with_images(
     build_display_list_with_shaper_and_images(tree, &shaper, images, base_url, canvas_bitmaps, 1.0)
 }
 
-fn collect_modal_dialogs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
-    if node.node.as_ref().is_some_and(|d| d.borrow().dialog_modal) {
+fn collect_top_layer<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
+    if node.node.as_ref().is_some_and(|d| {
+        let b = d.borrow();
+        b.dialog_modal || b.popover_open
+    }) {
         out.push(node);
     }
     for child in &node.children {
-        collect_modal_dialogs(child, out);
+        collect_top_layer(child, out);
     }
 }
 
@@ -1014,9 +1023,10 @@ impl<'a> BuilderCtx<'a> {
 
 impl<'a> BuilderCtx<'a> {
     fn paint_box(&mut self, node: &LayoutNode) {
-        // M222: a modal dialog paints only in the top layer pass.
+        // M222/M262: a modal dialog / open popover paints only
+        // in the top layer pass.
         if let Some(dom) = &node.node {
-            if dom.borrow().dialog_modal {
+            if dom.borrow().dialog_modal || dom.borrow().popover_open {
                 let ptr = Rc::as_ptr(dom) as *const () as usize;
                 if self.top_layer_current != Some(ptr) {
                     return;
