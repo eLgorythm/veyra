@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M243 (2026-12-25).**
+> **Development status: work in progress, milestone M258 (2026-12-28).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -55,6 +55,20 @@ Veyra is a Cargo workspace of 15 crates. The pipeline is conventional —
 parse, style, layout, paint, composite — with each stage in its own crate
 and the public facade (`veyra-engine-api`) as the only API embedders program
 against.
+
+```mermaid
+flowchart LR
+    A[Parse<br/>HTML tokenizer + tree builder] --> B[Style<br/>CSS cascade + computed style]
+    B --> C[Layout<br/>block / inline / flex / grid]
+    C --> D[Paint<br/>display list + CPU raster]
+    D --> E[Composite<br/>layers + screenshot]
+    F[Boa JS] --> B
+    G[CDP / WebDriver BiDi] --> F
+```
+
+Rendered by the engine itself (`veyra paint`, M258 binary, no browser involved):
+
+![Veyra paint demo](docs/assets/veyra-paint-demo.png)
 
 | Crate | Responsibility |
 |---|---|
@@ -204,6 +218,12 @@ raw protocol checks, and the JS compatibility suite.
 | M250 | 2026-12-26 | BiDi emulation 1b: geolocation (+ navigator.geolocation API), mediaFeatures partial (2/29), network offline per tab + WebSocket disconnect, scripting per tab (62/69 commands known; emulation 14/14 known: 7 real, 3 partial, 4 unsupported) |
 | M251 | 2026-12-27 | customElements autonomous Tier 1: registry define/get/getName/whenDefined/upgrade, lifecycle connected/disconnected/attributeChanged/adopted, parser upgrade, :defined; customized built-ins/form-associated explicit NotSupportedError, ElementInternals absent |
 | M252 | 2026-12-27 | :valid/:invalid/:user-valid/:user-invalid + required/optional/read-only/read-write/placeholder-shown/default/indeterminate in selector matching and computed style (form/fieldset aggregation); getComputedStyle completed to all 72 modeled properties + derived border widths + margin/padding shorthand + custom properties in length/item/cssText, pseudo-element argument validated |
+| M253 | 2026-12-27 | Streams Tier 1: Readable/Writable/TransformStream, Blob.stream, Response/Request body streams over buffered bytes, TextEncoder/DecoderStream; BYOB/CompressionStream honest absent |
+| M254 | 2026-12-27 | EventSource Tier 1: streaming SSE client, reconnect with Last-Event-ID proven on idle page, permanent vs transient error split |
+| M255 | 2026-12-28 | Intl all locales via Boa `intl_bundled` (7 constructors; currency throws, percent wrong, RelativeTimeFormat absent — Boa partials labelled) |
+| M256 | 2026-12-28 | Canvas tier 2: shadow/filter applied in paint, createConicGradient, Path2D, TextMetrics, createImageBitmap, OffscreenCanvas; WebGL null honest |
+| M257 | 2026-12-28 | Media batch: TimeRanges buffered/seekable/played, track lists + addTextTrack/VTTCue, reflection fixes; no decoder, play() rejects honest |
+| M258 | 2026-12-28 | Web Animations API Tier 1: element.animate, KeyframeEffect timing/easing, getAnimations, animated values in computed style/layout/paint |
 
 ## Project Structure
 
