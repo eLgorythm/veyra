@@ -1,14 +1,25 @@
 # Veyra benchmark suite
 
-Deterministic local benchmark scenarios (JS, DOM, engine phases via
+Deterministic local benchmark scenarios (JS, DOM/page, engine phases via
 `veyra bench`, peak RSS). Run from repo root with a release build:
 
 ```sh
-cargo build --release --offline
-python3 tools/benchmark/run.py
+cargo build --release
+python3 tools/benchmark/run.py --note "fedora charger balanced"
 ```
+
+Suite v2 (2026-12-30): 2 warmup reps discarded before 7 timed reps
+(median/mean/min/max/stdev recorded), full engine scenario names
+(v1 truncated to the first token), µs rows converted, meta records
+host/platform/CPU count/binary size/date instead of a hardcoded note,
+and scenarios for Intl, TextEncoder, structuredClone, WAAPI seek +
+getComputedStyle, CSS animation seek, canvas2d, and :has/:is selectors.
+Fixtures are written to a temp dir, never into the repo tree.
 
 Results land in `tools/benchmark/results.json` and are recorded to the
 Benchmark Veyra dashboard. Numbers are this-machine baselines for
-regression comparison, not cross-browser claims. Run alone — never
-beside a milestone builder; CPU contention corrupts medians.
+regression comparison, not cross-browser claims. Always record the
+power condition in `--note` (charger vs battery changes medians on
+laptops — measured 1.59x on function calls) and never mix series
+across conditions. Run alone — never beside a milestone builder;
+CPU contention corrupts medians.
