@@ -2481,6 +2481,8 @@ pub(crate) struct HostState {
     /// M262: queued popover `toggle` events (spec task queue;
     /// drained by `tick` like dialog close).
     pub pending_popover_toggle: Vec<(veyra_dom::NodeRef, &'static str, &'static str)>,
+    /// M263: queued fullscreenchange/error tasks.
+    pub pending_fullscreen_events: Vec<(veyra_dom::NodeRef, &'static str)>,
     pub next_raf_id: u64,
     /// DOM node pointer (`Rc` address) → wrapper ref id in
     /// `__veyra_refs`. Preserves wrapper identity: the same node
@@ -2769,6 +2771,7 @@ impl HostState {
             raf_callbacks: HashMap::new(),
             pending_dialog_close: Vec::new(),
             pending_popover_toggle: Vec::new(),
+            pending_fullscreen_events: Vec::new(),
             next_raf_id: 1,
             wrapper_cache: HashMap::new(),
             listeners: HashMap::new(),
@@ -5642,6 +5645,15 @@ impl BoaRuntime {
                 &node, "toggle", old, new, &self.state, &mut self.context,
             );
         }
+        // M263: fullscreenchange/error are queued tasks,
+        // bubbling from the element.
+        let pending_fs: Vec<_> =
+            std::mem::take(&mut self.state.borrow_mut().pending_fullscreen_events);
+        for (node, name) in pending_fs {
+            crate::events::dispatch_js_event(
+                &mut self.context, &self.state, &node, name, true, false,
+            );
+        }
         // M236: coalesced selectionchange task. A hook moving
         // the selection range (mutation) also queues it via
         // the range's `changed` flag.
@@ -7061,6 +7073,19 @@ impl BoaRuntime {
         // modal closes first; else the modal dialog through
         // the cancelable `cancel` event (spec close watcher).
         if key == "Escape" {
+            // M263: fullscreen exits on Esc when it is the
+            // topmost top-layer element.
+            if let Some(fs) = crate::document_batch::topmost_fullscreen(&self.state) {
+                let fs_seq = fs.borrow().fullscreen_top_seq;
+                let pop_seq = crate::document_batch::topmost_popover(&self.state)
+                    .map(|p| p.borrow().popover_top_seq).unwrap_or(0);
+                let modal_seq2 = crate::dialog_bindings::topmost_modal(&self.state)
+                    .map(|d| d.borrow().dialog_top_seq).unwrap_or(0);
+                if fs_seq >= pop_seq && fs_seq >= modal_seq2 {
+                    crate::document_batch::fullscreen_exit(&self.state);
+                    return;
+                }
+            }
             let pop = crate::document_batch::topmost_popover(&self.state)
                 .filter(|p| crate::document_batch::popover_kind(p) != Some("manual"));
             let modal_seq = crate::dialog_bindings::topmost_modal(&self.state)

@@ -375,6 +375,9 @@ pub struct Node {
     /// M262: top-layer sequence for an open popover; shares
     /// the sequence space with `dialog_top_seq`.
     pub popover_top_seq: u64,
+    /// M263: fullscreen state + shared top-layer sequence.
+    pub fullscreen: bool,
+    pub fullscreen_top_seq: u64,
     /// M239: live CSSOM sheet state for a `<style>`/`<link>`
     /// element (a `veyra_css::cssom::SheetRef`, type-erased —
     /// `veyra-dom` depends on nothing, so the concrete type
@@ -429,6 +432,8 @@ impl Node {
             dialog_top_seq: 0,
             popover_open: false,
             popover_top_seq: 0,
+            fullscreen: false,
+            fullscreen_top_seq: 0,
             sheet_state: None,
             adopted_sheets: None,
             html_document: false,

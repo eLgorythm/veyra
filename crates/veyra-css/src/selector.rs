@@ -37,6 +37,7 @@ pub enum PseudoClass {
     Modal,
     Defined,
     PopoverOpen,
+    Fullscreen,
     // M252: form validity + sibling pseudos.
     Valid,
     Invalid,
@@ -225,6 +226,7 @@ impl CompoundSelector {
                 PseudoClass::Empty => "empty".to_string(),
                 PseudoClass::Modal => "modal".to_string(),
                 PseudoClass::PopoverOpen => "popover-open".to_string(),
+                PseudoClass::Fullscreen => "fullscreen".to_string(),
                 PseudoClass::Defined => "defined".to_string(),
                 PseudoClass::Valid => "valid".to_string(),
                 PseudoClass::Invalid => "invalid".to_string(),
@@ -580,6 +582,7 @@ impl SelParser {
                         "popover-open" => {
                             comp.pseudo_classes.push(PseudoClass::PopoverOpen)
                         }
+                        "fullscreen" => comp.pseudo_classes.push(PseudoClass::Fullscreen),
                         "defined" => comp.pseudo_classes.push(PseudoClass::Defined),
                         "valid" => comp.pseudo_classes.push(PseudoClass::Valid),
                         "invalid" => comp.pseudo_classes.push(PseudoClass::Invalid),
