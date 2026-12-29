@@ -792,6 +792,57 @@ pub fn matches_indeterminate(node: &NodeRef) -> bool {
     }
 }
 
+/// M264 `:checked` (HTML): checkbox/radio whose checkedness is
+/// true (live overlay wins over the attribute), or an `option`
+/// whose selectedness is true (attribute; live selection state
+/// lives in the JS select overlay — recorded remainder).
+pub fn matches_checked(node: &NodeRef) -> bool {
+    match tag(node).as_deref() {
+        Some("input") => {
+            matches!(input_type(node).as_str(), "checkbox" | "radio") && is_checked(node)
+        }
+        Some("option") => has_attr(node, "selected"),
+        _ => false,
+    }
+}
+
+/// Elements that can be disabled (HTML §`:disabled`): button,
+/// input, select, textarea, optgroup, option, fieldset.
+fn can_be_disabled(node: &NodeRef) -> bool {
+    matches!(
+        tag(node).as_deref(),
+        Some("button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset")
+    )
+}
+
+/// M264 `:disabled`: can-be-disabled and actually disabled
+/// (own attribute or disabled fieldset ancestor, first-legend
+/// exception included via `effectively_disabled`). An `option`
+/// is also disabled by a disabled `optgroup` ancestor.
+pub fn matches_disabled(node: &NodeRef) -> bool {
+    if !can_be_disabled(node) {
+        return false;
+    }
+    if effectively_disabled(node) {
+        return true;
+    }
+    if tag(node).as_deref() == Some("option") {
+        let mut cur = parent_node(node);
+        while let Some(p) = cur {
+            if tag(&p).as_deref() == Some("optgroup") && has_attr(&p, "disabled") {
+                return true;
+            }
+            cur = parent_node(&p);
+        }
+    }
+    false
+}
+
+/// M264 `:enabled`: can-be-disabled and not disabled.
+pub fn matches_enabled(node: &NodeRef) -> bool {
+    can_be_disabled(node) && !matches_disabled(node)
+}
+
 /// Bitmask of every M252 pseudo answer, for the style
 /// sharing key: two elements with the same key inputs but
 /// different validity state must not share computed style
@@ -810,6 +861,11 @@ pub fn pseudo_signature(node: &NodeRef) -> u16 {
         matches_placeholder_shown(node),
         matches_default(node),
         matches_indeterminate(node),
+        // M264: live checked/disabled state (overlay + fieldset
+        // ancestry) is not in the element's own attributes.
+        matches_checked(node),
+        matches_disabled(node),
+        matches_enabled(node),
     ]
     .into_iter()
     .enumerate()

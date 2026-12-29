@@ -378,6 +378,21 @@ pub struct Node {
     /// M263: fullscreen state + shared top-layer sequence.
     pub fullscreen: bool,
     pub fullscreen_top_seq: u64,
+    /// M264: interaction state for selector matching (spec
+    /// internal slots, dialog_modal pattern). `focused` /
+    /// `focus_visible` on the focused element only;
+    /// `focus_within` / `hover` / `active` on the target AND
+    /// its ancestors (Selectors 4 semantics), maintained by
+    /// the focus/mouse paths that own the state.
+    pub focused: bool,
+    pub focus_visible: bool,
+    pub focus_within: bool,
+    pub hover: bool,
+    pub active: bool,
+    /// M264: on a Document node, the current URL fragment
+    /// (percent-decoded, no `#`) for `:target`; `None` = no
+    /// fragment. Maintained by the engine navigation paths.
+    pub document_fragment: Option<String>,
     /// M239: live CSSOM sheet state for a `<style>`/`<link>`
     /// element (a `veyra_css::cssom::SheetRef`, type-erased —
     /// `veyra-dom` depends on nothing, so the concrete type
@@ -434,6 +449,12 @@ impl Node {
             popover_top_seq: 0,
             fullscreen: false,
             fullscreen_top_seq: 0,
+            focused: false,
+            focus_visible: false,
+            focus_within: false,
+            hover: false,
+            active: false,
+            document_fragment: None,
             sheet_state: None,
             adopted_sheets: None,
             html_document: false,

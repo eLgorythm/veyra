@@ -1467,10 +1467,56 @@ fn find_body(root: &NodeRef) -> Option<NodeRef> {
 /// `focusout`, then `blur`), and the new one receives `focus`
 /// then `focusin`. `focus` / `blur` do not bubble; `focusin` /
 /// `focusout` do.
+/// M264: maintain the selector interaction flags on the node
+/// (focused/focus_visible) and its ancestor chain
+/// (focus_within), then bump the style generation so the next
+/// style read restyles (`:focus` & friends).
+fn set_focus_flags(node: &NodeRef, focused: bool, visible: bool) {
+    {
+        let mut b = node.borrow_mut();
+        b.focused = focused;
+        b.focus_visible = focused && visible;
+    }
+    let mut cur = Some(node.clone());
+    while let Some(n) = cur {
+        n.borrow_mut().focus_within = focused;
+        cur = veyra_dom::parent_node(&n);
+    }
+}
+
+/// M264 `:focus-visible` heuristic for non-keyboard focus:
+/// text-entry elements match even on mouse/programmatic focus
+/// (HTML spec), others only via keyboard navigation.
+fn focus_visible_heuristic(node: &NodeRef) -> bool {
+    let b = node.borrow();
+    match b.tag_name_lower().as_deref() {
+        Some("textarea") => true,
+        Some("input") => matches!(
+            b.get_attribute("type").unwrap_or("text").to_ascii_lowercase().as_str(),
+            "text" | "search" | "url" | "tel" | "email" | "password" | "date"
+                | "month" | "week" | "time" | "datetime-local" | "number"
+        ),
+        _ => b
+            .get_attribute("contenteditable")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("false")),
+    }
+}
+
 pub(crate) fn focus_element(
     state: &Rc<RefCell<HostState>>,
     node: &NodeRef,
     ctx: &mut Context,
+) {
+    focus_element_visible(state, node, ctx, None);
+}
+
+/// M264: `visible = Some(true)` for keyboard (Tab) focus,
+/// `None` for the mouse/programmatic heuristic.
+pub(crate) fn focus_element_visible(
+    state: &Rc<RefCell<HostState>>,
+    node: &NodeRef,
+    ctx: &mut Context,
+    visible: Option<bool>,
 ) {
     if !is_focusable(node) || !is_connected_node(node) {
         return;
@@ -1501,6 +1547,8 @@ pub(crate) fn focus_element(
         set_input_state(node, state, s);
     }
     state.borrow_mut().shared.borrow_mut().active_element = Some(node.clone());
+    set_focus_flags(node, true, visible.unwrap_or_else(|| focus_visible_heuristic(node)));
+    bump_style_generation(state);
     crate::events::dispatch_js_event(ctx, state, node, "focus", false, false);
     crate::events::dispatch_js_event(ctx, state, node, "focusin", true, false);
 }
@@ -1515,6 +1563,8 @@ pub(crate) fn blur_focused(state: &Rc<RefCell<HostState>>, ctx: &mut Context) {
     let Some(current) = state.borrow_mut().shared.borrow_mut().active_element.take() else {
         return;
     };
+    set_focus_flags(&current, false, false);
+    bump_style_generation(state);
     if is_input_or_textarea(&current) {
         let s = ensure_input_state(&current, state);
         if s.value != s.value_at_focus {

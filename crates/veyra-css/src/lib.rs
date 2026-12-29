@@ -21,7 +21,7 @@ pub use error::CssError;
 pub use media::{container_condition_applies, media_query_applies, ColorScheme, ReducedMotion, Viewport};
 pub use selector::{
     parse_nth, AttrOp, AttrSelector, Combinator, ComplexSelector,
-    CompoundSelector, PseudoClass, PseudoElement, SelectorList, TypeSelector,
+    CompoundSelector, PseudoClass, PseudoElement, RelativeSelector, SelectorList, TypeSelector,
 };
 pub use stylesheet::{
     parse_inline_style, CssRule, CssStyleDeclaration, Declaration, KeyframeRule, StyleRule,

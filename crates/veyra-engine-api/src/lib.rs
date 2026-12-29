@@ -1402,6 +1402,10 @@ pub struct Engine {
     container_feedback: bool,
     /// M235: last host mouse position (movementX/Y delta).
     last_mouse_pos: Option<(f64, f64)>,
+    /// M264: current :hover / :active chains (target +
+    /// ancestors), so a mouse move can clear the old chain.
+    hover_chain: Vec<NodeRef>,
+    active_chain: Vec<NodeRef>,
     /// Owned HTTP client (real `HyperClient` with the `network`
     /// feature, `NullClient` without it or when client construction
     /// fails). Built once; every fetch blocks on its runtime.
@@ -2048,6 +2052,8 @@ impl Engine {
             compositor_dirty: false,
             container_feedback: false,
             last_mouse_pos: None,
+            hover_chain: Vec::new(),
+            active_chain: Vec::new(),
             http_client,
             resource_loaders: RefCell::new(HashMap::new()),
             loader_max_resources: 512,
@@ -5078,6 +5084,14 @@ impl Engine {
                 }
             }
         }
+        // M264: :target follows the fragment before hashchange
+        // handlers can read style.
+        if let Some(doc) = self.browser.active_tab().document.as_ref() {
+            let root = doc.root.clone();
+            if sync_document_fragment(&root, href) {
+                self.mark_style_dirty();
+            }
+        }
         if let Some(tab_js) = self.js_runtimes.get_mut(&tab_id) {
             if let Some(mut runtime) = tab_js.runtime_mut() {
                 runtime.set_document_url(href.to_string());
@@ -7289,6 +7303,38 @@ impl Engine {
     /// into a child frame when the hit target is its iframe
     /// element (translated to frame-local). Events dispatch in
     /// the owning frame's runtime; mousedown focus likewise.
+    /// M264: set/clear a selector interaction flag on `target`
+    /// + ancestors; returns the new chain. Marks styles dirty
+    /// when the chain actually changed.
+    fn set_interaction_chain(
+        &mut self,
+        old: Vec<NodeRef>,
+        target: Option<&NodeRef>,
+        flag: fn(&mut veyra_dom::Node) -> &mut bool,
+    ) -> Vec<NodeRef> {
+        let mut chain: Vec<NodeRef> = Vec::new();
+        let mut cur = target.cloned();
+        while let Some(n) = cur {
+            if n.borrow().is_element() {
+                chain.push(n.clone());
+            }
+            cur = veyra_dom::parent_node(&n);
+        }
+        let same = old.len() == chain.len()
+            && old.iter().zip(&chain).all(|(a, b)| Rc::ptr_eq(a, b));
+        if same {
+            return old;
+        }
+        for n in &old {
+            *flag(&mut n.borrow_mut()) = false;
+        }
+        for n in &chain {
+            *flag(&mut n.borrow_mut()) = true;
+        }
+        self.mark_style_dirty();
+        chain
+    }
+
     pub fn dispatch_mouse_event_in_frame(
         &mut self,
         frame: Option<u64>,
@@ -7303,7 +7349,13 @@ impl Engine {
         self.layout_before_js();
         let (target, frame, x, y) = match self.hit_in_frame(frame, x, y) {
             Some(hit) => hit,
-            None => return,
+            None => {
+                // M264: pointer left every element — :hover ends.
+                let old_hover = std::mem::take(&mut self.hover_chain);
+                self.hover_chain =
+                    self.set_interaction_chain(old_hover, None, |n| &mut n.hover);
+                return;
+            }
         };
         let detail = match kind {
             MouseEventKind::Moved => 0,
@@ -7314,6 +7366,17 @@ impl Engine {
             None => (0.0, 0.0),
         };
         self.last_mouse_pos = Some((x, y));
+        // M264: :hover follows the hit target (+ ancestors) on
+        // every mouse event; :active is set on press (before
+        // mousedown handlers read style) and cleared after
+        // release dispatch below.
+        let old_hover = std::mem::take(&mut self.hover_chain);
+        self.hover_chain = self.set_interaction_chain(old_hover, Some(&target), |n| &mut n.hover);
+        if matches!(kind, MouseEventKind::Pressed) {
+            let old_active = std::mem::take(&mut self.active_chain);
+            self.active_chain =
+                self.set_interaction_chain(old_active, Some(&target), |n| &mut n.active);
+        }
         let init = MouseEventInit {
             bubbles: true,
             cancelable: true,
@@ -7389,6 +7452,9 @@ impl Engine {
                 if click_count == 2 {
                     dispatch(self, "dblclick");
                 }
+                // M264: :active ends with the release.
+                let old_active = std::mem::take(&mut self.active_chain);
+                self.active_chain = self.set_interaction_chain(old_active, None, |n| &mut n.active);
             }
         }
         self.after_js();
@@ -7861,6 +7927,23 @@ impl Engine {
     pub fn computed_styles(&mut self) -> &StyleMap {
         // M250: active tab's media override drives the pass.
         self.sync_active_media();
+        // M264: :target fragment sync (initial load and any
+        // navigation path that did not go through
+        // apply_fragment_only).
+        {
+            let root = self
+                .browser
+                .active_tab()
+                .document
+                .as_ref()
+                .map(|doc| doc.root.clone());
+            let url = self.browser.active_tab().url.clone();
+            if let Some(root) = root {
+                if sync_document_fragment(&root, &url) {
+                    self.mark_style_dirty();
+                }
+            }
+        }
         let Some(doc) = self.browser.active_tab().document.as_ref() else {
             // No document: return an empty map stored in self.
             if self.style_map.is_none() {
@@ -12890,5 +12973,45 @@ mod tests {
             engine.preload.is_some(),
             "no preload without a hook — fork refused?"
         );
+    }
+}
+
+/// Percent-decode a URL fragment for `:target` id comparison
+/// (invalid sequences stay literal).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] as char).is_ascii_hexdigit()
+            && (bytes[i + 2] as char).is_ascii_hexdigit()
+        {
+            let hi = (bytes[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+            let lo = (bytes[i + 2] as char).to_digit(16).unwrap_or(0) as u8;
+            out.push(hi * 16 + lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+
+/// M264: sync the Document node's fragment (for `:target`)
+/// from `url`; returns true when it changed.
+fn sync_document_fragment(root: &NodeRef, url: &str) -> bool {
+    let fragment = veyra_core::parse_url(url)
+        .ok()
+        .and_then(|u| u.fragment)
+        .map(|f| percent_decode(&f));
+    if root.borrow().document_fragment != fragment {
+        root.borrow_mut().document_fragment = fragment;
+        true
+    } else {
+        false
     }
 }

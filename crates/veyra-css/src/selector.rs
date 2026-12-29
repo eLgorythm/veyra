@@ -1,6 +1,7 @@
 //! Selector AST + parsing (no matching here, no regex).
-//! Grammar: Selectors 3 subset — see plan. Namespaces (`*|div`) are
-//! rejected as a parse error (documented gap).
+//! Grammar: Selectors 4 subset (M264: state pseudos, complex
+//! `:is`/`:where`/`:not`, relative `:has`). Namespaces (`*|div`)
+//! are rejected as a parse error (documented gap).
 use crate::error::CssError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +32,34 @@ pub enum PseudoClass {
     NthChild(i32, i32),
     NthLastChild(i32, i32),
     NthOfType(i32, i32),
-    Not(Box<CompoundSelector>),
+    NthLastOfType(i32, i32),
+    OnlyOfType,
+    /// M264: complex selector list (Selectors 4). Specificity =
+    /// max argument. Not forgiving: an invalid argument makes
+    /// the whole selector invalid.
+    Not(Vec<ComplexSelector>),
+    /// M264: forgiving selector list; specificity = max argument.
+    Is(Vec<ComplexSelector>),
+    /// M264: forgiving selector list; specificity = zero.
+    Where(Vec<ComplexSelector>),
+    /// M264: relative selector list; specificity = max argument.
+    Has(Vec<RelativeSelector>),
+    // M264: interaction / form state.
+    Hover,
+    Active,
+    Focus,
+    FocusVisible,
+    FocusWithin,
+    Checked,
+    Disabled,
+    Enabled,
+    Link,
+    AnyLink,
+    /// Privacy: never matches (Selectors 4 / HTML).
+    Visited,
+    Target,
+    Lang(String),
+    Dir(String),
     Root,
     Empty,
     Modal,
@@ -88,6 +116,27 @@ pub struct ComplexSelector {
     pub parts: Vec<(Option<Combinator>, CompoundSelector)>,
 }
 
+/// M264: one `:has()` argument — a complex selector anchored to
+/// the scoping element by `combinator` (Descendant when omitted,
+/// per Selectors 4 relative-selector desugaring `:scope <comb>
+/// <complex>`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelativeSelector {
+    pub combinator: Combinator,
+    pub complex: ComplexSelector,
+}
+
+impl RelativeSelector {
+    pub fn to_css(&self) -> String {
+        match self.combinator {
+            Combinator::Descendant => self.complex.to_css(),
+            Combinator::Child => format!("> {}", self.complex.to_css()),
+            Combinator::AdjacentSibling => format!("+ {}", self.complex.to_css()),
+            Combinator::GeneralSibling => format!("~ {}", self.complex.to_css()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectorList(pub Vec<ComplexSelector>);
 
@@ -132,6 +181,27 @@ impl ComplexSelector {
     }
 }
 
+fn max_arg_specificity(args: &[ComplexSelector], depth: usize) -> (u32, u32, u32) {
+    let refs: Vec<&ComplexSelector> = args.iter().collect();
+    max_arg_specificity_refs(&refs, depth)
+}
+
+fn max_arg_specificity_refs(args: &[&ComplexSelector], depth: usize) -> (u32, u32, u32) {
+    if depth > MAX_NOT_DEPTH {
+        return (0, 0, 0);
+    }
+    args.iter()
+        .map(|complex| {
+            let (mut a, mut b, mut c) = (0, 0, 0);
+            for (_, comp) in &complex.parts {
+                comp.add_specificity_depth(&mut a, &mut b, &mut c, depth);
+            }
+            (a, b, c)
+        })
+        .max()
+        .unwrap_or((0, 0, 0))
+}
+
 impl CompoundSelector {
     fn add_specificity(&self, a: &mut u32, b: &mut u32, c: &mut u32) {
         self.add_specificity_depth(a, b, c, 0);
@@ -147,13 +217,25 @@ impl CompoundSelector {
         *b += self.classes.len() as u32 + self.attrs.len() as u32;
         for pc in &self.pseudo_classes {
             match pc {
-                PseudoClass::Not(inner) => {
-                    let (mut ia, mut ib, mut ic) = (0, 0, 0);
-                    inner.add_specificity_depth(&mut ia, &mut ib, &mut ic, depth + 1);
+                // M264 Selectors 4: :is/:not/:has contribute the
+                // specificity of their most specific argument
+                // (the pseudo-class itself adds nothing);
+                // :where contributes zero.
+                PseudoClass::Not(args) | PseudoClass::Is(args) => {
+                    let (ia, ib, ic) = max_arg_specificity(args, depth + 1);
                     *a += ia;
                     *b += ib;
                     *c += ic;
                 }
+                PseudoClass::Has(args) => {
+                    let complexes: Vec<&ComplexSelector> =
+                        args.iter().map(|r| &r.complex).collect();
+                    let (ia, ib, ic) = max_arg_specificity_refs(&complexes, depth + 1);
+                    *a += ia;
+                    *b += ib;
+                    *c += ic;
+                }
+                PseudoClass::Where(_) => {}
                 _ => *b += 1,
             }
         }
@@ -221,7 +303,40 @@ impl CompoundSelector {
                 PseudoClass::NthChild(a, b) => format!("nth-child({})", nth_to_string(*a, *b)),
                 PseudoClass::NthLastChild(a, b) => format!("nth-last-child({})", nth_to_string(*a, *b)),
                 PseudoClass::NthOfType(a, b) => format!("nth-of-type({})", nth_to_string(*a, *b)),
-                PseudoClass::Not(inner) => format!("not({})", inner.to_css_depth(depth + 1)),
+                PseudoClass::NthLastOfType(a, b) => {
+                    format!("nth-last-of-type({})", nth_to_string(*a, *b))
+                }
+                PseudoClass::OnlyOfType => "only-of-type".to_string(),
+                PseudoClass::Not(args) => format!(
+                    "not({})",
+                    args.iter().map(|c| c.to_css()).collect::<Vec<_>>().join(", ")
+                ),
+                PseudoClass::Is(args) => format!(
+                    "is({})",
+                    args.iter().map(|c| c.to_css()).collect::<Vec<_>>().join(", ")
+                ),
+                PseudoClass::Where(args) => format!(
+                    "where({})",
+                    args.iter().map(|c| c.to_css()).collect::<Vec<_>>().join(", ")
+                ),
+                PseudoClass::Has(args) => format!(
+                    "has({})",
+                    args.iter().map(|r| r.to_css()).collect::<Vec<_>>().join(", ")
+                ),
+                PseudoClass::Hover => "hover".to_string(),
+                PseudoClass::Active => "active".to_string(),
+                PseudoClass::Focus => "focus".to_string(),
+                PseudoClass::FocusVisible => "focus-visible".to_string(),
+                PseudoClass::FocusWithin => "focus-within".to_string(),
+                PseudoClass::Checked => "checked".to_string(),
+                PseudoClass::Disabled => "disabled".to_string(),
+                PseudoClass::Enabled => "enabled".to_string(),
+                PseudoClass::Link => "link".to_string(),
+                PseudoClass::AnyLink => "any-link".to_string(),
+                PseudoClass::Visited => "visited".to_string(),
+                PseudoClass::Target => "target".to_string(),
+                PseudoClass::Lang(l) => format!("lang({l})"),
+                PseudoClass::Dir(d) => format!("dir({d})"),
                 PseudoClass::Root => "root".to_string(),
                 PseudoClass::Empty => "empty".to_string(),
                 PseudoClass::Modal => "modal".to_string(),
@@ -468,6 +583,146 @@ impl SelParser {
         Ok(SelectorList(list))
     }
 
+    /// M264: selector list inside `:is`/`:where`/`:not` (`(` already
+    /// consumed, consumes the closing `)`). Forgiving lists
+    /// (`:is`/`:where`) drop invalid arguments; `:not` propagates
+    /// the error. An empty list is always invalid; a forgiving
+    /// list whose arguments are all invalid yields an empty vec
+    /// (matches nothing, still a valid selector).
+    fn parse_selector_list_arg(
+        &mut self,
+        forgiving: bool,
+    ) -> Result<Vec<ComplexSelector>, CssError> {
+        let mut out = Vec::new();
+        let mut saw_any = false;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(')') => {
+                    self.pos += 1;
+                    if !saw_any {
+                        return Err(self.err("empty selector list argument"));
+                    }
+                    return Ok(out);
+                }
+                None => return Err(self.err("unterminated functional pseudo-class")),
+                _ => {}
+            }
+            saw_any = true;
+            let start = self.pos;
+            match self.parse_complex() {
+                Ok(complex) if !complex_has_pseudo_element(&complex) => out.push(complex),
+                Ok(_) if forgiving => {}
+                Ok(_) => {
+                    return Err(self.err("pseudo-elements are not allowed here"));
+                }
+                Err(e) => {
+                    if !forgiving {
+                        return Err(e);
+                    }
+                    self.pos = start;
+                    self.recover_to_list_sep()?;
+                }
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.pos += 1;
+                }
+                Some(')') => {}
+                _ => {
+                    if !forgiving {
+                        return Err(self.err("expected `,` or `)` in selector list argument"));
+                    }
+                    self.recover_to_list_sep()?;
+                    if self.peek() == Some(',') {
+                        self.pos += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// M264: relative selector list inside `:has` (`(` consumed,
+    /// consumes `)`). Not forgiving; `:has` inside `:has` and
+    /// pseudo-elements are invalid.
+    fn parse_relative_list(&mut self) -> Result<Vec<RelativeSelector>, CssError> {
+        let mut out = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(')') => {
+                    self.pos += 1;
+                    if out.is_empty() {
+                        return Err(self.err("empty :has() argument"));
+                    }
+                    return Ok(out);
+                }
+                None => return Err(self.err("unterminated :has()")),
+                _ => {}
+            }
+            let combinator = match self.peek() {
+                Some('>') => {
+                    self.pos += 1;
+                    Combinator::Child
+                }
+                Some('+') => {
+                    self.pos += 1;
+                    Combinator::AdjacentSibling
+                }
+                Some('~') => {
+                    self.pos += 1;
+                    Combinator::GeneralSibling
+                }
+                _ => Combinator::Descendant,
+            };
+            self.skip_ws();
+            let complex = self.parse_complex()?;
+            if complex_has_pseudo_element(&complex) {
+                return Err(self.err("pseudo-elements are not allowed in :has()"));
+            }
+            if complex_contains_has(&complex) {
+                return Err(self.err(":has() cannot be nested inside :has()"));
+            }
+            out.push(RelativeSelector { combinator, complex });
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.pos += 1;
+                }
+                Some(')') => {}
+                _ => return Err(self.err("expected `,` or `)` in :has() argument")),
+            }
+        }
+    }
+
+    /// Forgiving-list recovery: skip to the next top-level `,` or
+    /// `)` (not consumed), honoring nested parens/brackets/strings.
+    fn recover_to_list_sep(&mut self) -> Result<(), CssError> {
+        let mut depth = 0usize;
+        loop {
+            match self.peek() {
+                None => return Err(self.err("unterminated functional pseudo-class")),
+                Some('"') | Some('\'') => {
+                    self.parse_string()?;
+                }
+                Some('(') | Some('[') => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                Some(')') if depth == 0 => return Ok(()),
+                Some(')') | Some(']') => {
+                    depth = depth.saturating_sub(1);
+                    self.pos += 1;
+                }
+                Some(',') if depth == 0 => return Ok(()),
+                Some(_) => {
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
     fn parse_complex(&mut self) -> Result<ComplexSelector, CssError> {
         let mut parts = Vec::new();
         let first = self.parse_compound()?;
@@ -493,7 +748,7 @@ impl SelParser {
                     let comp = self.parse_compound()?;
                     parts.push((Some(Combinator::GeneralSibling), comp));
                 }
-                Some(',') | None => break,
+                Some(',') | Some(')') | None => break,
                 Some(_) if had_ws => {
                     let comp = self.parse_compound()?;
                     parts.push((Some(Combinator::Descendant), comp));
@@ -599,7 +854,70 @@ impl SelParser {
                         "indeterminate" => {
                             comp.pseudo_classes.push(PseudoClass::Indeterminate)
                         }
-                        "nth-child" | "nth-last-child" | "nth-of-type" => {
+                        "only-of-type" => comp.pseudo_classes.push(PseudoClass::OnlyOfType),
+                        "hover" => comp.pseudo_classes.push(PseudoClass::Hover),
+                        "active" => comp.pseudo_classes.push(PseudoClass::Active),
+                        "focus" => comp.pseudo_classes.push(PseudoClass::Focus),
+                        "focus-visible" => comp.pseudo_classes.push(PseudoClass::FocusVisible),
+                        "focus-within" => comp.pseudo_classes.push(PseudoClass::FocusWithin),
+                        "checked" => comp.pseudo_classes.push(PseudoClass::Checked),
+                        "disabled" => comp.pseudo_classes.push(PseudoClass::Disabled),
+                        "enabled" => comp.pseudo_classes.push(PseudoClass::Enabled),
+                        "link" => comp.pseudo_classes.push(PseudoClass::Link),
+                        "any-link" => comp.pseudo_classes.push(PseudoClass::AnyLink),
+                        "visited" => comp.pseudo_classes.push(PseudoClass::Visited),
+                        "target" => comp.pseudo_classes.push(PseudoClass::Target),
+                        "lang" | "dir" => {
+                            self.skip_ws();
+                            if self.bump() != Some('(') {
+                                return Err(self.err("expected `(` after functional pseudo-class"));
+                            }
+                            self.skip_ws();
+                            let arg = match self.peek() {
+                                Some('"') | Some('\'') => self.parse_string()?,
+                                _ => self.parse_ident()?,
+                            };
+                            self.skip_ws();
+                            if self.bump() != Some(')') {
+                                return Err(self.err("expected `)` after pseudo-class argument"));
+                            }
+                            let arg = arg.to_ascii_lowercase();
+                            if name == "dir" && arg != "ltr" && arg != "rtl" {
+                                return Err(self.err(":dir() takes ltr or rtl"));
+                            }
+                            comp.pseudo_classes.push(if name == "lang" {
+                                PseudoClass::Lang(arg)
+                            } else {
+                                PseudoClass::Dir(arg)
+                            });
+                        }
+                        "is" | "where" | "not" | "has" => {
+                            self.skip_ws();
+                            if self.bump() != Some('(') {
+                                return Err(self.err("expected `(` after functional pseudo-class"));
+                            }
+                            if self.depth >= MAX_NOT_DEPTH {
+                                return Err(self.err("functional pseudo-class nested too deep"));
+                            }
+                            self.depth += 1;
+                            let parsed = match name.as_str() {
+                                "has" => self.parse_relative_list().map(|args| {
+                                    PseudoClass::Has(args)
+                                }),
+                                "not" => self
+                                    .parse_selector_list_arg(false)
+                                    .map(PseudoClass::Not),
+                                "is" => self
+                                    .parse_selector_list_arg(true)
+                                    .map(PseudoClass::Is),
+                                _ => self
+                                    .parse_selector_list_arg(true)
+                                    .map(PseudoClass::Where),
+                            };
+                            self.depth -= 1;
+                            comp.pseudo_classes.push(parsed?);
+                        }
+                        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
                             self.skip_ws();
                             if self.bump() != Some('(') {
                                 return Err(self.err("expected `(` after nth pseudo-class"));
@@ -610,33 +928,10 @@ impl SelParser {
                             let pc = match name.as_str() {
                                 "nth-child" => PseudoClass::NthChild(a, b),
                                 "nth-last-child" => PseudoClass::NthLastChild(a, b),
+                                "nth-last-of-type" => PseudoClass::NthLastOfType(a, b),
                                 _ => PseudoClass::NthOfType(a, b),
                             };
                             comp.pseudo_classes.push(pc);
-                        }
-                        "not" => {
-                            self.skip_ws();
-                            if self.bump() != Some('(') {
-                                return Err(self.err("expected `(` after :not"));
-                            }
-                            // H19: parse the inner compound in
-                            // place (the old read-until-paren +
-                            // reparse copied the remaining input
-                            // at every nesting level: O(n^2)) and
-                            // cap the nesting depth.
-                            if self.depth >= MAX_NOT_DEPTH {
-                                return Err(self.err(":not() nested too deep"));
-                            }
-                            self.depth += 1;
-                            self.skip_ws();
-                            let inner_comp = self.parse_compound();
-                            self.depth -= 1;
-                            let inner_comp = inner_comp?;
-                            self.skip_ws();
-                            if self.bump() != Some(')') {
-                                return Err(self.err(":not() takes a single compound selector (no combinators)"));
-                            }
-                            comp.pseudo_classes.push(PseudoClass::Not(Box::new(inner_comp)));
                         }
                         _ => return Err(self.err(&format!("unknown pseudo-class `:{name}`"))),
                     }
@@ -746,6 +1041,23 @@ impl SelParser {
     }
 }
 
+fn complex_has_pseudo_element(complex: &ComplexSelector) -> bool {
+    complex.parts.iter().any(|(_, c)| c.pseudo_element.is_some())
+}
+
+fn complex_contains_has(complex: &ComplexSelector) -> bool {
+    fn compound_contains_has(c: &CompoundSelector) -> bool {
+        c.pseudo_classes.iter().any(|pc| match pc {
+            PseudoClass::Has(_) => true,
+            PseudoClass::Not(args) | PseudoClass::Is(args) | PseudoClass::Where(args) => {
+                args.iter().any(complex_contains_has)
+            }
+            _ => false,
+        })
+    }
+    complex.parts.iter().any(|(_, c)| compound_contains_has(c))
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_' || (c as u32) >= 0x80
 }
@@ -794,20 +1106,45 @@ mod tests {
     }
 
     // M203 A200-H19: 50k nested :not() is a parse error, not a
-    // stack overflow (and not O(n^2) copying); ordinary nesting
-    // and combinator rejection are unchanged.
+    // stack overflow (and not O(n^2) copying). M264: :not takes
+    // a complex selector list (Selectors 4).
     #[test]
     fn deeply_nested_not_is_capped_not_crashing() {
         let deep = format!("{}div{}", ":not(".repeat(50_000), ")".repeat(50_000));
         assert!(SelectorList::parse(&deep).is_err());
         assert!(SelectorList::parse("div:not(:not(.x))").is_ok());
-        assert!(SelectorList::parse("div:not(span > p)").is_err());
-        assert!(SelectorList::parse("div:not(.x, .y)").is_err());
+        assert!(SelectorList::parse("div:not(span > p)").is_ok());
+        assert!(SelectorList::parse("div:not(.x, .y)").is_ok());
         assert!(SelectorList::parse("div:not()").is_err());
+        assert!(SelectorList::parse("div:not(:bogus)").is_err());
         assert_eq!(
             SelectorList::parse("div:not(.x)").unwrap().to_css(),
             "div:not(.x)"
         );
+    }
+
+    #[test]
+    fn m264_functional_specificity_and_forgiving() {
+        // :is/:not/:has = max argument; :where = zero.
+        assert_eq!(SelectorList::parse(":is(#a, .b)").unwrap().specificity(), (1, 0, 0));
+        assert_eq!(SelectorList::parse(":where(#a, .b)").unwrap().specificity(), (0, 0, 0));
+        assert_eq!(SelectorList::parse("div:not(#a)").unwrap().specificity(), (1, 0, 1));
+        assert_eq!(SelectorList::parse("div:has(> .x)").unwrap().specificity(), (0, 1, 1));
+        assert_eq!(SelectorList::parse(":hover:focus").unwrap().specificity(), (0, 2, 0));
+        // Forgiving: invalid :is/:where arguments drop, valid stay.
+        let s = SelectorList::parse(":is(.a, :bogus, div > )").unwrap();
+        assert_eq!(s.to_css(), ":is(.a)");
+        assert!(SelectorList::parse(":is(:bogus)").is_ok());
+        assert!(SelectorList::parse(":is()").is_err());
+        assert!(SelectorList::parse(":has(:has(.x))").is_err());
+        assert!(SelectorList::parse(":has(> .x, + .y, .z)").is_ok());
+        assert_eq!(
+            SelectorList::parse("div:has(> .x)").unwrap().to_css(),
+            "div:has(> .x)"
+        );
+        assert!(SelectorList::parse("a:any-link:visited").is_ok());
+        assert!(SelectorList::parse(":lang(en):dir(rtl)").is_ok());
+        assert!(SelectorList::parse(":dir(sideways)").is_err());
     }
 
     #[test]

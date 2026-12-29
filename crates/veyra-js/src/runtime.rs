@@ -7075,7 +7075,12 @@ impl BoaRuntime {
                     (None, false) => 0,
                     (None, true) => list.len() - 1,
                 };
-                crate::bindings::focus_element(&self.state, &list[next].clone(), &mut self.context);
+                crate::bindings::focus_element_visible(
+                    &self.state,
+                    &list[next].clone(),
+                    &mut self.context,
+                    Some(true),
+                );
             }
             return;
         }
