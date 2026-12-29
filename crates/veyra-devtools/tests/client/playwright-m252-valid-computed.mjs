@@ -208,8 +208,8 @@ try {
     o.attrOn = i.matches(':invalid');
     o.old = [typeof customElements, document.title,
       getComputedStyle(el).display].join(',');
-    // M265: gCS 88 -> 102 (+12 longhands +2 shorthands)
-    const ok = o.before === 102 && o.badPseudo === 'SyntaxError'
+    // M265: gCS 88 -> 102; M266: 102 -> 105 (+3 anchor props)
+    const ok = o.before === 105 && o.badPseudo === 'SyntaxError'
       && o.attrOff === 'true,true' && o.attrOn === true
       && o.old === 'object,Gate,flex';
     return { ok, o };

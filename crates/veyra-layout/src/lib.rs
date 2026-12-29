@@ -14,6 +14,7 @@
 //! `text.rs`); `RealFontMeasurer` (feature `real-text`, default off)
 //! shapes with fontdb + rustybuzz.
 
+pub mod anchor;
 pub mod build;
 pub mod flex;
 pub mod geometry;

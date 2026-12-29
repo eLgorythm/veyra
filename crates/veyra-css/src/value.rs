@@ -183,6 +183,36 @@ impl CssValue {
                         return format!("var({varname}, {})", fallback.join(" "));
                     }
                 }
+                // M266: `anchor(--btn bottom, 10px)` — name and
+                // side are space-separated, the fallback follows
+                // a comma (the parser drops the comma, so the
+                // boundary is rebuilt from the grammar: at most
+                // two leading name/side/dimension components).
+                if name == "anchor" || name == "anchor-size" {
+                    let is_head = |a: &CssValue| match a {
+                        CssValue::Keyword(k) => {
+                            k.starts_with("--")
+                                || matches!(
+                                    k.as_str(),
+                                    "top" | "right" | "bottom" | "left" | "start" | "end"
+                                        | "self-start" | "self-end" | "inside" | "outside"
+                                        | "width" | "height" | "block" | "inline"
+                                        | "self-block" | "self-inline"
+                                )
+                        }
+                        CssValue::Percentage(_) => name == "anchor",
+                        _ => false,
+                    };
+                    let head = args.iter().take(2).take_while(|a| is_head(a)).count();
+                    let head_s: Vec<String> =
+                        args[..head].iter().map(|a| a.to_css_depth(depth + 1)).collect();
+                    if head == args.len() {
+                        return format!("{}({})", name, head_s.join(" "));
+                    }
+                    let fb: Vec<String> =
+                        args[head..].iter().map(|a| a.to_css_depth(depth + 1)).collect();
+                    return format!("{}({}, {})", name, head_s.join(" "), fb.join(" "));
+                }
                 let inner: Vec<String> = args.iter().map(|a| a.to_css_depth(depth + 1)).collect();
                 // `calc()` terms are space-separated
                 // (`calc(100% - 20px)`), NOT comma-separated

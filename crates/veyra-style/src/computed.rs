@@ -1160,6 +1160,10 @@ fn build_style(
         PropertyId::TransitionDuration,
         PropertyId::TransitionTimingFunction,
         PropertyId::TransitionDelay,
+        // M266: anchor positioning properties, same rule.
+        PropertyId::AnchorName,
+        PropertyId::PositionAnchor,
+        PropertyId::PositionArea,
     ] {
         if let Some(winner) = regular.iter().find(|(p, _)| *p == prop).map(|(_, v)| v) {
             let resolved =

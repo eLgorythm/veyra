@@ -236,6 +236,9 @@ pub fn css_name(prop: &PropertyId) -> String {
         PropertyId::TransitionDuration => "transition-duration".to_string(),
         PropertyId::TransitionTimingFunction => "transition-timing-function".to_string(),
         PropertyId::TransitionDelay => "transition-delay".to_string(),
+        PropertyId::AnchorName => "anchor-name".to_string(),
+        PropertyId::PositionAnchor => "position-anchor".to_string(),
+        PropertyId::PositionArea => "position-area".to_string(),
         PropertyId::Custom(name) => name.clone(),
         PropertyId::Unknown(name) => name.clone(),
     }
