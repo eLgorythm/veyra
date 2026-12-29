@@ -297,11 +297,12 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                         let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
                         b.ins().stack_store(types::I64, v, *sl, 0);
                     }
-                    let nan=b.ins().f64const(f64::NAN);
+                    let nan=b.ins().f64const(boa_engine::jit_internals::masked_nan(1, reg(*dst)));
                     b.ins().stack_store(types::I64, nan,slots[reg(*dst)],0);
                     b.ins().jump(next,&[]);
                 }
-                StoreUndefined{dst}|StoreNan{dst} => { let v=b.ins().f64const(f64::NAN); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
+                StoreUndefined{dst} => { let v=b.ins().f64const(boa_engine::jit_internals::masked_nan(3, 0)); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
+                StoreNan{dst} => { let v=b.ins().f64const(f64::NAN); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 CheckReturn => { b.ins().jump(next,&[]); }
                 IncrementLoopIteration => {
                     // Guard back-edge: written register NaN -> deopt spill.
@@ -408,7 +409,10 @@ impl TierUp {
         let Some(&entry_idx) = idx_of.get(&(entry_pc as usize)) else { return None };
         states[entry_idx] = Some(init);
         let mut work = vec![entry_idx];
+        let mut steps = 0usize;
         while let Some(i) = work.pop() {
+            steps += 1;
+            if steps > 1_000_000 { return None; } // dataflow bound: anti-hang
             let st = states[i].clone().unwrap();
             let mut out = st.clone();
             let ins = &instrs[i].1;
@@ -437,9 +441,9 @@ impl TierUp {
                     if ai < 32 && (mask_args >> ai) & 1 == 1 { return None; }
                     (vec![], Some((reg(*dst), false)))
                 }
-                PushFromRegister{src} => { out.stack.push(st.may[reg(*src)]); (vec![], None) }
+                PushFromRegister{src} => { if out.stack.len() >= 64 { return None; } out.stack.push(st.may[reg(*src)]); (vec![], None) }
                 PopIntoRegister{dst} => { let m = out.stack.pop().unwrap_or(true); (vec![], Some((reg(*dst), m))) }
-                SetAccumulator{src} => { out.acc = st.may[reg(*src)]; (vec![reg(*src)], None) }
+                SetAccumulator{src} => { out.acc = st.may[reg(*src)]; (vec![], None) }
                 SetRegisterFromAccumulator{dst} => (vec![], Some((reg(*dst), st.acc))),
                 _ => (vec![], None),
             };
@@ -706,6 +710,62 @@ mod tests {
         assert!(v.is_nan());
         assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
         assert!(HELPER_CALLS.load(Ordering::SeqCst) > 0);
+    }
+    #[test]
+    fn gc_deopt_fase3_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        // Cold escape: no compile/helper, object exact.
+        for st in [&COMPILES,&HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
+        let cold = eval("function g(){ let o; for(let i=0;i<10;i++){ o={}; } return o; } let o=g(); o.x=41; o.x;");
+        assert_eq!(cold, 41.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 0, "cold compiles");
+        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst), 0, "cold helper");
+        // Hot escape + survival: alloc loop returns last object; garbage
+        // before, safepoint forces during, another hot loop after.
+        for st in [&COMPILES,&HELPER_CALLS,&SAFEPOINTS,&FORCES] { st.store(0, Ordering::SeqCst); }
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "let a=[]; for(let i=0;i<20000;i++){ a.push({i:i}); } a=null; function f(){ let o; for(let i=0;i<200000;i++){ o={}; } return o; } let o=f(); o.x=41; function h(){ let s=0; for(let i=0;i<200000;i++){ s+=i; } return s; } h(); (typeof o==='object' && o.x===41) ? 41 : 0;",
+        )).unwrap().as_number().unwrap();
+        println!("escape result={v} compiles={} helper={} safepoints={} forces={}",
+            COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst),
+            SAFEPOINTS.load(Ordering::SeqCst), FORCES.load(Ordering::SeqCst));
+        assert_eq!(v, 41.0, "escape o.x exact");
+        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 190000, "helper per alloc");
+        assert!(SAFEPOINTS.load(Ordering::SeqCst) >= 19, "safepoints");
+        // Copy identity through deopt (Move masked -> guard deopt).
+        COMPILES.store(0, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function n(){ let o; let p; let s=0; for(let i=0;i<20000;i++){ o={}; p=o; s+=i; } return p; } let p=n(); p.x=41; (typeof p==='object' && p.x===41) ? 41 : 0;",
+        )).unwrap().as_number().unwrap();
+        println!("copy identity deopt result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 41.0, "copy identity exact");
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
+        // Entry masked identity + undefined restore through deopt.
+        COMPILES.store(0, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function n(o){ let p; let s=0; for(let i=0;i<20000;i++){ p=o; s+=i; } return p; } let o={x:41}; let p=n(o); (p===o && p.x===41) ? 41 : 0;",
+        )).unwrap().as_number().unwrap();
+        println!("entry identity result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 41.0, "entry identity exact");
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function n(){ let u; let p; let s=0; for(let i=0;i<20000;i++){ p=u; s+=i; } return p; } let p=n(); (p===undefined) ? 41 : 0;",
+        )).unwrap().as_number().unwrap();
+        println!("undefined restore result={v}");
+        assert_eq!(v, 41.0, "undefined exact");
+        // Alloc + NaN deopt still exact.
+        for st in [&COMPILES,&HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function n(){ let s=0; for(let i=0;i<20000;i++){ let o={}; s+=i; if(i===5000){ s=0/0; } } return s; } n();",
+        )).unwrap().as_number().unwrap();
+        println!("alloc nan deopt result={v} compiles={} helper={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
+        assert!(v.is_nan());
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
     }
     #[test]
     fn bounds_bail() {
