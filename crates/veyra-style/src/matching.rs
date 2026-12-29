@@ -51,6 +51,10 @@ pub struct MatchContext {
     // selector are unmutated, per the SAFETY note above). FxHash:
     // keys are internal pointers, same rationale as `fxhash.rs`.
     memo: crate::fxhash::FxHashMap<(usize, usize, usize), bool>,
+    // M264: memoized `:has()` results, keyed by (pseudo-class
+    // allocation pointer, scoping node pointer). Same lifetime
+    // contract as `memo` above.
+    has_memo: crate::fxhash::FxHashMap<(usize, usize), bool>,
 }
 
 struct SiblingData {
@@ -300,7 +304,287 @@ fn matches_pseudo(node: &NodeRef, pc: &PseudoClass, ctx: &mut MatchContext) -> b
         }
         PseudoClass::Default => veyra_dom::validity::matches_default(node),
         PseudoClass::Indeterminate => veyra_dom::validity::matches_indeterminate(node),
-        PseudoClass::Not(inner) => !matches_compound(node, inner, ctx),
+        PseudoClass::NthLastOfType(a, b) => {
+            type_position(node, ctx).map(|(i, t)| nth_matches(t - i + 1, *a, *b)).unwrap_or(false)
+        }
+        PseudoClass::OnlyOfType => {
+            type_position(node, ctx).map(|(_, t)| t == 1).unwrap_or(false)
+        }
+        // M264 interaction state: flags maintained on the node
+        // (and ancestors for within/hover/active) by the
+        // focus/mouse paths — see veyra-dom Node fields.
+        PseudoClass::Hover => node.borrow().hover,
+        PseudoClass::Active => node.borrow().active,
+        PseudoClass::Focus => node.borrow().focused,
+        PseudoClass::FocusVisible => {
+            let b = node.borrow();
+            b.focused && b.focus_visible
+        }
+        PseudoClass::FocusWithin => node.borrow().focus_within,
+        PseudoClass::Checked => veyra_dom::validity::matches_checked(node),
+        PseudoClass::Disabled => veyra_dom::validity::matches_disabled(node),
+        PseudoClass::Enabled => veyra_dom::validity::matches_enabled(node),
+        PseudoClass::Link | PseudoClass::AnyLink => {
+            let b = node.borrow();
+            matches!(b.tag_name_lower().as_deref(), Some("a" | "area" | "link"))
+                && b.get_attribute("href").is_some()
+        }
+        PseudoClass::Visited => false,
+        PseudoClass::Target => matches_target(node),
+        PseudoClass::Lang(range) => matches_lang(node, range),
+        PseudoClass::Dir(dir) => matches_dir(node, dir),
+        PseudoClass::Not(args) => !args.iter().any(|c| matches_parts(node, &c.parts, ctx)),
+        PseudoClass::Is(args) | PseudoClass::Where(args) => {
+            args.iter().any(|c| matches_parts(node, &c.parts, ctx))
+        }
+        PseudoClass::Has(args) => {
+            let key = (pc as *const PseudoClass as usize, Rc::as_ptr(node) as usize);
+            if let Some(&hit) = ctx.has_memo.get(&key) {
+                return hit;
+            }
+            let result = args.iter().any(|rel| matches_relative(node, rel, ctx));
+            ctx.has_memo.insert(key, result);
+            result
+        }
+    }
+}
+
+/// M264 `:target`: element id equals the document fragment
+/// (stored on the Document node by the engine navigation
+/// paths; empty fragment matches nothing).
+pub(crate) fn matches_target_pub(node: &NodeRef) -> bool {
+    matches_target(node)
+}
+
+fn matches_target(node: &NodeRef) -> bool {
+    let id = node.borrow().get_attribute("id").map(str::to_string);
+    let Some(id) = id.filter(|s| !s.is_empty()) else { return false };
+    let mut cur = parent_node(node);
+    while let Some(p) = cur {
+        if matches!(p.borrow().kind, NodeKind::Document) {
+            return p.borrow().document_fragment.as_deref() == Some(id.as_str());
+        }
+        cur = parent_node(&p);
+    }
+    false
+}
+
+/// M264 `:lang(range)`: nearest ancestor-or-self `lang` /
+/// `xml:lang`, BCP 47 basic filtering (equal, or range + `-`).
+fn matches_lang(node: &NodeRef, range: &str) -> bool {
+    let mut cur = Some(node.clone());
+    while let Some(n) = cur {
+        let lang = {
+            let b = n.borrow();
+            b.get_attribute("lang")
+                .or_else(|| b.get_attribute("xml:lang"))
+                .map(|s| s.to_ascii_lowercase())
+        };
+        if let Some(lang) = lang {
+            if lang.is_empty() {
+                return false;
+            }
+            return lang == range
+                || (lang.len() > range.len()
+                    && lang.starts_with(range)
+                    && lang.as_bytes()[range.len()] == b'-');
+        }
+        cur = parent_node(&n);
+    }
+    false
+}
+
+/// M264 `:dir(ltr|rtl)`: nearest ancestor-or-self `dir`
+/// attribute; `auto` resolves from the first strong character
+/// of the element's text (simplified bidi: Hebrew/Arabic
+/// blocks are strong RTL, other letters strong LTR).
+fn matches_dir(node: &NodeRef, want: &str) -> bool {
+    let mut cur = Some(node.clone());
+    while let Some(n) = cur {
+        let dir = n.borrow().get_attribute("dir").map(|s| s.to_ascii_lowercase());
+        if let Some(dir) = dir {
+            return match dir.as_str() {
+                "ltr" | "rtl" => dir == want,
+                "auto" => dir_auto(&n) == want,
+                _ => false,
+            };
+        }
+        cur = parent_node(&n);
+    }
+    want == "ltr"
+}
+
+fn dir_auto(node: &NodeRef) -> &'static str {
+    fn first_strong(node: &NodeRef) -> Option<&'static str> {
+        if let NodeKind::Text(text) = &node.borrow().kind {
+            for c in text.chars() {
+                let cp = c as u32;
+                if (0x0590..=0x08FF).contains(&cp) || (0xFB1D..=0xFDFF).contains(&cp) {
+                    return Some("rtl");
+                }
+                if c.is_alphabetic() {
+                    return Some("ltr");
+                }
+            }
+            return None;
+        }
+        let children = node.borrow().children.clone();
+        children.iter().find_map(first_strong)
+    }
+    first_strong(node).unwrap_or("ltr")
+}
+
+/// M264 `:has()` one relative selector: enumerate candidate
+/// elements in the anchored scope and test the complex selector
+/// with the leftmost compound constrained to stand in the
+/// leading-combinator relation to `scope`.
+fn matches_relative(
+    scope: &NodeRef,
+    rel: &veyra_css::RelativeSelector,
+    ctx: &mut MatchContext,
+) -> bool {
+    use veyra_css::Combinator;
+    let mut roots: Vec<NodeRef> = Vec::new();
+    match rel.combinator {
+        Combinator::Descendant | Combinator::Child => roots.push(scope.clone()),
+        Combinator::AdjacentSibling => {
+            if let Some(next) = next_element_sibling(scope) {
+                roots.push(next);
+            }
+        }
+        Combinator::GeneralSibling => {
+            let mut cur = next_element_sibling(scope);
+            while let Some(n) = cur {
+                cur = next_element_sibling(&n);
+                roots.push(n);
+            }
+        }
+    }
+    for root in &roots {
+        // Candidates: root's descendant elements, plus root
+        // itself for the sibling-anchored forms (the complex
+        // selector's rightmost compound may match the sibling
+        // itself, e.g. `:has(+ .x)`).
+        let mut stack: Vec<NodeRef> = root.borrow().children.clone();
+        if matches!(rel.combinator, Combinator::AdjacentSibling | Combinator::GeneralSibling) {
+            stack.push(root.clone());
+        }
+        while let Some(candidate) = stack.pop() {
+            if candidate.borrow().is_element()
+                && matches_parts_bounded(&candidate, &rel.complex.parts, scope, rel.combinator, ctx)
+            {
+                return true;
+            }
+            stack.extend(candidate.borrow().children.iter().cloned());
+        }
+    }
+    false
+}
+
+fn next_element_sibling(node: &NodeRef) -> Option<NodeRef> {
+    let parent = parent_node(node)?;
+    let children = parent.borrow().children.clone();
+    let pos = children.iter().position(|c| Rc::ptr_eq(c, node))?;
+    children[pos + 1..].iter().find(|c| c.borrow().is_element()).cloned()
+}
+
+/// Is `node` in the relation `combinator` to `scope`
+/// (`:scope <combinator> node`)?
+fn in_relation(scope: &NodeRef, node: &NodeRef, combinator: veyra_css::Combinator) -> bool {
+    use veyra_css::Combinator;
+    match combinator {
+        Combinator::Child => {
+            parent_node(node).is_some_and(|p| Rc::ptr_eq(&p, scope))
+        }
+        Combinator::Descendant => {
+            let mut cur = parent_node(node);
+            while let Some(p) = cur {
+                if Rc::ptr_eq(&p, scope) {
+                    return true;
+                }
+                cur = parent_node(&p);
+            }
+            false
+        }
+        Combinator::AdjacentSibling => {
+            next_element_sibling(scope).is_some_and(|n| Rc::ptr_eq(&n, node))
+        }
+        Combinator::GeneralSibling => {
+            let mut cur = next_element_sibling(scope);
+            while let Some(n) = cur {
+                if Rc::ptr_eq(&n, node) {
+                    return true;
+                }
+                cur = next_element_sibling(&n);
+            }
+            false
+        }
+    }
+}
+
+/// Right-to-left complex matching for `:has()` arguments: like
+/// `matches_parts`, but when the leftmost compound matches, the
+/// node it matched must stand in the leading relation to
+/// `scope`. Recursive (no M206 memo — bounded semantics differ
+/// from the unbounded prefix function).
+fn matches_parts_bounded(
+    node: &NodeRef,
+    parts: &[(Option<veyra_css::Combinator>, CompoundSelector)],
+    scope: &NodeRef,
+    leading: veyra_css::Combinator,
+    ctx: &mut MatchContext,
+) -> bool {
+    let Some((_, comp)) = parts.last() else { return false };
+    if !matches_compound(node, comp, ctx) {
+        return false;
+    }
+    if parts.len() == 1 {
+        return in_relation(scope, node, leading);
+    }
+    let prefix = &parts[..parts.len() - 1];
+    match parts[parts.len() - 1].0 {
+        Some(veyra_css::Combinator::Child) => match parent_node(node) {
+            Some(p) if p.borrow().is_element() => {
+                matches_parts_bounded(&p, prefix, scope, leading, ctx)
+            }
+            _ => false,
+        },
+        Some(veyra_css::Combinator::Descendant) => {
+            let mut cur = parent_node(node);
+            while let Some(p) = cur {
+                if p.borrow().is_element()
+                    && matches_parts_bounded(&p, prefix, scope, leading, ctx)
+                {
+                    return true;
+                }
+                // Ancestors at/above the scope's parent cannot
+                // satisfy the leading relation for the leftmost
+                // compound (sibling forms anchor at scope's
+                // siblings, whose parent is scope's parent).
+                if parent_node(scope).is_some_and(|sp| Rc::ptr_eq(&p, &sp)) {
+                    break;
+                }
+                cur = parent_node(&p);
+            }
+            false
+        }
+        Some(veyra_css::Combinator::AdjacentSibling) => {
+            match previous_element_sibling_ctx(node, ctx) {
+                Some(prev) => matches_parts_bounded(&prev, prefix, scope, leading, ctx),
+                None => false,
+            }
+        }
+        Some(veyra_css::Combinator::GeneralSibling) => {
+            let mut cur = previous_element_sibling_ctx(node, ctx);
+            while let Some(sib) = cur {
+                if matches_parts_bounded(&sib, prefix, scope, leading, ctx) {
+                    return true;
+                }
+                cur = previous_element_sibling_ctx(&sib, ctx);
+            }
+            false
+        }
+        None => false,
     }
 }
 
@@ -748,6 +1032,48 @@ mod tests {
         let sib = t.elapsed();
         eprintln!("h23 general-sibling fresh-ctx no-match: {sib:?}");
         assert!(sib < std::time::Duration::from_millis(250), "general-sibling took {sib:?}");
+    }
+
+    #[test]
+    fn m264_functional_and_state_pseudos() {
+        let (_doc, _html, div, p1, p2, span) = build();
+        // :is/:where/:not complex + list
+        assert!(matches(&p1, ":is(p.a, span)"));
+        assert!(matches(&span, ":where(p.a, span)"));
+        assert!(!matches(&p2, ":is(p.a, span)"));
+        assert!(matches(&p1, "p:not(.b, .c)"));
+        assert!(!matches(&p1, "p:not(div > .a)"));
+        assert!(matches(&p2, "p:not(div > .a)"));
+        // :has relative forms
+        assert!(matches(&div, "div:has(> p.a)"));
+        assert!(matches(&div, "div:has(span)"));
+        assert!(!matches(&div, "div:has(> table)"));
+        assert!(matches(&p1, "p:has(+ p.b)"));
+        assert!(matches(&p1, "p:has(~ span)"));
+        assert!(matches(&p2, "p:has(+ span)"));
+        assert!(!matches(&p1, "p:has(+ span)"));
+        assert!(matches(&div, "div:has(> p .x, > span)"));
+        // structural additions
+        assert!(matches(&span, "span:only-of-type"));
+        assert!(!matches(&p1, "p:only-of-type"));
+        assert!(matches(&p2, "p:nth-last-of-type(1)"));
+        assert!(matches(&p1, "p:nth-last-of-type(2)"));
+        // interaction flags
+        p1.borrow_mut().focused = true;
+        p1.borrow_mut().focus_visible = true;
+        div.borrow_mut().focus_within = true;
+        span.borrow_mut().hover = true;
+        assert!(matches(&p1, ":focus:focus-visible"));
+        assert!(matches(&div, ":focus-within"));
+        assert!(!matches(&p2, ":focus-within"));
+        assert!(matches(&span, ":hover"));
+        assert!(!matches(&span, ":active"));
+        // lang/dir/link/target
+        div.borrow_mut().set_attribute("lang", "en-US");
+        assert!(matches(&p1, ":lang(en)"));
+        assert!(!matches(&p1, ":lang(fr)"));
+        assert!(matches(&p1, ":dir(ltr)"));
+        assert!(!matches(&p1, ":dir(rtl)"));
     }
 
     #[test]

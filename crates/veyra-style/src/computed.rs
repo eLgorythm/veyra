@@ -1498,8 +1498,8 @@ enum WinnerOutcome {
 /// `:empty`. Scanned from the COMPILED rules (UA + author, the
 /// viewport the engine compiles with): a position input enters
 /// the key only when the sheet observes it.
-fn sharing_sensitivity(compiled: &[CompiledRule]) -> u8 {
-    fn scan_compound(c: &veyra_css::CompoundSelector, bits: &mut u8) {
+fn sharing_sensitivity(compiled: &[CompiledRule]) -> u16 {
+    fn scan_compound(c: &veyra_css::CompoundSelector, bits: &mut u16) {
         for pc in &c.pseudo_classes {
             match pc {
                 PseudoClass::FirstChild
@@ -1511,7 +1511,45 @@ fn sharing_sensitivity(compiled: &[CompiledRule]) -> u8 {
                 | PseudoClass::LastOfType
                 | PseudoClass::NthOfType(..) => *bits |= 2,
                 PseudoClass::Empty => *bits |= 8,
-                PseudoClass::Not(inner) => scan_compound(inner, bits),
+                // M264: functional pseudos observe whatever
+                // their arguments observe (combinators inside
+                // included); :has observes descendants/siblings
+                // the sharing key cannot predict — bit 2048
+                // disables sharing for the pass.
+                PseudoClass::Not(args)
+                | PseudoClass::Is(args)
+                | PseudoClass::Where(args) => {
+                    for complex in args {
+                        scan_complex(complex, bits);
+                    }
+                }
+                PseudoClass::Has(args) => {
+                    *bits |= 2048;
+                    for rel in args {
+                        scan_complex(&rel.complex, bits);
+                    }
+                }
+                // M264 interaction flags live on the node, not
+                // in attributes: bit 256 hashes them.
+                PseudoClass::Hover
+                | PseudoClass::Active
+                | PseudoClass::Focus
+                | PseudoClass::FocusVisible
+                | PseudoClass::FocusWithin => *bits |= 256,
+                // :checked/:disabled/:enabled ride the M252
+                // pseudo signature (extended in M264).
+                PseudoClass::Checked | PseudoClass::Disabled | PseudoClass::Enabled => {
+                    *bits |= 64
+                }
+                PseudoClass::Target => *bits |= 1024,
+                PseudoClass::OnlyOfType | PseudoClass::NthLastOfType(..) => *bits |= 2,
+                // Own/ancestor attributes — already in the key
+                // chain (tag+attrs per ancestor).
+                PseudoClass::Link
+                | PseudoClass::AnyLink
+                | PseudoClass::Visited
+                | PseudoClass::Lang(_)
+                | PseudoClass::Dir(_) => {}
                 PseudoClass::Modal => *bits |= 16,
                 // M262: :popover-open depends on showing state.
                 PseudoClass::PopoverOpen => *bits |= 128,
@@ -1537,18 +1575,21 @@ fn sharing_sensitivity(compiled: &[CompiledRule]) -> u8 {
             }
         }
     }
-    let mut bits = 0u8;
+    fn scan_complex(complex: &veyra_css::ComplexSelector, bits: &mut u16) {
+        for (comb, compound) in &complex.parts {
+            if matches!(
+                comb,
+                Some(Combinator::AdjacentSibling) | Some(Combinator::GeneralSibling)
+            ) {
+                *bits |= 4;
+            }
+            scan_compound(compound, bits);
+        }
+    }
+    let mut bits = 0u16;
     for rule in compiled {
         for complex in rule.selectors.0.iter() {
-            for (comb, compound) in &complex.parts {
-                if matches!(
-                    comb,
-                    Some(Combinator::AdjacentSibling) | Some(Combinator::GeneralSibling)
-                ) {
-                    bits |= 4;
-                }
-                scan_compound(compound, &mut bits);
-            }
+            scan_complex(complex, &mut bits);
         }
     }
     bits
@@ -1606,7 +1647,7 @@ fn sharing_key(
     node: &NodeRef,
     ctx: &mut MatchContext,
     parent_key: u64,
-    sens: u8,
+    sens: u16,
     prev_hash: u64,
 ) -> u64 {
     use crate::matching::{sibling_position, type_position};
@@ -1642,6 +1683,20 @@ fn sharing_key(
     if sens & 64 != 0 {
         drop(borrowed);
         h.write_u16(veyra_dom::validity::pseudo_signature(node));
+        borrowed = node.borrow();
+    }
+    if sens & 256 != 0 {
+        h.write_u8(
+            (borrowed.focused as u8)
+                | ((borrowed.focus_visible as u8) << 1)
+                | ((borrowed.focus_within as u8) << 2)
+                | ((borrowed.hover as u8) << 3)
+                | ((borrowed.active as u8) << 4),
+        );
+    }
+    if sens & 1024 != 0 {
+        drop(borrowed);
+        h.write_u8(crate::matching::matches_target_pub(node) as u8);
         borrowed = node.borrow();
     }
     if sens & 8 != 0 {
@@ -1830,14 +1885,21 @@ fn compute_map(
     compiled: &[CompiledRule],
     index: &RuleIndex,
     viewport: &Viewport,
-    mut cache: Option<&mut SharingCache>,
-    sens: u8,
+    cache: Option<&mut SharingCache>,
+    sens: u16,
     inline_attr_allowed: bool,
     container_sizes: &HashMap<usize, (f32, f32)>,
 ) -> StyleMap {
     // M223: only pay the ancestor walk when some rule is
     // actually gated by @container.
     let has_container_rules = compiled.iter().any(|r| !r.containers.is_empty());
+    // M264: :has() observes descendants/siblings — the sharing
+    // key (ancestors + own attrs) cannot predict it, and a
+    // parent's :has result feeds descendants through
+    // inheritance, so sharing is off for the whole pass when
+    // any rule uses it (winner-identity sharing below stays:
+    // it keys on actual winners).
+    let mut cache = if sens & 2048 != 0 { None } else { cache };
     let mut map = StyleMap::default();
     // M92 (c): one initial-value cache for the whole pass —
     // `build_style` resolves ~57 initial values per miss, and
@@ -1951,6 +2013,21 @@ fn compute_map(
                     if let veyra_dom::NodeKind::Element(data) = &borrowed.kind {
                         feed_attrs(&mut rh, &data.attributes);
                     }
+                    // M264: a preceding sibling's live state is
+                    // observable through sibling combinators
+                    // (`input:checked ~ label`) — hash it too.
+                    rh.write_u8(
+                        (borrowed.focused as u8)
+                            | ((borrowed.focus_within as u8) << 1)
+                            | ((borrowed.hover as u8) << 2)
+                            | ((borrowed.active as u8) << 3)
+                            | ((borrowed.dialog_modal as u8) << 4)
+                            | ((borrowed.popover_open as u8) << 5)
+                            | ((borrowed.fullscreen as u8) << 6),
+                    );
+                }
+                if sens & 64 != 0 {
+                    rh.write_u16(veyra_dom::validity::pseudo_signature(&node));
                 }
                 roll.insert(parent_ptr, rh.finish());
             }
@@ -2277,7 +2354,7 @@ pub struct StyleEngine {
     /// `sharing_sensitivity`). Both are refreshed in
     /// `ensure_compiled` whenever the rules are rebuilt.
     sharing_cache: SharingCache,
-    sensitivity: u8,
+    sensitivity: u16,
     /// M202: CSP style-src-attr gate for this document
     /// (default allowed; the engine sets it per document).
     inline_style_attr_allowed: bool,
