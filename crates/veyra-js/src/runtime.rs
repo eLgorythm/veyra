@@ -6054,6 +6054,11 @@ impl BoaRuntime {
         bubbles: bool,
         cancelable: bool,
     ) -> bool {
+        let pre = if event_type == "click" {
+            crate::form::begin_click_activation(&self.state, target)
+        } else {
+            None
+        };
         let result = crate::events::dispatch_js_event(
             &mut self.context,
             &self.state,
@@ -6070,8 +6075,10 @@ impl BoaRuntime {
         // the mouse path has its own hook in
         // `dispatch_mouse_event`, and JS `click()` /
         // `dispatchEvent` hook theirs in `bindings.rs`.
-        if result && event_type == "click" {
-            crate::form::click_default_action(&mut self.context, &self.state, target);
+        if event_type == "click" {
+            crate::form::finish_click_activation(
+                &mut self.context, &self.state, target, result, pre, true,
+            );
         }
         result
     }
@@ -6196,6 +6203,11 @@ impl BoaRuntime {
             &proto,
             &mut self.context,
         );
+        let pre = if event_type == "click" {
+            crate::form::begin_click_activation(&self.state, target)
+        } else {
+            None
+        };
         let result = crate::events::dispatch_event_at_node(
             &mut self.context,
             &self.state,
@@ -6208,8 +6220,10 @@ impl BoaRuntime {
         // runs only for a `click` whose default was NOT
         // prevented — the CDP mouse path's choke point (the
         // engine calls this for every mouse event kind).
-        if result && event_type == "click" {
-            crate::form::click_default_action(&mut self.context, &self.state, target);
+        if event_type == "click" {
+            crate::form::finish_click_activation(
+                &mut self.context, &self.state, target, result, pre, true,
+            );
         }
         result
     }

@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M266 (2026-12-28).**
+> **Development status: work in progress, milestone M267 (2026-12-30).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -135,17 +135,29 @@ Compatibility numbers below are test results with provenance, not browser
 compatibility percentages. Test coverage, pass rates, spec compliance, and
 real-world site compatibility are different measurements.
 
-- Capability matrix: **221 tracked / 136 verified** (M238).
+- Capability matrix: **141 milestones verified** (M267).
 - JS compatibility suite: **149 + 149 + 6** checks green on CDP and BiDi
-  paths (M240).
-- Regression suite: **432/432** scripts (M240, clean first pass).
+  paths (M267).
+- Regression suite: **480/480** scripts (M267).
 - WPT html5lib tree-construction: **1344/1692 (79.4%)** at last measurement.
-- Unit/integration battery: **2154 / 2176 / 2154** (default / real-text /
-  no-default-features configurations, M240).
+- Unit/integration battery: **2190 / 2212 / 2190** (default / real-text /
+  no-default-features configurations, M266).
 
 Known major gaps: WebGL, WebAssembly, service workers, `document.write`,
 GPU rendering, disk persistence, HTTP/3, brotli. See
 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for the full matrix.
+
+
+## JIT (in progress, branch `veyra-jit`)
+
+A Cranelift-based JIT for the Boa JavaScript engine is under
+active development on the `veyra-jit` branch (crate `veyra-jit`,
+Boa fork `eLgorythm/boa` branch `veyra-boa`, feature-gated off by
+default). Phase 1 (arithmetic tier-up, guard/deopt, GC safepoints)
+and Phase 2 (runtime helpers) are committed there; Phase 3 (GC
+integration + full deopt) and a module-split refactor are in
+verification. `main` still runs the interpreter only — no JIT
+claim is made for release builds yet.
 
 ## Benchmarks
 
@@ -172,61 +184,11 @@ raw protocol checks, and the JS compatibility suite.
 
 | Milestone | Date | What landed |
 |---|---|---|
-| M200 | 2026-12-15 | Full codebase audit (Critical 3 / High 39 / Medium 37), gate FIXING |
-| M201–M209 | 2026-12-16/18 | Audit queue ANTRE-1/2/3 closed; gate **READY** at M208 |
-| M210 | 2026-12-18 | IntersectionObserver Tier 2 + scroll events |
-| M211 | 2026-12-18 | Dynamic loading: img/script/link |
-| M212 | 2026-12-19 | Puppeteer-core 26.3.0 bump |
-| M213 | 2026-12-19 | Resource resolution: `<base>`, srcset, `@import` |
-| M214 | 2026-12-19 | Popup + file chooser (all frames), nested BigInt |
-| M215 | 2026-12-19 | `<picture>`/`<source>` selection, real devicePixelRatio |
-| M216 | 2026-12-20 | IO root/clipping/`takeRecords()`, `scrollend` |
-| M217 | 2026-12-20 | Cross-tab WindowProxy whitelist + `window.opener` |
-| M218 | 2026-12-20 | Offline emulation tier 1, Playwright-core 1.66.1 |
-| M219 | 2026-12-21 | `@import` supports/layer, `@layer` cascade, dynamic `<style>` |
-| M220 | 2026-12-21 | Medium cleanup: cache Vary, caps, WebSocket, gzip, Origin, CDP errorText |
-| M221 | 2026-12-21 | BroadcastChannel, worker.onerror, IDBDatabase EventTarget |
-| M222 | 2026-12-22 | dialog showModal: top layer, ::backdrop, Esc/cancel |
-| M223 | 2026-12-22 | @container size queries + container-type/name |
-| M224 | 2026-12-22 | CDP screencast (Page.startScreencast, ack flow) |
-| M225 | 2026-12-22 | Low cleanup: CDP param validation, stale docs |
-| M226 | 2026-12-22 | showOpenFilePicker + cancel event |
-| M227 | 2026-12-22 | dialog completion: :modal, focus trap, inert |
-| M228 | 2026-12-22 | container completion: style(), range, cq units |
-| M229 | 2026-12-23 | showSaveFilePicker + showDirectoryPicker |
-| M230 | 2026-12-23 | dataset/DOMStringMap |
-| M231 | 2026-12-23 | IDBDatabase lifecycle events |
-| M232 | 2026-12-23 | sync layout flush, matchMedia, IDL batch |
-| M233 | 2026-12-23 | Element methods batch, document.cookie |
-| M234 | 2026-12-23 | navigator + window globals, console, performance |
-| M235 | 2026-12-24 | event constructors, MouseEvent modifiers |
-| M236 | 2026-12-24 | Selection/Range Tier 1: live-range tracking |
-| M237 | 2026-12-24 | form validation Tier 1 |
-| M238 | 2026-12-24 | AbortSignal statics + {signal} option |
-| M239 | 2026-12-25 | CSSOM Tier 1: constructable + adoptedStyleSheets + live model |
-| M240 | 2026-12-25 | canvas2d core completion |
-| M241 | 2026-12-25 | remaining IDL reflection + micro wrong-behavior + scroll flush |
-| M242 | 2026-12-25 | interface registry + instanceof chains, live computed style/attributes |
-| M243 | 2026-12-25 | DOMParser: inert text/html + honest XML subset, parsererror documents |
-| M244 | 2026-12-26 | realm install optimization (known-fast 55→24 ms) |
-| M245 | 2026-12-26 | BiDi remaining surface: user prompts, extra headers, data collectors, permissions, downloads, fragment/failed/aborted navigation, script.message (48/69 commands, 24/24 events) |
-| M246 | 2026-12-26 | Document/Element batch remainder + XHR responseXML on the XML parser |
-| M247 | 2026-12-26 | API gap re-audit vs M246: 893/291/19 of 1,203 checks correct/absent/wrong (74.2%) |
-| M248 | 2026-12-26 | audit small-fix batch: select.remove, legacy init* events, relList, UIEvent view, charset/CDATA/PI, caretPositionFromPoint, Storage/TreeWalker ctors, on* remainder, window scroll flush |
-| M249 | 2026-12-26 | BiDi emulation 1a: scoped store (global/userContext/context), timezone/locale partial, UA, touch, orientation, screenSettings, 4 explicit unsupported (58/69 commands known: 4 real, 2 partial, 4 unsupported of 10 emulation) |
-| M250 | 2026-12-26 | BiDi emulation 1b: geolocation (+ navigator.geolocation API), mediaFeatures partial (2/29), network offline per tab + WebSocket disconnect, scripting per tab (62/69 commands known; emulation 14/14 known: 7 real, 3 partial, 4 unsupported) |
-| M251 | 2026-12-27 | customElements autonomous Tier 1: registry define/get/getName/whenDefined/upgrade, lifecycle connected/disconnected/attributeChanged/adopted, parser upgrade, :defined; customized built-ins/form-associated explicit NotSupportedError, ElementInternals absent |
-| M252 | 2026-12-27 | :valid/:invalid/:user-valid/:user-invalid + required/optional/read-only/read-write/placeholder-shown/default/indeterminate in selector matching and computed style (form/fieldset aggregation); getComputedStyle completed to all 72 modeled properties + derived border widths + margin/padding shorthand + custom properties in length/item/cssText, pseudo-element argument validated |
-| M253 | 2026-12-27 | Streams Tier 1: Readable/Writable/TransformStream, Blob.stream, Response/Request body streams over buffered bytes, TextEncoder/DecoderStream; BYOB/CompressionStream honest absent |
-| M254 | 2026-12-27 | EventSource Tier 1: streaming SSE client, reconnect with Last-Event-ID proven on idle page, permanent vs transient error split |
-| M255 | 2026-12-28 | Intl all locales via Boa `intl_bundled` (7 constructors; currency throws, percent wrong, RelativeTimeFormat absent — Boa partials labelled) |
-| M256 | 2026-12-28 | Canvas tier 2: shadow/filter applied in paint, createConicGradient, Path2D, TextMetrics, createImageBitmap, OffscreenCanvas; WebGL null honest |
-| M257 | 2026-12-28 | Media batch: TimeRanges buffered/seekable/played, track lists + addTextTrack/VTTCue, reflection fixes; no decoder, play() rejects honest |
-| M258 | 2026-12-28 | Web Animations API Tier 1: element.animate, KeyframeEffect timing/easing, getAnimations, animated values in computed style/layout/paint |
-| M259 | 2026-12-28 | PerformanceObserver Tier 1: observe/disconnect/takeRecords, supportedEntryTypes mark/measure/navigation honest, buffered delivery, PerformanceEntry interface chain |
-| M260 | 2026-12-28 | Flush hemat: split style/layout generations, same-value setAttribute no-op, layout flush reuses style cache, cache-before-fingerprint; thrash same-value 5420->25ms |
-| M261 | 2026-12-28 | Cache Storage Tier 1: window in-memory per context+origin, atomic addAll, Vary, quota; no SW/disk, not PWA |
-| M266 | 2026-12-28 | Popover complete: UA display-none closed, :popover-open, top layer, popovertarget, auto/light-dismiss |
+| M263 | 2026-12-29 | Fullscreen on top layer: request/exit, :fullscreen, Esc, popover interaction |
+| M265 | 2026-12-29 | CSS Animations + Transitions Tier 1 on WAAPI: @keyframes, origin Transition, events |
+| M264 | 2026-12-29 | Selector pseudo-classes: hover/focus/checked, :is/:where/:not/:has, Selectors 4 specificity |
+| M266 | 2026-12-30 | Anchor positioning Tier 1: anchor-name, anchor()/anchor-size(), position-area, implicit popover anchor |
+| M267 | 2026-12-30 | Checkbox activation: pre-activation flip, cancel revert, label forwarding, React toggle-all fixed |
 
 ## Project Structure
 

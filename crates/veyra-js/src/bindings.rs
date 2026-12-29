@@ -3027,13 +3027,18 @@ fn build_node_proto(
         let Some(event_obj) = arg.as_object() else {
             return Err(type_error("dispatchEvent requires an Event argument"));
         };
+        // M267: pre-activation flips checkedness before the
+        // click dispatch (script dispatch is untrusted).
+        let is_click = event_state.borrow().event_type == "click";
+        let pre = if is_click {
+            crate::form::begin_click_activation(state, &node)
+        } else {
+            None
+        };
         let result =
             crate::events::dispatch_event_at_node(ctx, state, &node, &event_state, &event_obj);
-        // M66: a JS-dispatched `click` whose default was not
-        // prevented runs the click default action too (Chrome's
-        // activation behaviour for `dispatchEvent`'d clicks).
-        if result && event_state.borrow().event_type == "click" {
-            crate::form::click_default_action(ctx, state, &node);
+        if is_click {
+            crate::form::finish_click_activation(ctx, state, &node, result, pre, false);
         }
         Ok(js_bool(result))
     });
@@ -3043,10 +3048,17 @@ fn build_node_proto(
         // when the event was not prevented (Chrome's activation
         // behaviour — the same choke point as the engine's
         // `dispatch_click` and the CDP mouse path).
-        let result = crate::events::dispatch_js_event(ctx, state, &node, "click", true, true);
-        if result {
-            crate::form::click_default_action(ctx, state, &node);
+        // M267: disabled form controls do not fire click at all;
+        // script click is untrusted; pre-activation first.
+        if matches!(node.borrow().tag_name_lower().as_deref(),
+            Some("input") | Some("button") | Some("select") | Some("textarea"))
+            && node.borrow().get_attribute("disabled").is_some()
+        {
+            return Ok(BoaValue::undefined());
         }
+        let pre = crate::form::begin_click_activation(state, &node);
+        let result = crate::events::dispatch_js_event_untrusted(ctx, state, &node, "click", true, true);
+        crate::form::finish_click_activation(ctx, state, &node, result, pre, false);
         Ok(BoaValue::undefined())
     });
 

@@ -29,7 +29,7 @@ use crate::bindings::{
     wrap_node, EventState,
 };
 use crate::blob_bindings::BlobData;
-use crate::events::{dispatch_event_at_node, dispatch_js_event};
+use crate::events::{dispatch_event_at_node, dispatch_js_event, dispatch_js_event_untrusted};
 use crate::form_data::{encode_multipart, FormDataEntry};
 use crate::runtime::{HostState, NavigateAction, SubmitAction};
 
@@ -1210,14 +1210,14 @@ pub(crate) fn queue_file_chooser(state: &Rc<RefCell<HostState>>, node: NodeRef) 
 /// it is an enabled file input. A click on an interactive
 /// descendant (another control / anchor / button) is not
 /// label activation.
-fn label_file_control(target: &NodeRef) -> Option<NodeRef> {
+fn label_control(target: &NodeRef) -> Option<NodeRef> {
     // Interactive descendants handle themselves.
     let mut cur = Some(target.clone());
     while let Some(n) = cur {
         match tag_of(&n).as_deref() {
             Some("label") => {
                 let control = labelled_control(&n)?;
-                if is_file_input(&control) && !has_attr(&control, "disabled") {
+                if !has_attr(&control, "disabled") {
                     return Some(control);
                 }
                 return None;
@@ -1259,6 +1259,92 @@ fn labelled_control(label: &NodeRef) -> Option<NodeRef> {
     })
 }
 
+/// M267: legacy pre-activation state. Spec (HTML activation
+/// behaviour for checkbox/radio): checkedness flips BEFORE the
+/// `click` event is dispatched, so click handlers (and React's
+/// click-synthesized onChange for checkbox) read the NEW value;
+/// a canceled click reverts it and no input/change fire.
+pub(crate) struct ClickActivation {
+    changed: bool,
+    restore: Vec<(NodeRef, bool)>,
+}
+
+pub(crate) fn begin_click_activation(
+    state: &Rc<RefCell<HostState>>,
+    target: &NodeRef,
+) -> Option<ClickActivation> {
+    if has_attr(target, "disabled") {
+        return None;
+    }
+    if is_checkbox(target) {
+        let was = is_checked(target, state);
+        set_checked(target, state, !was);
+        return Some(ClickActivation { changed: true, restore: vec![(target.clone(), was)] });
+    }
+    if is_radio(target) {
+        if is_checked(target, state) {
+            return Some(ClickActivation { changed: false, restore: Vec::new() });
+        }
+        // Snapshot the whole group for cancel-revert.
+        let name = attr(target, "name");
+        let owner = owner_form(target);
+        let root = state.borrow().shared.borrow().document_root.clone();
+        let mut restore = Vec::new();
+        for cand in descendants_inclusive(&root) {
+            if !is_radio(&cand) || attr(&cand, "name") != name {
+                continue;
+            }
+            let cand_owner = owner_form(&cand);
+            let same = match (&owner, &cand_owner) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                restore.push((cand.clone(), is_checked(&cand, state)));
+            }
+        }
+        check_radio_exclusive(target, state);
+        return Some(ClickActivation { changed: true, restore });
+    }
+    None
+}
+
+/// Finish a click dispatch: canceled -> revert pre-activation;
+/// otherwise fire input then change (Chrome order) when the
+/// checkedness changed, then the remaining default action.
+pub(crate) fn finish_click_activation(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    target: &NodeRef,
+    not_prevented: bool,
+    pre: Option<ClickActivation>,
+    trusted: bool,
+) {
+    if !not_prevented {
+        if let Some(pre) = pre {
+            for (node, was) in pre.restore {
+                set_checked(&node, state, was);
+            }
+        }
+        return;
+    }
+    if let Some(pre) = pre {
+        if pre.changed {
+            veyra_dom::validity::mark_user_interacted(target);
+            if trusted {
+                dispatch_js_event(ctx, state, target, "input", true, false);
+                dispatch_js_event(ctx, state, target, "change", true, false);
+            } else {
+                dispatch_js_event_untrusted(ctx, state, target, "input", true, false);
+                dispatch_js_event_untrusted(ctx, state, target, "change", true, false);
+            }
+        }
+        return;
+    }
+    click_default_action(ctx, state, target, trusted);
+}
+
 /// The click default action: runs after a `click` event whose
 /// default was NOT prevented. Checkbox flips (fires `input`
 /// then `change`, Chrome order); radio sets checked and
@@ -1272,6 +1358,7 @@ pub(crate) fn click_default_action(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
     target: &NodeRef,
+    trusted: bool,
 ) {
     if has_attr(target, "disabled") {
         return;
@@ -1292,26 +1379,22 @@ pub(crate) fn click_default_action(
         queue_file_chooser(state, target.clone());
         return;
     }
-    if let Some(control) = label_file_control(target) {
-        queue_file_chooser(state, control);
-        return;
-    }
-    if is_checkbox(target) {
-        veyra_dom::validity::mark_user_interacted(target);
-        let checked = !is_checked(target, state);
-        set_checked(target, state, checked);
-        dispatch_js_event(ctx, state, target, "input", true, false);
-        dispatch_js_event(ctx, state, target, "change", true, false);
-        return;
-    }
-    if is_radio(target) {
-        veyra_dom::validity::mark_user_interacted(target);
-        if is_checked(target, state) {
+    // M267: label activation behaviour (general, was file-only):
+    // a click on a label (or non-interactive descendant) fires a
+    // synthetic click at the labelled control, with the full
+    // activation sequence; file controls queue the chooser.
+    if let Some(control) = label_control(target) {
+        if is_file_input(&control) {
+            queue_file_chooser(state, control);
             return;
         }
-        check_radio_exclusive(target, state);
-        dispatch_js_event(ctx, state, target, "input", true, false);
-        dispatch_js_event(ctx, state, target, "change", true, false);
+        let pre = begin_click_activation(state, &control);
+        let result = if trusted {
+            dispatch_js_event(ctx, state, &control, "click", true, true)
+        } else {
+            dispatch_js_event_untrusted(ctx, state, &control, "click", true, true)
+        };
+        finish_click_activation(ctx, state, &control, result, pre, trusted);
         return;
     }
     if is_reset_control(target) {
