@@ -286,6 +286,7 @@ fn matches_pseudo(node: &NodeRef, pc: &PseudoClass, ctx: &mut MatchContext) -> b
             let b = node.borrow();
             b.popover_open && b.get_attribute("popover").is_some()
         }
+        PseudoClass::Fullscreen => node.borrow().fullscreen,
         PseudoClass::Valid => veyra_dom::validity::matches_valid(node),
         PseudoClass::Invalid => veyra_dom::validity::matches_invalid(node),
         PseudoClass::UserValid => veyra_dom::validity::matches_user_valid(node),

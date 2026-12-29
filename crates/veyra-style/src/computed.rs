@@ -135,7 +135,8 @@ pub fn user_agent_stylesheet() -> Stylesheet {
          dialog { display: none; } \
          dialog[open] { display: block; position: absolute; left: 0px; right: 0px; margin-left: auto; margin-right: auto; background-color: #ffffff; color: #000000; border-width: 2px; border-style: solid; border-color: #000000; padding: 16px; } \
          [popover]:not(:popover-open) { display: none; } \
-         [popover]:popover-open { position: fixed; left: 0px; right: 0px; top: 0px; bottom: 0px; width: fit-content; height: fit-content; margin-left: auto; margin-right: auto; margin-top: auto; margin-bottom: auto; background-color: #ffffff; color: #000000; border-width: 1px; border-style: solid; border-color: #000000; padding: 4px; }",
+         [popover]:popover-open { position: fixed; left: 0px; right: 0px; top: 0px; bottom: 0px; width: fit-content; height: fit-content; margin-left: auto; margin-right: auto; margin-top: auto; margin-bottom: auto; background-color: #ffffff; color: #000000; border-width: 1px; border-style: solid; border-color: #000000; padding: 4px; } \
+         :fullscreen { position: fixed !important; left: 0px !important; right: 0px !important; top: 0px !important; bottom: 0px !important; width: 100% !important; height: 100% !important; margin-left: 0px !important; margin-right: 0px !important; margin-top: 0px !important; margin-bottom: 0px !important; background-color: #000000; }",
     )
 }
 
@@ -1496,6 +1497,7 @@ fn sharing_sensitivity(compiled: &[CompiledRule]) -> u8 {
                 PseudoClass::Modal => *bits |= 16,
                 // M262: :popover-open depends on showing state.
                 PseudoClass::PopoverOpen => *bits |= 128,
+                PseudoClass::Fullscreen => *bits |= 4,
                 PseudoClass::Root => {}
                 // :defined depends on upgrade state (M251):
                 // bit 32 adds it to the sharing key.
@@ -1610,6 +1612,9 @@ fn sharing_key(
     }
     if sens & 128 != 0 {
         h.write_u8(borrowed.popover_open as u8);
+    }
+    if sens & 4 != 0 {
+        h.write_u8(borrowed.fullscreen as u8);
     }
     if sens & 32 != 0 {
         drop(borrowed);

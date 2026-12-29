@@ -30,7 +30,7 @@ use veyra_dom::{
 use crate::attr_bindings::{attr_parts, detach_attr_wrapper, make_detached_attr, ns_arg, wrap_attr};
 use crate::bindings::{
     arg_node, arg_string, define_accessor, define_data, get_from_refs, js_bool, js_str,
-    make_native, mark_mutated, native_fn, promise_resolve, record_dom_mutation, set_method,
+    make_native, mark_mutated, native_fn, promise_resolve, record_dom_mutation, reject_type_error, set_method,
     store_in_refs, this_is_constructed, this_node, throw_dom_exception, type_error, wrap_node,
 };
 use crate::collection_bindings::{fresh_collection, CollectionFilter, CollectionKind};
@@ -558,7 +558,83 @@ pub(crate) fn install_element_batch(
         }
         Ok(js_bool(target))
     });
+    // M263 fullscreen (headless-honest: fills viewport).
+    set_method(proto, ctx, state, "requestFullscreen", 0, |this, _args, state, ctx| {
+        let node = this_node(this)?;
+        fullscreen_request(&node, state, ctx)
+    });
     Ok(())
+}
+
+
+/// M263: topmost fullscreen element (stack by top seq).
+pub(crate) fn topmost_fullscreen(state: &Rc<RefCell<HostState>>) -> Option<NodeRef> {
+    let root = state.borrow().shared.borrow().document_root.clone();
+    descendants_inclusive(&root)
+        .into_iter()
+        .filter(|n| n.borrow().fullscreen)
+        .max_by_key(|n| n.borrow().fullscreen_top_seq)
+}
+
+fn queue_fs_event(state: &Rc<RefCell<HostState>>, node: &NodeRef, name: &'static str) {
+    state.borrow_mut().pending_fullscreen_events.push((node.clone(), name));
+}
+
+/// M263 exit: pop the topmost fullscreen element, queue
+/// fullscreenchange. Returns the exited element.
+pub(crate) fn fullscreen_exit(state: &Rc<RefCell<HostState>>) -> Option<NodeRef> {
+    let top = topmost_fullscreen(state)?;
+    {
+        let mut b = top.borrow_mut();
+        b.fullscreen = false;
+        b.fullscreen_top_seq = 0;
+    }
+    mark_mutated(state);
+    queue_fs_event(state, &top, "fullscreenchange");
+    Some(top)
+}
+
+fn fullscreen_request(
+    node: &NodeRef,
+    state: &Rc<RefCell<HostState>>,
+    ctx: &mut Context,
+) -> Result<BoaValue, BoaError> {
+    // Connected check: ancestor chain reaches document root.
+    let root = state.borrow().shared.borrow().document_root.clone();
+    let mut cur = Some(node.clone());
+    let mut connected = false;
+    while let Some(n) = cur {
+        if Rc::ptr_eq(&n, &root) { connected = true; break; }
+        cur = parent_node(&n);
+    }
+    if !connected {
+        queue_fs_event(state, node, "fullscreenerror");
+        return reject_type_error(ctx, "requestFullscreen: element is not connected");
+    }
+    if node.borrow().fullscreen {
+        return promise_resolve(ctx, BoaValue::undefined());
+    }
+    // Hide auto/hint popovers outside the fullscreen element
+    // (hide-popovers-until, flat rule).
+    for pop in open_popovers(state) {
+        if popover_kind(&pop) != Some("manual")
+            && !crate::dialog_bindings::is_within(&pop, node)
+        {
+            popover_hide(&pop, state, ctx);
+        }
+    }
+    let seq = descendants_inclusive(&root).iter().map(|n| {
+        let b = n.borrow();
+        b.dialog_top_seq.max(b.popover_top_seq).max(b.fullscreen_top_seq)
+    }).max().unwrap_or(0) + 1;
+    {
+        let mut b = node.borrow_mut();
+        b.fullscreen = true;
+        b.fullscreen_top_seq = seq;
+    }
+    mark_mutated(state);
+    queue_fs_event(state, node, "fullscreenchange");
+    promise_resolve(ctx, BoaValue::undefined())
 }
 
 /// M262: normalized popover kind, None without the attribute.
@@ -954,16 +1030,34 @@ pub(crate) fn install_document_batch(
     });
     define_accessor(proto, "fonts", Some(get), None, ctx)?;
 
-    // Fullscreen / pointer lock / PiP: null honest (no such
-    // mode), exit* resolve.
-    for name in ["fullscreenElement", "pointerLockElement", "pictureInPictureElement"] {
+    // M263 fullscreen element/enabled/exit; pointer lock /
+    // PiP stay null honest.
+    let get = native_fn(ctx, "get fullscreenElement", 0, state, |this, _a, state, ctx| {
+        let _root = this_node(this)?;
+        match topmost_fullscreen(state) {
+            Some(el) => Ok(BoaValue::from(wrap_node(&el, ctx, state))),
+            None => Ok(BoaValue::null()),
+        }
+    });
+    define_accessor(proto, "fullscreenElement", Some(get), None, ctx)?;
+    let get = native_fn(ctx, "get fullscreenEnabled", 0, state, |this, _a, _s, _c| {
+        let _root = this_node(this)?;
+        Ok(js_bool(true))
+    });
+    define_accessor(proto, "fullscreenEnabled", Some(get), None, ctx)?;
+    set_method(proto, ctx, state, "exitFullscreen", 0, |this, _args, state, ctx| {
+        let _root = this_node(this)?;
+        fullscreen_exit(state);
+        promise_resolve(ctx, BoaValue::undefined())
+    });
+    for name in ["pointerLockElement", "pictureInPictureElement"] {
         let get = native_fn(ctx, &format!("get {name}"), 0, state, |this, _a, _s, _c| {
             let _root = this_node(this)?;
             Ok(BoaValue::null())
         });
         define_accessor(proto, name, Some(get), None, ctx)?;
     }
-    for name in ["exitFullscreen", "exitPointerLock", "exitPictureInPicture"] {
+    for name in ["exitPointerLock", "exitPictureInPicture"] {
         set_method(proto, ctx, state, name, 0, |this, _args, _state, ctx| {
             let _root = this_node(this)?;
             promise_resolve(ctx, BoaValue::undefined())
