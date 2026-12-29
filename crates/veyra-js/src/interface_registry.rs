@@ -183,6 +183,9 @@ pub(crate) const INTERFACES: &[InterfaceDef] = &[
     illegal("AnimationTimeline", Some("EventTarget")),
     illegal("DocumentTimeline", Some("AnimationTimeline")),
     constructible("AnimationPlaybackEvent", Some("Event")),
+    // M265 CSS Animations/Transitions interfaces.
+    illegal("CSSAnimation", Some("Animation")),
+    illegal("CSSTransition", Some("Animation")),
     // M259 PerformanceObserver interfaces.
     constructible("PerformanceObserver", None),
     illegal("PerformanceObserverEntryList", None),

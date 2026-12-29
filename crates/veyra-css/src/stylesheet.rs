@@ -74,6 +74,19 @@ pub struct StyleRule {
     pub declarations: CssStyleDeclaration,
 }
 
+/// M265: one keyframe block inside `@keyframes` — the
+/// selector list resolved to offsets in [0, 1] (`from` = 0,
+/// `to` = 1, `N%` = N/100), the original selector text for
+/// CSSOM `keyText`, and its declarations (`!important` in a
+/// keyframe is ignored per CSS Animations, stripped at
+/// parse time).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframeRule {
+    pub offsets: Vec<f64>,
+    pub key_text: String,
+    pub declarations: CssStyleDeclaration,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CssRule {
     Style(StyleRule),
@@ -96,6 +109,8 @@ pub enum CssRule {
     /// M219: `@layer a, b.c;` order declaration.
     LayerStatement { names: Vec<String> },
     FontFace { declarations: CssStyleDeclaration },
+    /// M265: `@keyframes <name> { <keyframe blocks> }`.
+    Keyframes { name: String, frames: Vec<KeyframeRule> },
     Supports { condition: String, rules: Vec<CssRule> },
     /// M223: `@container [name] <condition> { ... }` — size
     /// queries against the nearest ancestor container.
@@ -150,6 +165,13 @@ impl CssRule {
             }
             CssRule::FontFace { declarations } => {
                 format!("@font-face {{ {} }}", declarations.to_css())
+            }
+            CssRule::Keyframes { name, frames } => {
+                let inner: Vec<String> = frames
+                    .iter()
+                    .map(|f| format!("{} {{ {} }}", f.key_text, f.declarations.to_css()))
+                    .collect();
+                format!("@keyframes {name} {{ {} }}", inner.join(" "))
             }
             CssRule::Supports { condition, rules } => {
                 let inner: Vec<String> = rules.iter().map(|r| r.to_css_depth(depth + 1)).collect();

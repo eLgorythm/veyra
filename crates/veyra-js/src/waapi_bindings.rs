@@ -12,10 +12,20 @@
 //! `style` attribute is never touched and no
 //! MutationObserver records fire for animation frames.
 //!
+//! M265: CSS Animations + Transitions Tier 1 unify here —
+//! `@keyframes` + `animation-*` create `CSSAnimation`
+//! objects, before/after-change style diffs create
+//! `CSSTransition` objects, both sampled by the same frame
+//! loop into the style overlay (transitions at the
+//! transition cascade origin). The synchronizer diffs on
+//! the DOM-change generation (see `sync_css_animations`).
+//!
 //! Honest remainders (recorded, never faked):
-//! - CSS animations/transitions do not exist in the engine,
-//!   so there is nothing to unify with; `getAnimations`
-//!   returns WAAPI animations only.
+//! - `animation-composition`, `animation-timeline` /
+//!   scroll-driven animations, `@starting-style`,
+//!   `transition-behavior: allow-discrete`, `linear()`
+//!   easing and pseudo-element animations are absent
+//!   (labelled, not claimed).
 //! - `composite: add/accumulate` is stored and reported but
 //!   applied as `replace` (labelled); `iterationComposite`
 //!   likewise stored, applied as replace.
@@ -39,7 +49,7 @@ use veyra_dom::NodeRef;
 
 use crate::bindings::{
     arg_string, define_accessor, define_data, deferred_promise, delete_from_refs, get_from_refs,
-    js_bool, js_str, make_native, mark_mutated, native_fn, next_ref_id,
+    js_bool, js_str, make_native, mark_overlay_changed, native_fn, next_ref_id,
     reject_deferred, resolve_deferred, set_method, set_to_string_tag, store_in_refs,
     this_is_constructed, this_node, throw_dom_exception, type_error, wrap_node,
 };
@@ -122,6 +132,29 @@ unsafe impl Trace for EffectData {
 impl Finalize for EffectData {}
 impl JsData for EffectData {}
 
+/// M265: what created an animation object.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AnimKind {
+    Waapi,
+    CssAnimation {
+        /// Index in the element's animation list + name:
+        /// the sync identity.
+        index: usize,
+        name: String,
+        /// Serialized spec (timing + play-state + keyframes
+        /// fingerprint) for change detection.
+        spec_key: String,
+    },
+    CssTransition {
+        property: String,
+        from: String,
+        to: String,
+        /// Reversing-adjusted start value (basic shortening
+        /// model): the value a reversal returns to.
+        reversing_from: String,
+    },
+}
+
 pub(crate) struct AnimInner {
     pub id: u64,
     pub name: String,
@@ -144,6 +177,16 @@ pub(crate) struct AnimInner {
     /// (keyframe endpoint synthesis must not read back the
     /// animation's own overlay).
     pub base_cache: std::collections::HashMap<String, String>,
+    /// M265: WAAPI vs CSS animation vs CSS transition.
+    pub kind: AnimKind,
+    /// M265: script took over playback (pause/seek/cancel/
+    /// play/finish/reverse) — the synchronizer leaves the
+    /// object alone until the CSS spec itself changes.
+    pub script_override: bool,
+    /// M265: CSS event bookkeeping.
+    pub start_event_fired: bool,
+    pub end_event_fired: bool,
+    pub last_iteration: f64,
 }
 
 pub(crate) struct AnimData {
@@ -1152,6 +1195,10 @@ fn apply_animation(
         .effect
         .as_ref()
         .and_then(|e| e.borrow().target.clone());
+    let overlay_kind = match anim.kind {
+        AnimKind::CssTransition { .. } => veyra_style::animation::OverlayKind::Transition,
+        _ => veyra_style::animation::OverlayKind::Animation,
+    };
     let mut changed = false;
     if let Some(old) = &anim.applied_target {
         if target.as_ref().map(|t| !Rc::ptr_eq(t, old)).unwrap_or(true) {
@@ -1160,7 +1207,12 @@ fn apply_animation(
         }
     }
     if let Some(node) = &target {
-        changed |= veyra_style::animation::set_animated(node, anim.id, decls.clone());
+        changed |= veyra_style::animation::set_animated_kind(
+            node,
+            anim.id,
+            overlay_kind,
+            decls.clone(),
+        );
         if !decls.is_empty() {
             anim.applied_target = Some(node.clone());
         } else if anim.applied_target.is_some() {
@@ -1169,7 +1221,7 @@ fn apply_animation(
     }
     drop(anim);
     if changed {
-        mark_mutated(state);
+        mark_overlay_changed(state);
     }
 }
 
@@ -1178,7 +1230,7 @@ fn clear_animation(anim_rc: &Rc<RefCell<AnimInner>>, state: &Rc<RefCell<HostStat
     if let Some(old) = anim.applied_target.take() {
         if veyra_style::animation::set_animated(&old, anim.id, Vec::new()) {
             drop(anim);
-            mark_mutated(state);
+            mark_overlay_changed(state);
         }
     }
 }
@@ -1474,6 +1526,202 @@ fn finish_animation(
     }
     resolve_ready(anim_rc, obj, ctx, state);
     fire_animation_event(anim_rc, obj, "finish", ctx, state);
+    // M265: CSS end events + registry cleanup. A finished
+    // transition always leaves getAnimations; a finished
+    // CSS animation leaves unless it fills forwards.
+    let (kind, target, timing) = {
+        let anim = anim_rc.borrow();
+        (
+            anim.kind.clone(),
+            anim.effect
+                .as_ref()
+                .and_then(|e| e.borrow().target.clone()),
+            anim.effect.as_ref().map(|e| e.borrow().timing.clone()),
+        )
+    };
+    if !matches!(kind, AnimKind::Waapi) && !anim_rc.borrow().end_event_fired {
+        anim_rc.borrow_mut().end_event_fired = true;
+        if let (Some(node), Some(timing)) = (&target, &timing) {
+            match &kind {
+                AnimKind::CssAnimation { name, .. } => {
+                    if !anim_rc.borrow().start_event_fired {
+                        anim_rc.borrow_mut().start_event_fired = true;
+                        dispatch_css_event(
+                            ctx,
+                            state,
+                            node,
+                            "animationstart",
+                            name,
+                            (-timing.delay).max(0.0) / 1000.0,
+                        );
+                    }
+                    dispatch_css_event(
+                        ctx,
+                        state,
+                        node,
+                        "animationend",
+                        name,
+                        timing.active_duration() / 1000.0,
+                    );
+                }
+                AnimKind::CssTransition { property, .. } => {
+                    if !anim_rc.borrow().start_event_fired {
+                        anim_rc.borrow_mut().start_event_fired = true;
+                        dispatch_css_event(
+                            ctx,
+                            state,
+                            node,
+                            "transitionstart",
+                            property,
+                            (-timing.delay).max(0.0) / 1000.0,
+                        );
+                    }
+                    dispatch_css_event(
+                        ctx,
+                        state,
+                        node,
+                        "transitionend",
+                        property,
+                        timing.duration / 1000.0,
+                    );
+                }
+                AnimKind::Waapi => {}
+            }
+        }
+        let keep = match (&kind, &timing) {
+            (AnimKind::CssAnimation { .. }, Some(t)) => {
+                matches!(t.fill.as_str(), "forwards" | "both")
+            }
+            _ => false,
+        };
+        if !keep {
+            // Clear the overlay (fill none/backwards shows
+            // the underlying value) and leave the registry.
+            clear_animation(anim_rc, state);
+            unregister_animation(obj, ctx, state);
+        }
+    }
+}
+
+/// M265: dispatch an AnimationEvent/TransitionEvent at the
+/// target element (bubbling, not cancelable) — the
+/// `dispatch_toggle_event` construction pattern.
+fn dispatch_css_event(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    node: &NodeRef,
+    event_type: &str,
+    name: &str,
+    elapsed_s: f64,
+) {
+    let ctor_name = if event_type.starts_with("transition") {
+        "TransitionEvent"
+    } else {
+        "AnimationEvent"
+    };
+    let global = ctx.global_object();
+    let Ok(ctor) = global.get(js_string!(ctor_name), ctx) else {
+        return;
+    };
+    let Some(ctor_fn) = ctor.as_object().and_then(JsFunction::from_object) else {
+        return;
+    };
+    let name_key = if ctor_name == "TransitionEvent" {
+        "propertyName"
+    } else {
+        "animationName"
+    };
+    let init = ObjectInitializer::new(ctx)
+        .property(js_string!("bubbles"), BoaValue::from(true), boa_engine::property::Attribute::all())
+        .property(js_string!(name_key), js_str(name), boa_engine::property::Attribute::all())
+        .property(
+            js_string!("elapsedTime"),
+            BoaValue::from(elapsed_s),
+            boa_engine::property::Attribute::all(),
+        )
+        .property(js_string!("pseudoElement"), js_str(""), boa_engine::property::Attribute::all())
+        .build();
+    let Ok(event) = ctor_fn.construct(&[js_str(event_type), BoaValue::from(init)], None, ctx)
+    else {
+        return;
+    };
+    let target = wrap_node(node, ctx, state);
+    if let Ok(dispatch) = target.get(js_string!("dispatchEvent"), ctx) {
+        if let Some(dispatch_fn) = dispatch.as_object().and_then(JsFunction::from_object) {
+            let _ = dispatch_fn.call(&BoaValue::from(target), &[BoaValue::from(event)], ctx);
+        }
+    }
+}
+
+/// M265: per-frame CSS event checks (start / iteration).
+/// End events ride `finish_animation`.
+fn css_frame_events(
+    anim_rc: &Rc<RefCell<AnimInner>>,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) {
+    let (kind, target, timing, local, start_fired, last_iteration) = {
+        let anim = anim_rc.borrow();
+        (
+            anim.kind.clone(),
+            anim.effect
+                .as_ref()
+                .and_then(|e| e.borrow().target.clone()),
+            anim.effect.as_ref().map(|e| e.borrow().timing.clone()),
+            current_time(&anim, state),
+            anim.start_event_fired,
+            anim.last_iteration,
+        )
+    };
+    let (Some(node), Some(timing), Some(local)) = (target, timing, local) else {
+        return;
+    };
+    match &kind {
+        AnimKind::CssAnimation { name, .. } => {
+            if !start_fired && local >= timing.delay {
+                anim_rc.borrow_mut().start_event_fired = true;
+                dispatch_css_event(
+                    ctx,
+                    state,
+                    &node,
+                    "animationstart",
+                    name,
+                    (-timing.delay).max(0.0) / 1000.0,
+                );
+            }
+            if timing.duration > 0.0
+                && local >= timing.delay
+                && local < timing.delay + timing.active_duration()
+            {
+                let iteration = ((local - timing.delay) / timing.duration).floor();
+                if iteration > last_iteration && iteration >= 1.0 {
+                    anim_rc.borrow_mut().last_iteration = iteration;
+                    dispatch_css_event(
+                        ctx,
+                        state,
+                        &node,
+                        "animationiteration",
+                        name,
+                        iteration * timing.duration / 1000.0,
+                    );
+                }
+            }
+        }
+        AnimKind::CssTransition { property, .. } => {
+            if !start_fired && local >= timing.delay {
+                anim_rc.borrow_mut().start_event_fired = true;
+                dispatch_css_event(
+                    ctx,
+                    state,
+                    &node,
+                    "transitionstart",
+                    property,
+                    (-timing.delay).max(0.0) / 1000.0,
+                );
+            }
+        }
+        AnimKind::Waapi => {}
+    }
 }
 
 /// One frame tick: sample every registered animation,
@@ -1481,6 +1729,9 @@ fn finish_animation(
 /// and re-schedule while anything is running.
 fn frame_tick(ctx: &mut Context, state: &Rc<RefCell<HostState>>) {
     delete_from_refs(state, "__anim_frame_pending", ctx);
+    // M265: pick up CSS animation/transition changes made
+    // since the last frame before sampling.
+    sync_css_animations(ctx, state);
     let objects = registry_objects(ctx, state);
     let mut any_running = false;
     for obj in &objects {
@@ -1496,6 +1747,10 @@ fn frame_tick(ctx: &mut Context, state: &Rc<RefCell<HostState>>) {
                 any_running = true;
                 apply_animation(&anim_rc, state);
                 resolve_ready(&anim_rc, obj, ctx, state);
+                css_frame_events(&anim_rc, ctx, state);
+            }
+            "paused" => {
+                css_frame_events(&anim_rc, ctx, state);
             }
             "finished" => {
                 if !anim_rc.borrow().finished {
@@ -1643,6 +1898,39 @@ fn cancel_animation(
     }
     unregister_animation(obj, ctx, state);
     fire_animation_event(anim_rc, obj, "cancel", ctx, state);
+    // M265: CSS animations/transitions fire their cancel
+    // event at the target element (style-change removal and
+    // script cancel() alike).
+    let (kind, target) = {
+        let anim = anim_rc.borrow();
+        (
+            anim.kind.clone(),
+            anim.effect
+                .as_ref()
+                .and_then(|e| e.borrow().target.clone()),
+        )
+    };
+    if let Some(node) = target {
+        match &kind {
+            AnimKind::CssAnimation { name, .. } => {
+                dispatch_css_event(ctx, state, &node, "animationcancel", name, 0.0);
+            }
+            AnimKind::CssTransition { property, .. } => {
+                dispatch_css_event(ctx, state, &node, "transitioncancel", property, 0.0);
+            }
+            AnimKind::Waapi => {}
+        }
+    }
+}
+
+/// M265: script playback control on a CSS animation /
+/// transition takes over from the stylesheet until the
+/// spec changes again.
+fn mark_script_override(inner: &Rc<RefCell<AnimInner>>) {
+    let mut anim = inner.borrow_mut();
+    if !matches!(anim.kind, AnimKind::Waapi) {
+        anim.script_override = true;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1677,7 +1965,12 @@ fn make_animation_object(
     state: &Rc<RefCell<HostState>>,
 ) -> JsObject {
     ensure_protos(ctx, state);
-    let proto = proto_from_refs(state, "__animation_proto", ctx)
+    let proto_key = match inner.borrow().kind {
+        AnimKind::CssAnimation { .. } => "__css_animation_proto",
+        AnimKind::CssTransition { .. } => "__css_transition_proto",
+        AnimKind::Waapi => "__animation_proto",
+    };
+    let proto = proto_from_refs(state, proto_key, ctx)
         .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
     ObjectInitializer::with_native_data_and_proto(AnimData { inner }, proto, ctx).build()
 }
@@ -1704,6 +1997,11 @@ fn new_anim_inner(
         listeners: Vec::new(),
         applied_target: None,
         base_cache: std::collections::HashMap::new(),
+        kind: AnimKind::Waapi,
+        script_override: false,
+        start_event_fired: false,
+        end_event_fired: false,
+        last_iteration: 0.0,
     }))
 }
 
@@ -1792,7 +2090,55 @@ fn ensure_protos(ctx: &mut Context, state: &Rc<RefCell<HostState>>) {
     store_in_refs(
         state,
         "__animation_proto",
-        BoaValue::from(animation_proto),
+        BoaValue::from(animation_proto.clone()),
+        ctx,
+    );
+
+    // M265: CSSAnimation / CSSTransition subclass Animation.
+    let css_animation_proto =
+        JsObject::from_proto_and_data(Some(animation_proto.clone()), ());
+    set_to_string_tag(&css_animation_proto, "CSSAnimation", ctx);
+    {
+        let get = native_fn(ctx, "get animationName", 0, state, |this, _a, _s, _c| {
+            let (_, inner) = this_animation(this)?;
+            let name = match &inner.borrow().kind {
+                AnimKind::CssAnimation { name, .. } => name.clone(),
+                _ => String::new(),
+            };
+            Ok(js_str(&name))
+        });
+        let _ = define_accessor(&css_animation_proto, "animationName", Some(get), None, ctx);
+    }
+    store_in_refs(
+        state,
+        "__css_animation_proto",
+        BoaValue::from(css_animation_proto),
+        ctx,
+    );
+    let css_transition_proto =
+        JsObject::from_proto_and_data(Some(animation_proto), ());
+    set_to_string_tag(&css_transition_proto, "CSSTransition", ctx);
+    {
+        let get = native_fn(ctx, "get transitionProperty", 0, state, |this, _a, _s, _c| {
+            let (_, inner) = this_animation(this)?;
+            let prop = match &inner.borrow().kind {
+                AnimKind::CssTransition { property, .. } => property.clone(),
+                _ => String::new(),
+            };
+            Ok(js_str(&prop))
+        });
+        let _ = define_accessor(
+            &css_transition_proto,
+            "transitionProperty",
+            Some(get),
+            None,
+            ctx,
+        );
+    }
+    store_in_refs(
+        state,
+        "__css_transition_proto",
+        BoaValue::from(css_transition_proto),
         ctx,
     );
 }
@@ -2061,6 +2407,7 @@ fn install_animation_members(
     });
     let set = native_fn(ctx, "set startTime", 1, state, |this, args, state, ctx| {
         let (obj, inner) = this_animation(this)?;
+        mark_script_override(&inner);
         match args.first() {
             Some(v) if !v.is_null() && !v.is_undefined() => {
                 let start = v.to_number(ctx)?;
@@ -2097,6 +2444,7 @@ fn install_animation_members(
     });
     let set = native_fn(ctx, "set currentTime", 1, state, |this, args, state, ctx| {
         let (obj, inner) = this_animation(this)?;
+        mark_script_override(&inner);
         match args.first() {
             Some(v) if !v.is_null() && !v.is_undefined() => {
                 let seek = v.to_number(ctx)?;
@@ -2314,21 +2662,25 @@ fn install_animation_members(
     // Playback methods.
     set_method(proto, ctx, state, "play", 0, |this, _a, state, ctx| {
         let (obj, inner) = this_animation(this)?;
+        mark_script_override(&inner);
         play_animation(&inner, &obj, ctx, state);
         Ok(BoaValue::undefined())
     });
     set_method(proto, ctx, state, "pause", 0, |this, _a, state, ctx| {
         let (obj, inner) = this_animation(this)?;
+        mark_script_override(&inner);
         pause_animation(&inner, &obj, ctx, state);
         Ok(BoaValue::undefined())
     });
     set_method(proto, ctx, state, "cancel", 0, |this, _a, state, ctx| {
         let (obj, inner) = this_animation(this)?;
+        mark_script_override(&inner);
         cancel_animation(&inner, &obj, ctx, state);
         Ok(BoaValue::undefined())
     });
     set_method(proto, ctx, state, "finish", 0, |this, _a, state, ctx| {
         let (obj, inner) = this_animation(this)?;
+        mark_script_override(&inner);
         {
             let anim = inner.borrow();
             if anim.start_time.is_none() && anim.hold_time.is_none() {
@@ -2359,6 +2711,7 @@ fn install_animation_members(
     });
     set_method(proto, ctx, state, "reverse", 0, |this, _a, state, ctx| {
         let (obj, inner) = this_animation(this)?;
+        mark_script_override(&inner);
         {
             let mut anim = inner.borrow_mut();
             anim.playback_rate = if anim.playback_rate == 0.0 {
@@ -2429,6 +2782,862 @@ fn set_playback_rate(
             anim.start_time = Some(now_ms(state) - ct / rate);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// M265: CSS Animations + Transitions synchronizer
+// ---------------------------------------------------------------------------
+
+/// Per-realm sync state: the DOM-change generation last
+/// diffed, and each element's last underlying (overlay-free)
+/// values for transition before/after-change comparison.
+struct CssSyncState {
+    last_generation: Option<u64>,
+    syncing: bool,
+    last_values: std::collections::HashMap<usize, std::collections::HashMap<String, String>>,
+}
+
+thread_local! {
+    static CSS_SYNC: RefCell<std::collections::HashMap<usize, CssSyncState>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+fn split_commas(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in raw.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            ',' if depth == 0 => {
+                out.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+/// Coordinated list access: shorter lists repeat.
+fn list_at(list: &[String], index: usize, fallback: &str) -> String {
+    if list.is_empty() {
+        return fallback.to_string();
+    }
+    list[index % list.len()].clone()
+}
+
+fn parse_time_ms(raw: &str) -> f64 {
+    let lower = raw.trim().to_ascii_lowercase();
+    if let Some(ms) = lower.strip_suffix("ms") {
+        ms.trim().parse().unwrap_or(0.0)
+    } else if let Some(s) = lower.strip_suffix('s') {
+        s.trim().parse::<f64>().unwrap_or(0.0) * 1000.0
+    } else {
+        lower.parse().unwrap_or(0.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CssAnimSpec {
+    name: String,
+    duration: f64,
+    delay: f64,
+    timing: String,
+    iterations: f64,
+    direction: String,
+    fill: String,
+    play_state: String,
+}
+
+#[derive(Debug, Clone)]
+struct CssTransSpec {
+    property: String,
+    duration: f64,
+    delay: f64,
+    timing: String,
+}
+
+fn computed_string(
+    style: Option<&veyra_style::ComputedStyle>,
+    prop: &str,
+) -> String {
+    crate::inner_text::computed_prop_string(style, prop)
+}
+
+/// Collect `@keyframes` from every sheet that feeds the
+/// cascade (style/link live sheet state + adopted sheets),
+/// later rules winning by name. Nested grouping rules are
+/// walked; media/supports conditions are not re-evaluated
+/// here (the animation-name computed value already reflects
+/// them — a keyframes rule inside a non-matching @media
+/// being visible is a recorded tier-1 remainder).
+fn collect_keyframes(
+    root: &NodeRef,
+) -> std::collections::HashMap<String, Vec<Keyframe>> {
+    fn walk(
+        rules: &[veyra_css::CssRule],
+        out: &mut std::collections::HashMap<String, Vec<Keyframe>>,
+    ) {
+        for rule in rules {
+            match rule {
+                veyra_css::CssRule::Keyframes { name, frames } => {
+                    out.insert(name.clone(), convert_keyframes(frames));
+                }
+                veyra_css::CssRule::Media { rules, .. }
+                | veyra_css::CssRule::Supports { rules, .. }
+                | veyra_css::CssRule::Layer { rules, .. }
+                | veyra_css::CssRule::Container { rules, .. } => walk(rules, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    for node in veyra_dom::descendants_inclusive(root) {
+        let tag = node
+            .borrow()
+            .tag_name()
+            .map(|t| t.to_ascii_lowercase())
+            .unwrap_or_default();
+        let sheet = match tag.as_str() {
+            "style" => Some(veyra_style::style_element_sheet(&node)),
+            "link" => veyra_style::sheet_state_of(&node),
+            _ => None,
+        };
+        if let Some(sheet) = sheet {
+            if let Some(materialized) = veyra_style::materialize_for_cascade(&sheet) {
+                walk(&materialized.rules, &mut out);
+            }
+        }
+    }
+    for sheet in veyra_style::adopted_sheets_of(root) {
+        if let Some(materialized) = veyra_style::materialize_for_cascade(&sheet) {
+            walk(&materialized.rules, &mut out);
+        }
+    }
+    out
+}
+
+/// Convert parsed keyframe blocks to WAAPI keyframes:
+/// duplicate offsets merge (later block wins per property),
+/// `animation-timing-function` becomes the segment easing,
+/// shorthand declarations expand to longhands.
+fn convert_keyframes(frames: &[veyra_css::KeyframeRule]) -> Vec<Keyframe> {
+    let mut by_offset: Vec<Keyframe> = Vec::new();
+    for frame in frames {
+        for &offset in &frame.offsets {
+            let mut easing = None;
+            let mut props: Vec<(String, String, String)> = Vec::new();
+            for decl in &frame.declarations.declarations {
+                if decl.property.eq_ignore_ascii_case("animation-timing-function") {
+                    easing = Some(decl.raw_value.trim().to_ascii_lowercase());
+                    continue;
+                }
+                for expanded in veyra_style::expand_shorthand(decl) {
+                    let prop = veyra_style::PropertyId::from_name(&expanded.property);
+                    if matches!(prop, veyra_style::PropertyId::Unknown(_)) {
+                        continue;
+                    }
+                    if !veyra_style::validate_value(&prop, &expanded.value) {
+                        continue;
+                    }
+                    let kebab = prop.name().to_string();
+                    props.retain(|(_, k, _)| *k != kebab);
+                    props.push((kebab.clone(), kebab, expanded.value.to_css()));
+                }
+            }
+            match by_offset.iter_mut().find(|f| f.offset == offset) {
+                Some(existing) => {
+                    for (camel, kebab, value) in props {
+                        existing.props.retain(|(_, k, _)| *k != kebab);
+                        existing.props.push((camel, kebab, value));
+                    }
+                    if easing.is_some() {
+                        existing.easing = easing;
+                    }
+                }
+                None => by_offset.push(Keyframe {
+                    offset,
+                    easing,
+                    composite: None,
+                    props,
+                }),
+            }
+        }
+    }
+    by_offset.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap());
+    by_offset
+}
+
+fn keyframes_fingerprint(frames: &[Keyframe]) -> String {
+    let mut out = String::new();
+    for f in frames {
+        out.push_str(&format!("{}|{:?}|", f.offset, f.easing));
+        for (_, k, v) in &f.props {
+            out.push_str(&format!("{k}:{v};"));
+        }
+    }
+    out
+}
+
+/// The element's CSS animation list from computed style.
+fn animation_specs(style: Option<&veyra_style::ComputedStyle>) -> Vec<CssAnimSpec> {
+    let names = split_commas(&computed_string(style, "animation-name"));
+    if names.iter().all(|n| n.is_empty() || n == "none") {
+        return Vec::new();
+    }
+    let durations = split_commas(&computed_string(style, "animation-duration"));
+    let timings = split_commas(&computed_string(style, "animation-timing-function"));
+    let delays = split_commas(&computed_string(style, "animation-delay"));
+    let iterations = split_commas(&computed_string(style, "animation-iteration-count"));
+    let directions = split_commas(&computed_string(style, "animation-direction"));
+    let fills = split_commas(&computed_string(style, "animation-fill-mode"));
+    let states = split_commas(&computed_string(style, "animation-play-state"));
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| CssAnimSpec {
+            name: name.trim_matches(|c| c == '"' || c == '\'').to_string(),
+            duration: parse_time_ms(&list_at(&durations, i, "0s")).max(0.0),
+            delay: parse_time_ms(&list_at(&delays, i, "0s")),
+            timing: list_at(&timings, i, "ease").to_ascii_lowercase(),
+            iterations: {
+                let raw = list_at(&iterations, i, "1").to_ascii_lowercase();
+                if raw == "infinite" {
+                    f64::INFINITY
+                } else {
+                    raw.parse::<f64>().unwrap_or(1.0).max(0.0)
+                }
+            },
+            direction: list_at(&directions, i, "normal").to_ascii_lowercase(),
+            fill: list_at(&fills, i, "none").to_ascii_lowercase(),
+            play_state: list_at(&states, i, "running").to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn transition_specs(style: Option<&veyra_style::ComputedStyle>) -> Vec<CssTransSpec> {
+    let props = split_commas(&computed_string(style, "transition-property"));
+    let durations = split_commas(&computed_string(style, "transition-duration"));
+    let timings = split_commas(&computed_string(style, "transition-timing-function"));
+    let delays = split_commas(&computed_string(style, "transition-delay"));
+    props
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.is_empty() && p.to_ascii_lowercase() != "none")
+        .map(|(i, property)| CssTransSpec {
+            property: property.to_ascii_lowercase(),
+            duration: parse_time_ms(&list_at(&durations, i, "0s")).max(0.0),
+            delay: parse_time_ms(&list_at(&delays, i, "0s")),
+            timing: list_at(&timings, i, "ease").to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// Properties a transition can run on in tier 1: every
+/// modeled property except the animation/transition
+/// longhands themselves and `display` (discrete,
+/// allow-discrete is parked).
+fn transitionable_props() -> Vec<String> {
+    veyra_style::PropertyId::all_known()
+        .iter()
+        .map(|p| p.name().to_string())
+        .filter(|n| {
+            !n.starts_with("animation-")
+                && !n.starts_with("transition-")
+                && !n.starts_with("container-")
+                && n != "display"
+        })
+        .collect()
+}
+
+fn registry_css(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    node: &NodeRef,
+) -> Vec<(JsObject, Rc<RefCell<AnimInner>>)> {
+    registry_objects(ctx, state)
+        .into_iter()
+        .filter_map(|obj| {
+            let inner = obj.downcast_ref::<AnimData>().map(|d| d.inner.clone())?;
+            let target = inner
+                .borrow()
+                .effect
+                .as_ref()
+                .and_then(|e| e.borrow().target.clone());
+            match target {
+                Some(t) if Rc::ptr_eq(&t, node) => Some((obj, inner)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Synchronize CSS animations/transitions with the current
+/// computed styles. Cheap no-op when the DOM-change
+/// generation has not moved since the last sync.
+pub(crate) fn sync_css_animations(ctx: &mut Context, state: &Rc<RefCell<HostState>>) {
+    if !state.borrow().is_document_realm {
+        return;
+    }
+    let generation = state
+        .borrow()
+        .shared
+        .borrow()
+        .dom_change_generation
+        .get();
+    let realm_key = Rc::as_ptr(state) as usize;
+    let should_run = CSS_SYNC.with(|map| {
+        let mut map = map.borrow_mut();
+        let entry = map.entry(realm_key).or_insert_with(|| CssSyncState {
+            last_generation: None,
+            syncing: false,
+            last_values: std::collections::HashMap::new(),
+        });
+        if entry.syncing || entry.last_generation == Some(generation) {
+            false
+        } else {
+            entry.syncing = true;
+            true
+        }
+    });
+    if !should_run {
+        return;
+    }
+    sync_css_inner(ctx, state, realm_key);
+    // Only record the generation when nothing mutated
+    // during the sync (event handlers may have).
+    let now_generation = state
+        .borrow()
+        .shared
+        .borrow()
+        .dom_change_generation
+        .get();
+    CSS_SYNC.with(|map| {
+        if let Some(entry) = map.borrow_mut().get_mut(&realm_key) {
+            entry.syncing = false;
+            if now_generation == generation {
+                entry.last_generation = Some(generation);
+            }
+        }
+    });
+}
+
+fn sync_css_inner(ctx: &mut Context, state: &Rc<RefCell<HostState>>, realm_key: usize) {
+    let root = state.borrow().shared.borrow().document_root.clone();
+    let hook = state.borrow().shared.borrow().style_hook.clone();
+    let Some(hook) = hook else { return };
+    let keyframes = collect_keyframes(&root);
+    let transitionable = transitionable_props();
+    // Walk with ancestor display:none tracking.
+    let mut stack: Vec<(NodeRef, bool)> = vec![(root.clone(), false)];
+    let mut elements: Vec<(NodeRef, bool)> = Vec::new();
+    while let Some((node, ancestor_hidden)) = stack.pop() {
+        let children: Vec<NodeRef> = node.borrow().children.clone();
+        let mut hidden = ancestor_hidden;
+        if node.borrow().is_element() {
+            if let Some(style) = hook(&node) {
+                if computed_string(Some(&style), "display") == "none" {
+                    hidden = true;
+                }
+            }
+            elements.push((node.clone(), hidden));
+        }
+        for child in children.into_iter().rev() {
+            stack.push((child, hidden));
+        }
+    }
+    for (node, hidden) in &elements {
+        sync_element_animations(ctx, state, node, *hidden, &hook, &keyframes);
+        sync_element_transitions(ctx, state, realm_key, node, *hidden, &hook, &transitionable);
+    }
+    // Prune last-values for detached elements.
+    let live: std::collections::HashSet<usize> = elements
+        .iter()
+        .map(|(n, _)| Rc::as_ptr(n) as usize)
+        .collect();
+    CSS_SYNC.with(|map| {
+        if let Some(entry) = map.borrow_mut().get_mut(&realm_key) {
+            entry.last_values.retain(|ptr, _| live.contains(ptr));
+        }
+    });
+    // Keep the frame loop alive while anything runs.
+    let any_running = registry_objects(ctx, state).iter().any(|obj| {
+        obj.downcast_ref::<AnimData>()
+            .is_some_and(|d| play_state(&d.inner.borrow(), state) == "running")
+    });
+    if any_running {
+        schedule_frame(ctx, state);
+    }
+}
+
+fn spec_key(spec: &CssAnimSpec, frames: &[Keyframe]) -> String {
+    // play-state excluded: it is applied separately and must
+    // not cancel a script-overridden animation.
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        spec.name,
+        spec.duration,
+        spec.delay,
+        spec.timing,
+        spec.iterations,
+        spec.direction,
+        spec.fill,
+        keyframes_fingerprint(frames)
+    )
+}
+
+fn frames_with_timing(frames: &[Keyframe], timing: &str) -> Vec<Keyframe> {
+    frames
+        .iter()
+        .map(|f| {
+            let mut f = f.clone();
+            if f.easing.is_none() {
+                f.easing = Some(timing.to_string());
+            }
+            f
+        })
+        .collect()
+}
+
+fn sync_element_animations(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    node: &NodeRef,
+    hidden: bool,
+    hook: &crate::runtime::StyleHook,
+    keyframes: &std::collections::HashMap<String, Vec<Keyframe>>,
+) {
+    let style = hook(node);
+    let specs = if hidden {
+        Vec::new()
+    } else {
+        animation_specs(style.as_deref())
+    };
+    let existing: Vec<(JsObject, Rc<RefCell<AnimInner>>)> = registry_css(ctx, state, node)
+        .into_iter()
+        .filter(|(_, inner)| {
+            matches!(inner.borrow().kind, AnimKind::CssAnimation { .. })
+        })
+        .collect();
+    let mut matched: Vec<u64> = Vec::new();
+    for (index, spec) in specs.iter().enumerate() {
+        if spec.name == "none" || spec.name.is_empty() {
+            continue;
+        }
+        let frames = keyframes.get(&spec.name).cloned().unwrap_or_default();
+        let key = spec_key(spec, &frames);
+        let found = existing.iter().find(|(_, inner)| {
+            matches!(
+                &inner.borrow().kind,
+                AnimKind::CssAnimation { index: i, name, .. }
+                    if *i == index && *name == spec.name
+            )
+        });
+        match found {
+            Some((obj, inner)) => {
+                matched.push(inner.borrow().id);
+                let (old_key, script_override) = match &inner.borrow().kind {
+                    AnimKind::CssAnimation { spec_key, .. } => {
+                        (spec_key.clone(), inner.borrow().script_override)
+                    }
+                    _ => unreachable!(),
+                };
+                if old_key != key && script_override {
+                    // The stylesheet changed under a
+                    // script-controlled animation: cancel and
+                    // recreate from the new spec.
+                    matched.retain(|id| *id != inner.borrow().id);
+                    cancel_animation(inner, obj, ctx, state);
+                    create_css_animation(ctx, state, node, index, spec, &frames, key);
+                } else if old_key != key {
+                    // Timing/keyframes changed: update in
+                    // place, no restart.
+                    if let Some(effect) = &inner.borrow().effect {
+                        let mut effect = effect.borrow_mut();
+                        effect.keyframes = frames_with_timing(&frames, &spec.timing);
+                        effect.timing = Timing {
+                            delay: spec.delay,
+                            duration: spec.duration,
+                            iterations: spec.iterations,
+                            direction: spec.direction.clone(),
+                            fill: spec.fill.clone(),
+                            easing: "linear".to_string(),
+                            ..Timing::default()
+                        };
+                    }
+                    if let AnimKind::CssAnimation { spec_key, .. } =
+                        &mut inner.borrow_mut().kind
+                    {
+                        *spec_key = key;
+                    }
+                    inner.borrow_mut().base_cache.clear();
+                    apply_play_state(ctx, state, obj, inner, spec);
+                    apply_animation(inner, state);
+                } else if !script_override {
+                    apply_play_state(ctx, state, obj, inner, spec);
+                }
+            }
+            None => {
+                create_css_animation(ctx, state, node, index, spec, &frames, key);
+            }
+        }
+    }
+    // Animations whose spec vanished are cancelled.
+    for (obj, inner) in &existing {
+        if !matched.contains(&inner.borrow().id) {
+            // It may have been recreated above after a
+            // script-override spec change; cancel_animation
+            // on an idle animation is a no-op.
+            if registry_objects(ctx, state)
+                .iter()
+                .any(|o| JsObject::equals(o, obj))
+            {
+                cancel_animation(inner, obj, ctx, state);
+            }
+        }
+    }
+}
+
+fn apply_play_state(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    obj: &JsObject,
+    inner: &Rc<RefCell<AnimInner>>,
+    spec: &CssAnimSpec,
+) {
+    let ps = play_state(&inner.borrow(), state);
+    if spec.play_state == "paused" && ps == "running" {
+        pause_animation(inner, obj, ctx, state);
+    } else if spec.play_state != "paused" && ps == "paused" {
+        play_animation(inner, obj, ctx, state);
+    }
+}
+
+fn create_css_animation(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    node: &NodeRef,
+    index: usize,
+    spec: &CssAnimSpec,
+    frames: &[Keyframe],
+    key: String,
+) {
+    let effect_inner = Rc::new(RefCell::new(EffectInner {
+        target: Some(node.clone()),
+        pseudo: None,
+        composite: "replace".to_string(),
+        iteration_composite: "replace".to_string(),
+        keyframes: frames_with_timing(frames, &spec.timing),
+        timing: Timing {
+            delay: spec.delay,
+            duration: spec.duration,
+            iterations: spec.iterations,
+            direction: spec.direction.clone(),
+            fill: spec.fill.clone(),
+            easing: "linear".to_string(),
+            ..Timing::default()
+        },
+        computed_local: None,
+    }));
+    let effect_obj = make_effect_object(effect_inner.clone(), ctx, state);
+    let inner = new_anim_inner(state, Some(effect_inner), String::new());
+    {
+        let mut anim = inner.borrow_mut();
+        anim.kind = AnimKind::CssAnimation {
+            index,
+            name: spec.name.clone(),
+            spec_key: key,
+        };
+        if spec.play_state == "paused" {
+            anim.hold_time = Some(0.0);
+        } else {
+            anim.start_time = Some(now_ms(state));
+        }
+    }
+    let id = inner.borrow().id;
+    let obj = make_animation_object(inner.clone(), ctx, state);
+    store_in_refs(state, &format!("__anim_effect_{id}"), effect_obj, ctx);
+    register_animation(&obj, ctx, state);
+    apply_animation(&inner, state);
+    css_frame_events(&inner, ctx, state);
+    schedule_frame(ctx, state);
+}
+
+fn sync_element_transitions(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    realm_key: usize,
+    node: &NodeRef,
+    hidden: bool,
+    hook: &crate::runtime::StyleHook,
+    transitionable: &[String],
+) {
+    let node_ptr = Rc::as_ptr(node) as usize;
+    let has_last = CSS_SYNC.with(|map| {
+        map.borrow()
+            .get(&realm_key)
+            .is_some_and(|e| e.last_values.contains_key(&node_ptr))
+    });
+    let style = hook(node);
+    let specs = transition_specs(style.as_deref());
+    if specs.is_empty() && !has_last {
+        return;
+    }
+    // M265 perf: the default spec (`all 0s`) is not runnable;
+    // without a stored baseline there is nothing to diff.
+    // Storing ~80 watched values per element per mutation
+    // made every getComputedStyle after a class toggle pay
+    // a full-document value snapshot (M260 gate). A spec
+    // that becomes runnable in the same mutation as the
+    // value change therefore baselines instead of running
+    // (recorded remainder).
+    if !has_last
+        && specs
+            .iter()
+            .all(|s| s.duration <= 0.0 && s.delay <= 0.0)
+    {
+        return;
+    }
+    // Read the underlying style: clear this node's overlay
+    // first so before/after-change values exclude animation
+    // and transition values, then re-apply afterwards.
+    let overlay_anims = registry_css(ctx, state, node);
+    let had_overlay = veyra_style::animation::has_overlay(node);
+    if had_overlay {
+        for (_, inner) in &overlay_anims {
+            let id = inner.borrow().id;
+            veyra_style::animation::set_animated(node, id, Vec::new());
+        }
+        mark_overlay_changed(state);
+    }
+    let underlying = hook(node);
+    let specs = transition_specs(underlying.as_deref());
+    let display = computed_string(underlying.as_deref(), "display");
+    // Spec lookup: exact property wins over `all`.
+    let spec_for = |prop: &str| -> Option<&CssTransSpec> {
+        specs
+            .iter()
+            .rev()
+            .find(|s| s.property == prop)
+            .or_else(|| specs.iter().rev().find(|s| s.property == "all"))
+    };
+    let watched: Vec<String> = if specs.iter().any(|s| s.property == "all") {
+        transitionable.to_vec()
+    } else {
+        let mut props: Vec<String> = specs.iter().map(|s| s.property.clone()).collect();
+        props.sort();
+        props.dedup();
+        props
+    };
+    let after: std::collections::HashMap<String, String> = watched
+        .iter()
+        .map(|p| (p.clone(), computed_string(underlying.as_deref(), p)))
+        .collect();
+    let before = CSS_SYNC.with(|map| {
+        map.borrow()
+            .get(&realm_key)
+            .and_then(|e| e.last_values.get(&node_ptr).cloned())
+    });
+    // Restore overlay before creating/cancelling transitions
+    // (their own apply calls follow).
+    if had_overlay {
+        for (_, inner) in &overlay_anims {
+            apply_animation(inner, state);
+        }
+    }
+    if let Some(before) = &before {
+        let suppress = hidden || display == "none";
+        for prop in &watched {
+            let (Some(old), Some(new)) = (before.get(prop), after.get(prop)) else {
+                continue;
+            };
+            if old == new {
+                continue;
+            }
+            let existing = registry_css(ctx, state, node)
+                .into_iter()
+                .find(|(_, inner)| {
+                    matches!(
+                        &inner.borrow().kind,
+                        AnimKind::CssTransition { property, .. } if property == prop
+                    )
+                });
+            if let Some((_, inner)) = &existing {
+                if let AnimKind::CssTransition { to, .. } = &inner.borrow().kind {
+                    if to == new {
+                        continue; // already heading there
+                    }
+                }
+            }
+            let spec = spec_for(prop);
+            let runnable = !suppress
+                && spec.is_some_and(|s| s.duration > 0.0 || s.delay > 0.0);
+            if !runnable {
+                if let Some((obj, inner)) = &existing {
+                    cancel_animation(inner, obj, ctx, state);
+                }
+                continue;
+            }
+            let spec = spec.unwrap().clone();
+            // Start value: the currently displayed value when
+            // interrupting, else the before-change value.
+            let mut from = old.clone();
+            let mut duration = spec.duration;
+            let mut delay = spec.delay;
+            let mut reversing_from = from.clone();
+            if let Some((obj, inner)) = &existing {
+                let sampled = sample_animation(&mut inner.borrow_mut(), state);
+                if let Some((_, value)) = sampled.iter().find(|(p, _)| p == prop) {
+                    from = value.clone();
+                }
+                if let AnimKind::CssTransition {
+                    from: old_from,
+                    to: old_to,
+                    reversing_from: old_rev,
+                    ..
+                } = &inner.borrow().kind
+                {
+                    if new == old_rev {
+                        // Reversal: shorten by the fraction of
+                        // the value distance already covered
+                        // (numeric model; elapsed fraction as
+                        // the fallback).
+                        let factor = numeric_fraction(old_from, old_to, &from)
+                            .unwrap_or_else(|| {
+                                let local = current_time(&inner.borrow(), state)
+                                    .unwrap_or(0.0);
+                                let dur = inner
+                                    .borrow()
+                                    .effect
+                                    .as_ref()
+                                    .map(|e| e.borrow().timing.duration)
+                                    .unwrap_or(1.0);
+                                if dur > 0.0 {
+                                    (local / dur).clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                }
+                            });
+                        duration *= factor;
+                        if delay < 0.0 {
+                            delay *= factor;
+                        }
+                        reversing_from = old_to.clone();
+                    }
+                }
+                cancel_animation(inner, obj, ctx, state);
+            }
+            create_css_transition(
+                ctx,
+                state,
+                node,
+                prop,
+                &from,
+                new,
+                &reversing_from,
+                duration,
+                delay,
+                &spec.timing,
+            );
+        }
+    }
+    CSS_SYNC.with(|map| {
+        if let Some(entry) = map.borrow_mut().get_mut(&realm_key) {
+            entry.last_values.insert(node_ptr, after);
+        }
+    });
+}
+
+/// |current-from| / |to-from| for same-unit numeric values.
+fn numeric_fraction(from: &str, to: &str, current: &str) -> Option<f64> {
+    let (f, fu) = parse_number_unit(from)?;
+    let (t, tu) = parse_number_unit(to)?;
+    let (c, cu) = parse_number_unit(current)?;
+    if fu != tu || fu != cu || (t - f).abs() < f64::EPSILON {
+        return None;
+    }
+    Some(((c - f) / (t - f)).abs().clamp(0.0, 1.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_css_transition(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    node: &NodeRef,
+    property: &str,
+    from: &str,
+    to: &str,
+    reversing_from: &str,
+    duration: f64,
+    delay: f64,
+    timing: &str,
+) {
+    let effect_inner = Rc::new(RefCell::new(EffectInner {
+        target: Some(node.clone()),
+        pseudo: None,
+        composite: "replace".to_string(),
+        iteration_composite: "replace".to_string(),
+        keyframes: vec![
+            Keyframe {
+                offset: 0.0,
+                easing: None,
+                composite: None,
+                props: vec![(property.to_string(), property.to_string(), from.to_string())],
+            },
+            Keyframe {
+                offset: 1.0,
+                easing: None,
+                composite: None,
+                props: vec![(property.to_string(), property.to_string(), to.to_string())],
+            },
+        ],
+        timing: Timing {
+            delay,
+            duration,
+            iterations: 1.0,
+            direction: "normal".to_string(),
+            fill: "backwards".to_string(),
+            easing: timing.to_string(),
+            ..Timing::default()
+        },
+        computed_local: None,
+    }));
+    let effect_obj = make_effect_object(effect_inner.clone(), ctx, state);
+    let inner = new_anim_inner(state, Some(effect_inner), String::new());
+    {
+        let mut anim = inner.borrow_mut();
+        anim.kind = AnimKind::CssTransition {
+            property: property.to_string(),
+            from: from.to_string(),
+            to: to.to_string(),
+            reversing_from: reversing_from.to_string(),
+        };
+        anim.start_time = Some(now_ms(state));
+    }
+    let id = inner.borrow().id;
+    let obj = make_animation_object(inner.clone(), ctx, state);
+    store_in_refs(state, &format!("__anim_effect_{id}"), effect_obj, ctx);
+    register_animation(&obj, ctx, state);
+    apply_animation(&inner, state);
+    dispatch_css_event(
+        ctx,
+        state,
+        node,
+        "transitionrun",
+        property,
+        (-delay).max(0.0) / 1000.0,
+    );
+    css_frame_events(&inner, ctx, state);
+    schedule_frame(ctx, state);
 }
 
 // ---------------------------------------------------------------------------
@@ -2544,6 +3753,8 @@ pub(crate) fn install_waapi_globals(
         ("AnimationEffect", "__animation_effect_proto"),
         ("AnimationTimeline", "__animation_timeline_proto"),
         ("DocumentTimeline", "__document_timeline_proto"),
+        ("CSSAnimation", "__css_animation_proto"),
+        ("CSSTransition", "__css_transition_proto"),
     ] {
         install_ctor(
             global,
@@ -2596,6 +3807,7 @@ pub(crate) fn install_element_waapi(
     });
     set_method(proto, ctx, state, "getAnimations", 1, |this, _args, state, ctx| {
         let node = this_node(this)?;
+        sync_css_animations(ctx, state);
         let mut out = Vec::new();
         for obj in registry_objects(ctx, state) {
             let Some(inner) = obj.downcast_ref::<AnimData>().map(|d| d.inner.clone())
@@ -2617,8 +3829,8 @@ pub(crate) fn install_element_waapi(
 }
 
 /// `Document.getAnimations` (subtree option accepted;
-/// tier 1 returns every non-idle WAAPI animation in the
-/// realm — CSS animations do not exist to include).
+/// returns every non-idle animation in the realm — WAAPI
+/// plus M265 CSS animations/transitions).
 pub(crate) fn install_document_waapi(
     proto: &JsObject,
     ctx: &mut Context,
@@ -2626,6 +3838,7 @@ pub(crate) fn install_document_waapi(
 ) {
     set_method(proto, ctx, state, "getAnimations", 1, |this, _args, state, ctx| {
         let _ = this_node(this)?;
+        sync_css_animations(ctx, state);
         let mut out = Vec::new();
         for obj in registry_objects(ctx, state) {
             let Some(inner) = obj.downcast_ref::<AnimData>().map(|d| d.inner.clone())

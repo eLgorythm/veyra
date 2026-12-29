@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M263 (2026-12-28).**
+> **Development status: work in progress, milestone M265 (2026-12-28).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -226,7 +226,7 @@ raw protocol checks, and the JS compatibility suite.
 | M259 | 2026-12-28 | PerformanceObserver Tier 1: observe/disconnect/takeRecords, supportedEntryTypes mark/measure/navigation honest, buffered delivery, PerformanceEntry interface chain |
 | M260 | 2026-12-28 | Flush hemat: split style/layout generations, same-value setAttribute no-op, layout flush reuses style cache, cache-before-fingerprint; thrash same-value 5420->25ms |
 | M261 | 2026-12-28 | Cache Storage Tier 1: window in-memory per context+origin, atomic addAll, Vary, quota; no SW/disk, not PWA |
-| M263 | 2026-12-28 | Popover complete: UA display-none closed, :popover-open, top layer, popovertarget, auto/light-dismiss |
+| M265 | 2026-12-28 | Popover complete: UA display-none closed, :popover-open, top layer, popovertarget, auto/light-dismiss |
 
 ## Project Structure
 

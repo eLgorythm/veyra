@@ -28,6 +28,12 @@ pub enum PropertyId {
     BoxShadow, TextShadow, Transform, TransformOrigin,
     // --- M223: container queries ---
     ContainerType, ContainerName,
+    // --- M265: CSS Animations + Transitions longhands ---
+    AnimationName, AnimationDuration, AnimationTimingFunction,
+    AnimationDelay, AnimationIterationCount, AnimationDirection,
+    AnimationFillMode, AnimationPlayState,
+    TransitionProperty, TransitionDuration,
+    TransitionTimingFunction, TransitionDelay,
     Custom(String),
     Unknown(String),
 }
@@ -127,6 +133,23 @@ impl PropertyId {
             "container-type" => PropertyId::ContainerType,
             "container-name" => PropertyId::ContainerName,
             "container" => PropertyId::ContainerType, // shorthand marker; expanded before use
+            // M265 animation/transition longhands; the
+            // shorthands map to their first longhand as the
+            // marker (expanded before use, margin pattern).
+            "animation" => PropertyId::AnimationName,
+            "animation-name" => PropertyId::AnimationName,
+            "animation-duration" => PropertyId::AnimationDuration,
+            "animation-timing-function" => PropertyId::AnimationTimingFunction,
+            "animation-delay" => PropertyId::AnimationDelay,
+            "animation-iteration-count" => PropertyId::AnimationIterationCount,
+            "animation-direction" => PropertyId::AnimationDirection,
+            "animation-fill-mode" => PropertyId::AnimationFillMode,
+            "animation-play-state" => PropertyId::AnimationPlayState,
+            "transition" => PropertyId::TransitionProperty,
+            "transition-property" => PropertyId::TransitionProperty,
+            "transition-duration" => PropertyId::TransitionDuration,
+            "transition-timing-function" => PropertyId::TransitionTimingFunction,
+            "transition-delay" => PropertyId::TransitionDelay,
             other => PropertyId::Unknown(other.to_string()),
         }
     }
@@ -214,6 +237,18 @@ impl PropertyId {
             PropertyId::TransformOrigin => "transform-origin",
             PropertyId::ContainerType => "container-type",
             PropertyId::ContainerName => "container-name",
+            PropertyId::AnimationName => "animation-name",
+            PropertyId::AnimationDuration => "animation-duration",
+            PropertyId::AnimationTimingFunction => "animation-timing-function",
+            PropertyId::AnimationDelay => "animation-delay",
+            PropertyId::AnimationIterationCount => "animation-iteration-count",
+            PropertyId::AnimationDirection => "animation-direction",
+            PropertyId::AnimationFillMode => "animation-fill-mode",
+            PropertyId::AnimationPlayState => "animation-play-state",
+            PropertyId::TransitionProperty => "transition-property",
+            PropertyId::TransitionDuration => "transition-duration",
+            PropertyId::TransitionTimingFunction => "transition-timing-function",
+            PropertyId::TransitionDelay => "transition-delay",
             PropertyId::Custom(s) | PropertyId::Unknown(s) => s.as_str(),
         }
     }
@@ -310,13 +345,25 @@ impl PropertyId {
             PropertyId::TransformOrigin => 78,
             PropertyId::ContainerType => 79,
             PropertyId::ContainerName => 80,
+            PropertyId::AnimationName => 81,
+            PropertyId::AnimationDuration => 82,
+            PropertyId::AnimationTimingFunction => 83,
+            PropertyId::AnimationDelay => 84,
+            PropertyId::AnimationIterationCount => 85,
+            PropertyId::AnimationDirection => 86,
+            PropertyId::AnimationFillMode => 87,
+            PropertyId::AnimationPlayState => 88,
+            PropertyId::TransitionProperty => 89,
+            PropertyId::TransitionDuration => 90,
+            PropertyId::TransitionTimingFunction => 91,
+            PropertyId::TransitionDelay => 92,
             PropertyId::Custom(_) | PropertyId::Unknown(_) => return None,
         })
     }
 
     /// M75: number of slots `PropertyId::slot` can return
     /// (`0..KNOWN_SLOT_COUNT`).
-    pub const KNOWN_SLOT_COUNT: usize = 81;
+    pub const KNOWN_SLOT_COUNT: usize = 93;
 
     /// M95: all 79 known properties in slot order — the single
     /// enumeration of the property universe. `name()` stays the
@@ -358,6 +405,12 @@ impl PropertyId {
             PropertyId::BoxShadow, PropertyId::TextShadow, PropertyId::Transform,
             PropertyId::TransformOrigin,
             PropertyId::ContainerType, PropertyId::ContainerName,
+            PropertyId::AnimationName, PropertyId::AnimationDuration,
+            PropertyId::AnimationTimingFunction, PropertyId::AnimationDelay,
+            PropertyId::AnimationIterationCount, PropertyId::AnimationDirection,
+            PropertyId::AnimationFillMode, PropertyId::AnimationPlayState,
+            PropertyId::TransitionProperty, PropertyId::TransitionDuration,
+            PropertyId::TransitionTimingFunction, PropertyId::TransitionDelay,
         ]
     }
 
@@ -464,6 +517,19 @@ impl PropertyId {
             ]),
             PropertyId::ContainerType => CssValue::Keyword("normal".to_string()),
             PropertyId::ContainerName => CssValue::Keyword("none".to_string()),
+            // M265 initials (CSS Animations 1 / Transitions 1).
+            PropertyId::AnimationName => CssValue::Keyword("none".to_string()),
+            PropertyId::AnimationDuration => CssValue::Keyword("0s".to_string()),
+            PropertyId::AnimationTimingFunction => CssValue::Keyword("ease".to_string()),
+            PropertyId::AnimationDelay => CssValue::Keyword("0s".to_string()),
+            PropertyId::AnimationIterationCount => CssValue::Keyword("1".to_string()),
+            PropertyId::AnimationDirection => CssValue::Keyword("normal".to_string()),
+            PropertyId::AnimationFillMode => CssValue::Keyword("none".to_string()),
+            PropertyId::AnimationPlayState => CssValue::Keyword("running".to_string()),
+            PropertyId::TransitionProperty => CssValue::Keyword("all".to_string()),
+            PropertyId::TransitionDuration => CssValue::Keyword("0s".to_string()),
+            PropertyId::TransitionTimingFunction => CssValue::Keyword("ease".to_string()),
+            PropertyId::TransitionDelay => CssValue::Keyword("0s".to_string()),
             PropertyId::Custom(_) => CssValue::Keyword(String::new()),
             PropertyId::Unknown(_) => CssValue::Keyword(String::new()),
         }
@@ -471,7 +537,23 @@ impl PropertyId {
 }
 
 fn is_shorthand(name: &str) -> bool {
-    matches!(name, "margin" | "padding" | "border" | "background" | "font" | "flex" | "flex-flow" | "gap" | "overflow" | "border-radius" | "grid-column" | "grid-row" | "container")
+    matches!(name, "margin" | "padding" | "border" | "background" | "font" | "flex" | "flex-flow" | "gap" | "overflow" | "border-radius" | "grid-column" | "grid-row" | "container" | "animation" | "transition")
+}
+
+/// M265: animation/transition longhands carry comma lists
+/// the typed `CssValue` cannot represent (commas are dropped
+/// by the value parser), so their cascaded value is the raw
+/// list text as a `Keyword`; the JS animation layer parses
+/// the list. `var()` values keep their typed form for
+/// computed-time substitution.
+pub fn is_animation_longhand(name: &str) -> bool {
+    matches!(
+        name,
+        "animation-name" | "animation-duration" | "animation-timing-function"
+            | "animation-delay" | "animation-iteration-count" | "animation-direction"
+            | "animation-fill-mode" | "animation-play-state" | "transition-property"
+            | "transition-duration" | "transition-timing-function" | "transition-delay"
+    )
 }
 
 fn components(value: &CssValue) -> Vec<CssValue> {
@@ -484,9 +566,14 @@ fn components(value: &CssValue) -> Vec<CssValue> {
 fn make_decl(prop: PropertyId, value: CssValue, src: &Declaration) -> Declaration {
     Declaration {
         property: prop.name().to_string(),
-        value: value.clone(),
+        // M265: keyword raw text verbatim — identifier
+        // escaping corrupts time/list values (`2s`).
+        raw_value: match &value {
+            CssValue::Keyword(k) => k.clone(),
+            other => other.to_css(),
+        },
+        value,
         important: src.important,
-        raw_value: value.to_css(),
     }
 }
 
@@ -513,6 +600,15 @@ fn shorthand_longhands(name: &str) -> &'static [PropertyId] {
         "grid-column" => &[GridColumnStart, GridColumnEnd],
         "grid-row" => &[GridRowStart, GridRowEnd],
         "container" => &[ContainerName, ContainerType],
+        "animation" => &[
+            AnimationName, AnimationDuration, AnimationTimingFunction,
+            AnimationDelay, AnimationIterationCount, AnimationDirection,
+            AnimationFillMode, AnimationPlayState,
+        ],
+        "transition" => &[
+            TransitionProperty, TransitionDuration,
+            TransitionTimingFunction, TransitionDelay,
+        ],
         _ => &[],
     }
 }
@@ -559,6 +655,13 @@ pub fn pending_shorthand_parts(value: &CssValue) -> Option<(&str, &CssValue)> {
 pub fn expand_shorthand(decl: &Declaration) -> Vec<Declaration> {
     let name = decl.property.to_ascii_lowercase();
     if !is_shorthand(&name) {
+        // M265: animation/transition longhands keep their raw
+        // comma-list text (see `is_animation_longhand`).
+        if is_animation_longhand(&name) && !contains_var(&decl.value) {
+            let mut out = decl.clone();
+            out.value = CssValue::Keyword(decl.raw_value.trim().to_string());
+            return vec![out];
+        }
         return vec![decl.clone()];
     }
     // CSS-wide keywords apply to every longhand (`border: inherit`
@@ -990,8 +1093,234 @@ pub fn expand_shorthand(decl: &Declaration) -> Vec<Declaration> {
                 ),
             ]
         }
+        "animation" => expand_animation_shorthand(decl),
+        "transition" => expand_transition_shorthand(decl),
         _ => vec![decl.clone()],
     }
+}
+
+/// M265: split a comma list at paren depth 0
+/// (`cubic-bezier(0, 0, 1, 1)` stays one item).
+fn split_top_commas(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in raw.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            ',' if depth == 0 => {
+                out.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+/// M265: whitespace tokens, keeping `fn(...)` groups whole.
+fn shorthand_tokens(item: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in item.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// M265: a `<time>` token (`1s`, `200ms`, `-0.5s`, bare `0`
+/// is NOT a time in the shorthand grammar).
+fn parse_time_token(tok: &str) -> Option<f64> {
+    let lower = tok.to_ascii_lowercase();
+    if let Some(ms) = lower.strip_suffix("ms") {
+        ms.parse::<f64>().ok()
+    } else if let Some(s) = lower.strip_suffix('s') {
+        s.parse::<f64>().ok().map(|v| v * 1000.0)
+    } else {
+        None
+    }
+}
+
+fn is_timing_token(lower: &str) -> bool {
+    matches!(
+        lower,
+        "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "step-start"
+            | "step-end"
+    ) || lower.starts_with("cubic-bezier(")
+        || lower.starts_with("steps(")
+}
+
+/// M265: `animation` shorthand → the eight longhands, each
+/// a comma list in item order. First `<time>` is duration,
+/// second is delay; unmentioned components reset to initial
+/// (shorthand reset semantics). An unparseable item drops
+/// the whole declaration.
+fn expand_animation_shorthand(decl: &Declaration) -> Vec<Declaration> {
+    let items = split_top_commas(&decl.raw_value);
+    let mut names = Vec::new();
+    let mut durations = Vec::new();
+    let mut timings = Vec::new();
+    let mut delays = Vec::new();
+    let mut iterations = Vec::new();
+    let mut directions = Vec::new();
+    let mut fills = Vec::new();
+    let mut states = Vec::new();
+    for item in &items {
+        if item.is_empty() {
+            return Vec::new();
+        }
+        let mut name: Option<String> = None;
+        let mut duration: Option<String> = None;
+        let mut timing: Option<String> = None;
+        let mut delay: Option<String> = None;
+        let mut iteration: Option<String> = None;
+        let mut direction: Option<String> = None;
+        let mut fill: Option<String> = None;
+        let mut state: Option<String> = None;
+        for tok in shorthand_tokens(item) {
+            let lower = tok.to_ascii_lowercase();
+            let slot = if parse_time_token(&tok).is_some() {
+                if duration.is_none() {
+                    if parse_time_token(&tok).unwrap() < 0.0 {
+                        return Vec::new(); // negative duration
+                    }
+                    duration.replace(tok.clone())
+                } else if delay.is_none() {
+                    delay.replace(tok.clone())
+                } else {
+                    return Vec::new();
+                }
+            } else if is_timing_token(&lower) {
+                timing.replace(lower)
+            } else if lower == "infinite" || lower.parse::<f64>().is_ok() {
+                if lower.parse::<f64>().is_ok_and(|n| n < 0.0) {
+                    return Vec::new();
+                }
+                iteration.replace(lower)
+            } else if matches!(lower.as_str(), "normal" | "reverse" | "alternate" | "alternate-reverse") {
+                direction.replace(lower)
+            } else if matches!(lower.as_str(), "forwards" | "backwards" | "both") {
+                fill.replace(lower)
+            } else if matches!(lower.as_str(), "running" | "paused") {
+                state.replace(lower)
+            } else if lower == "none" {
+                // `none` is the name unless a name is already
+                // present, when it is the fill mode.
+                if name.is_none() {
+                    name.replace(lower)
+                } else {
+                    fill.replace(lower)
+                }
+            } else if tok.starts_with('"') || tok.starts_with('\'') {
+                name.replace(tok.trim_matches(|c| c == '"' || c == '\'').to_string())
+            } else {
+                // A custom ident: the animation name.
+                name.replace(tok.clone())
+            };
+            if slot.is_some() {
+                return Vec::new(); // duplicated component kind
+            }
+        }
+        names.push(name.unwrap_or_else(|| "none".to_string()));
+        durations.push(duration.unwrap_or_else(|| "0s".to_string()));
+        timings.push(timing.unwrap_or_else(|| "ease".to_string()));
+        delays.push(delay.unwrap_or_else(|| "0s".to_string()));
+        iterations.push(iteration.unwrap_or_else(|| "1".to_string()));
+        directions.push(direction.unwrap_or_else(|| "normal".to_string()));
+        fills.push(fill.unwrap_or_else(|| "none".to_string()));
+        states.push(state.unwrap_or_else(|| "running".to_string()));
+    }
+    let join = |v: Vec<String>| CssValue::Keyword(v.join(", "));
+    vec![
+        make_decl(PropertyId::AnimationName, join(names), decl),
+        make_decl(PropertyId::AnimationDuration, join(durations), decl),
+        make_decl(PropertyId::AnimationTimingFunction, join(timings), decl),
+        make_decl(PropertyId::AnimationDelay, join(delays), decl),
+        make_decl(PropertyId::AnimationIterationCount, join(iterations), decl),
+        make_decl(PropertyId::AnimationDirection, join(directions), decl),
+        make_decl(PropertyId::AnimationFillMode, join(fills), decl),
+        make_decl(PropertyId::AnimationPlayState, join(states), decl),
+    ]
+}
+
+/// M265: `transition` shorthand → the four longhands.
+/// First `<time>` duration, second delay; a bare ident is
+/// the property (`all`/`none`/property name).
+fn expand_transition_shorthand(decl: &Declaration) -> Vec<Declaration> {
+    let items = split_top_commas(&decl.raw_value);
+    let mut props = Vec::new();
+    let mut durations = Vec::new();
+    let mut timings = Vec::new();
+    let mut delays = Vec::new();
+    for item in &items {
+        if item.is_empty() {
+            return Vec::new();
+        }
+        let mut prop: Option<String> = None;
+        let mut duration: Option<String> = None;
+        let mut timing: Option<String> = None;
+        let mut delay: Option<String> = None;
+        for tok in shorthand_tokens(item) {
+            let lower = tok.to_ascii_lowercase();
+            let slot = if parse_time_token(&tok).is_some() {
+                if duration.is_none() {
+                    if parse_time_token(&tok).unwrap() < 0.0 {
+                        return Vec::new();
+                    }
+                    duration.replace(tok.clone())
+                } else if delay.is_none() {
+                    delay.replace(tok.clone())
+                } else {
+                    return Vec::new();
+                }
+            } else if is_timing_token(&lower) {
+                timing.replace(lower)
+            } else {
+                prop.replace(lower)
+            };
+            if slot.is_some() {
+                return Vec::new();
+            }
+        }
+        props.push(prop.unwrap_or_else(|| "all".to_string()));
+        durations.push(duration.unwrap_or_else(|| "0s".to_string()));
+        timings.push(timing.unwrap_or_else(|| "ease".to_string()));
+        delays.push(delay.unwrap_or_else(|| "0s".to_string()));
+    }
+    let join = |v: Vec<String>| CssValue::Keyword(v.join(", "));
+    vec![
+        make_decl(PropertyId::TransitionProperty, join(props), decl),
+        make_decl(PropertyId::TransitionDuration, join(durations), decl),
+        make_decl(PropertyId::TransitionTimingFunction, join(timings), decl),
+        make_decl(PropertyId::TransitionDelay, join(delays), decl),
+    ]
 }
 
 fn border_width_value(c: &CssValue) -> Option<CssValue> {
@@ -1416,6 +1745,28 @@ pub fn validate_value(prop: &PropertyId, value: &CssValue) -> bool {
             }
             _ => false,
         },
+        // M265: animation/transition longhands arrive as raw
+        // comma-list text (see `is_animation_longhand`); the
+        // JS animation layer validates per item. A non-empty
+        // list is accepted here, garbage items are dropped
+        // there (never faked into an animation).
+        PropertyId::AnimationName
+        | PropertyId::AnimationDuration
+        | PropertyId::AnimationTimingFunction
+        | PropertyId::AnimationDelay
+        | PropertyId::AnimationIterationCount
+        | PropertyId::AnimationDirection
+        | PropertyId::AnimationFillMode
+        | PropertyId::AnimationPlayState
+        | PropertyId::TransitionProperty
+        | PropertyId::TransitionDuration
+        | PropertyId::TransitionTimingFunction
+        | PropertyId::TransitionDelay => match value {
+            CssValue::Keyword(k) => !k.trim().is_empty(),
+            CssValue::List(items) => !items.is_empty(),
+            CssValue::Length(..) | CssValue::Number(_) | CssValue::Function(..) => true,
+            _ => false,
+        },
         PropertyId::Custom(_) => true,
         PropertyId::Unknown(_) => false,
     }
@@ -1446,6 +1797,34 @@ mod tests {
         assert_eq!(ex3[0].raw_value, "1px");
         assert_eq!(ex3[1].raw_value, "2px");
         assert_eq!(ex3[2].raw_value, "1px");
+    }
+
+    #[test]
+    fn m265_animation_transition_shorthands() {
+        let a = expand_shorthand(&decl("animation: fade 2s linear -0.5s infinite alternate both paused;"));
+        assert_eq!(a.len(), 8);
+        let get = |ds: &[Declaration], name: &str| {
+            ds.iter().find(|d| d.property == name).map(|d| d.raw_value.clone())
+        };
+        assert_eq!(get(&a, "animation-name").as_deref(), Some("fade"));
+        assert_eq!(get(&a, "animation-duration").as_deref(), Some("2s"));
+        assert_eq!(get(&a, "animation-delay").as_deref(), Some("-0.5s"));
+        assert_eq!(get(&a, "animation-iteration-count").as_deref(), Some("infinite"));
+        assert_eq!(get(&a, "animation-fill-mode").as_deref(), Some("both"));
+        assert_eq!(get(&a, "animation-play-state").as_deref(), Some("paused"));
+        // Unmentioned longhands reset to initial.
+        let a2 = expand_shorthand(&decl("animation: fade 1s;"));
+        assert_eq!(get(&a2, "animation-delay").as_deref(), Some("0s"));
+        assert_eq!(get(&a2, "animation-timing-function").as_deref(), Some("ease"));
+        // Negative duration invalidates the whole shorthand.
+        assert!(expand_shorthand(&decl("animation: fade -1s;")).is_empty());
+        // Comma lists coordinate per item.
+        let t = expand_shorthand(&decl("transition: opacity 2s linear, width 1s ease-in 0.5s;"));
+        assert_eq!(t.len(), 4);
+        assert_eq!(get(&t, "transition-property").as_deref(), Some("opacity, width"));
+        assert_eq!(get(&t, "transition-duration").as_deref(), Some("2s, 1s"));
+        assert_eq!(get(&t, "transition-delay").as_deref(), Some("0s, 0.5s"));
+        assert!(expand_shorthand(&decl("transition: opacity -2s;")).is_empty());
     }
 
     #[test]

@@ -28,10 +28,20 @@ use veyra_dom::NodeRef;
 /// (kebab property, serialized value) pairs.
 pub type AnimatedDeclarations = Vec<(String, String)>;
 
+/// M265: which cascade origin an overlay entry ranks at.
+/// WAAPI + CSS animations rank at `Origin::Animation`;
+/// CSS transitions rank at `Origin::Transition` (above
+/// author `!important`, CSS Cascade 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayKind {
+    Animation,
+    Transition,
+}
+
 thread_local! {
     /// node ptr → (animation id → declarations), plus the
     /// animation-id order for compositing.
-    static OVERLAY: RefCell<HashMap<usize, Vec<(u64, AnimatedDeclarations)>>> =
+    static OVERLAY: RefCell<HashMap<usize, Vec<(u64, OverlayKind, AnimatedDeclarations)>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -44,6 +54,16 @@ fn key(node: &NodeRef) -> usize {
 /// true when the effective overlay for the node changed
 /// (the caller bumps the style generation only then).
 pub fn set_animated(node: &NodeRef, id: u64, decls: AnimatedDeclarations) -> bool {
+    set_animated_kind(node, id, OverlayKind::Animation, decls)
+}
+
+/// M265: `set_animated` with an explicit cascade origin.
+pub fn set_animated_kind(
+    node: &NodeRef,
+    id: u64,
+    kind: OverlayKind,
+    decls: AnimatedDeclarations,
+) -> bool {
     OVERLAY.with(|o| {
         let mut map = o.borrow_mut();
         let k = key(node);
@@ -51,7 +71,7 @@ pub fn set_animated(node: &NodeRef, id: u64, decls: AnimatedDeclarations) -> boo
             let (changed, now_empty) = match map.get_mut(&k) {
                 Some(entries) => {
                     let before = entries.len();
-                    entries.retain(|(eid, _)| *eid != id);
+                    entries.retain(|(eid, _, _)| *eid != id);
                     (before != entries.len(), entries.is_empty())
                 }
                 None => (false, false),
@@ -62,17 +82,18 @@ pub fn set_animated(node: &NodeRef, id: u64, decls: AnimatedDeclarations) -> boo
             return changed;
         }
         let entries = map.entry(k).or_default();
-        match entries.iter_mut().find(|(eid, _)| *eid == id) {
+        match entries.iter_mut().find(|(eid, _, _)| *eid == id) {
             Some(slot) => {
-                if slot.1 == decls {
+                if slot.1 == kind && slot.2 == decls {
                     false
                 } else {
-                    slot.1 = decls;
+                    slot.1 = kind;
+                    slot.2 = decls;
                     true
                 }
             }
             None => {
-                entries.push((id, decls));
+                entries.push((id, kind, decls));
                 true
             }
         }
@@ -82,16 +103,38 @@ pub fn set_animated(node: &NodeRef, id: u64, decls: AnimatedDeclarations) -> boo
 /// The node's animated declarations in composite order
 /// (earlier animations first; later ones win ties).
 pub fn animated_declarations(node: &NodeRef) -> AnimatedDeclarations {
+    animated_declarations_kind(node)
+        .into_iter()
+        .map(|(prop, value, _)| (prop, value))
+        .collect()
+}
+
+/// M265: the node's overlay declarations with their cascade
+/// origin kind, in composite order.
+pub fn animated_declarations_kind(
+    node: &NodeRef,
+) -> Vec<(String, String, OverlayKind)> {
     OVERLAY.with(|o| {
         let map = o.borrow();
         match map.get(&key(node)) {
             Some(entries) => entries
                 .iter()
-                .flat_map(|(_, decls)| decls.iter().cloned())
+                .flat_map(|(_, kind, decls)| {
+                    decls
+                        .iter()
+                        .map(move |(p, v)| (p.clone(), v.clone(), *kind))
+                })
                 .collect(),
             None => Vec::new(),
         }
     })
+}
+
+/// M265: does the node currently carry any overlay entry?
+/// The transition differ clears the overlay to read the
+/// underlying (before/after-change) style.
+pub fn has_overlay(node: &NodeRef) -> bool {
+    OVERLAY.with(|o| o.borrow().contains_key(&key(node)))
 }
 
 #[cfg(test)]

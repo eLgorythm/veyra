@@ -20,12 +20,14 @@
 //! sheet adopted twice in one root counts twice).
 //!
 //! Honest cuts (Tier 2 / recorded remainders):
-//! - Unknown at-rules (`@keyframes`, `@page`, `@counter-style`,
-//!   …) are dropped when a parsed sheet enters the model —
-//!   the parser keeps them as `CssRule::Unknown` for
-//!   serialization, but CSSOM has no interface for them here
-//!   yet, and exposing a fake rule object would be worse.
-//!   `@namespace` IS modeled (insert/delete guards need it).
+//! - Unknown at-rules (`@page`, `@counter-style`, …) are
+//!   dropped when a parsed sheet enters the model — the
+//!   parser keeps them as `CssRule::Unknown` for
+//!   serialization, but CSSOM has no interface for them
+//!   here yet, and exposing a fake rule object would be
+//!   worse. `@namespace` IS modeled (insert/delete guards
+//!   need it) and `@keyframes` IS modeled since M265
+//!   (CSS Animations tier 1).
 //! - Nested declarations / style-rule nesting are not parsed
 //!   by the underlying parser, so grouping insert of a bare
 //!   declaration is a `SyntaxError` (Tier 2).
@@ -312,6 +314,18 @@ pub enum RuleKind {
         prefix: Option<String>,
         url: String,
     },
+    /// M265: `@keyframes <name> { ... }` (CSSKeyframesRule).
+    Keyframes {
+        name: String,
+        rules: Vec<RuleRef>,
+    },
+    /// M265: one keyframe block (CSSKeyframeRule). Only
+    /// valid inside `Keyframes`.
+    Keyframe {
+        key_text: String,
+        offsets: Vec<f64>,
+        declarations: CssStyleDeclaration,
+    },
 }
 
 impl RuleKind {
@@ -321,6 +335,8 @@ impl RuleKind {
             RuleKind::Import { .. } => 3,
             RuleKind::Media { .. } => 4,
             RuleKind::FontFace { .. } => 5,
+            RuleKind::Keyframes { .. } => 7,
+            RuleKind::Keyframe { .. } => 8,
             RuleKind::Namespace { .. } => 10,
             RuleKind::Supports { .. } => 12,
             // Container / layer / layer-statement postdate the
@@ -344,7 +360,8 @@ impl RuleKind {
             RuleKind::Media { rules, .. }
             | RuleKind::Supports { rules, .. }
             | RuleKind::Container { rules, .. }
-            | RuleKind::Layer { rules, .. } => Some(rules),
+            | RuleKind::Layer { rules, .. }
+            | RuleKind::Keyframes { rules, .. } => Some(rules),
             _ => None,
         }
     }
@@ -354,7 +371,8 @@ impl RuleKind {
             RuleKind::Media { rules, .. }
             | RuleKind::Supports { rules, .. }
             | RuleKind::Container { rules, .. }
-            | RuleKind::Layer { rules, .. } => Some(rules),
+            | RuleKind::Layer { rules, .. }
+            | RuleKind::Keyframes { rules, .. } => Some(rules),
             _ => None,
         }
     }
@@ -409,6 +427,33 @@ impl RuleKind {
             RuleKind::FontFace { declarations } => CssRule::FontFace {
                 declarations: declarations.clone(),
             },
+            RuleKind::Keyframes { name, rules } => CssRule::Keyframes {
+                name: name.clone(),
+                frames: rules
+                    .iter()
+                    .filter_map(|r| match &r.borrow().kind {
+                        RuleKind::Keyframe {
+                            key_text,
+                            offsets,
+                            declarations,
+                        } => Some(crate::stylesheet::KeyframeRule {
+                            offsets: offsets.clone(),
+                            key_text: key_text.clone(),
+                            declarations: declarations.clone(),
+                        }),
+                        _ => None,
+                    })
+                    .collect(),
+            },
+            RuleKind::Keyframe {
+                key_text,
+                declarations,
+                ..
+            } => CssRule::Unknown {
+                name: "keyframe".to_string(),
+                prelude: key_text.clone(),
+                block: Some(declarations.to_css()),
+            },
             RuleKind::Namespace { prefix, url } => CssRule::Unknown {
                 name: "namespace".to_string(),
                 prelude: match prefix {
@@ -421,6 +466,14 @@ impl RuleKind {
     }
 
     pub fn css_text(&self) -> String {
+        if let RuleKind::Keyframe {
+            key_text,
+            declarations,
+            ..
+        } = self
+        {
+            return format!("{key_text} {{ {} }}", declarations.to_css());
+        }
         self.to_css_rule().to_css()
     }
 }
@@ -522,6 +575,19 @@ fn rule_from_css(rule: &CssRule) -> Option<RuleRef> {
         CssRule::FontFace { declarations } => RuleKind::FontFace {
             declarations: declarations.clone(),
         },
+        CssRule::Keyframes { name, frames } => RuleKind::Keyframes {
+            name: name.clone(),
+            rules: frames
+                .iter()
+                .map(|f| {
+                    new_rule(RuleKind::Keyframe {
+                        key_text: f.key_text.clone(),
+                        offsets: f.offsets.clone(),
+                        declarations: f.declarations.clone(),
+                    })
+                })
+                .collect(),
+        },
         CssRule::Unknown { name, prelude, .. } if name.eq_ignore_ascii_case("namespace") => {
             let (prefix, url) = parse_namespace_prelude(prelude)?;
             RuleKind::Namespace { prefix, url }
@@ -562,6 +628,23 @@ fn parse_namespace_prelude(prelude: &str) -> Option<(Option<String>, String)> {
 pub fn parse_rule_node(text: &str) -> Result<RuleRef, CssomError> {
     let rule = parse_single_rule(text).ok_or(CssomError::Syntax)?;
     rule_from_css(&rule).ok_or(CssomError::Syntax)
+}
+
+/// M265: parse one keyframe block for
+/// `CSSKeyframesRule.appendRule` (`"50% { opacity: .5 }"`).
+pub fn parse_keyframe_rule_node(text: &str) -> Result<RuleRef, CssomError> {
+    let sheet = Stylesheet::parse(&format!("@keyframes __veyra_append {{ {text} }}"));
+    match sheet.rules.into_iter().next() {
+        Some(CssRule::Keyframes { frames, .. }) if frames.len() == 1 => {
+            let f = &frames[0];
+            Ok(new_rule(RuleKind::Keyframe {
+                key_text: f.key_text.clone(),
+                offsets: f.offsets.clone(),
+                declarations: f.declarations.clone(),
+            }))
+        }
+        _ => Err(CssomError::Syntax),
+    }
 }
 
 fn is_import_or_layer_statement(kind: &RuleKind) -> bool {

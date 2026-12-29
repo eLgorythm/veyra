@@ -1266,6 +1266,28 @@ pub(crate) fn mark_mutated(state: &Rc<RefCell<HostState>>) {
     shared
         .style_generation
         .set(shared.style_generation.get().wrapping_add(1));
+    // M265: a real DOM/style-source change — the CSS
+    // animation/transition synchronizer diffs on this.
+    shared
+        .dom_change_generation
+        .set(shared.dom_change_generation.get().wrapping_add(1));
+}
+
+/// M265: an animation-overlay frame update. Like
+/// `mark_mutated` for layout/style invalidation, but it is
+/// NOT a DOM change: it must not retrigger the CSS
+/// animation/transition synchronizer (that would diff
+/// against its own overlay every frame).
+pub(crate) fn mark_overlay_changed(state: &Rc<RefCell<HostState>>) {
+    let shared = state.borrow().shared.clone();
+    let mut shared = shared.borrow_mut();
+    shared.mutated = true;
+    shared
+        .mutation_generation
+        .set(shared.mutation_generation.get().wrapping_add(1));
+    shared
+        .style_generation
+        .set(shared.style_generation.get().wrapping_add(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -8135,7 +8157,7 @@ fn point_args(args: &[BoaValue], ctx: &mut Context) -> Option<(f64, f64)> {
 /// M252: every modeled property (72) + derived border
 /// side widths + margin/padding shorthand serialization
 /// + cursor (unmodeled, reads "" — recorded).
-const COMPUTED_CAMEL_PROPS: [(&str, &str); 88] = [
+const COMPUTED_CAMEL_PROPS: [(&str, &str); 102] = [
     ("display", "display"),
     ("color", "color"),
     ("backgroundColor", "background-color"),
@@ -8224,6 +8246,21 @@ const COMPUTED_CAMEL_PROPS: [(&str, &str); 88] = [
     ("margin", "margin"),
     ("padding", "padding"),
     ("cursor", "cursor"),
+    // M265: animation/transition longhands + shorthands.
+    ("animationName", "animation-name"),
+    ("animationDuration", "animation-duration"),
+    ("animationTimingFunction", "animation-timing-function"),
+    ("animationDelay", "animation-delay"),
+    ("animationIterationCount", "animation-iteration-count"),
+    ("animationDirection", "animation-direction"),
+    ("animationFillMode", "animation-fill-mode"),
+    ("animationPlayState", "animation-play-state"),
+    ("animation", "animation"),
+    ("transitionProperty", "transition-property"),
+    ("transitionDuration", "transition-duration"),
+    ("transitionTimingFunction", "transition-timing-function"),
+    ("transitionDelay", "transition-delay"),
+    ("transition", "transition"),
 ];
 
 /// Build the snapshot `CSSStyleDeclaration`-like object for
@@ -16951,6 +16988,10 @@ pub(crate) fn install_globals(
                     }
                 }
             };
+            // M265: CSS animations/transitions sync before
+            // the style read, so a just-changed class reads
+            // its transition start value, not the end value.
+            crate::waapi_bindings::sync_css_animations(ctx, state);
             // M252: pattern/select overlay fresh before the
             // style read, so :valid in the sheet is honest.
             crate::validation::refresh_overlay_tree(
