@@ -8207,7 +8207,7 @@ fn point_args(args: &[BoaValue], ctx: &mut Context) -> Option<(f64, f64)> {
 /// M252: every modeled property (72) + derived border
 /// side widths + margin/padding shorthand serialization
 /// + cursor (unmodeled, reads "" — recorded).
-const COMPUTED_CAMEL_PROPS: [(&str, &str); 102] = [
+const COMPUTED_CAMEL_PROPS: [(&str, &str); 105] = [
     ("display", "display"),
     ("color", "color"),
     ("backgroundColor", "background-color"),
@@ -8311,6 +8311,10 @@ const COMPUTED_CAMEL_PROPS: [(&str, &str); 102] = [
     ("transitionTimingFunction", "transition-timing-function"),
     ("transitionDelay", "transition-delay"),
     ("transition", "transition"),
+    // M266: anchor positioning properties.
+    ("anchorName", "anchor-name"),
+    ("positionAnchor", "position-anchor"),
+    ("positionArea", "position-area"),
 ];
 
 /// Build the snapshot `CSSStyleDeclaration`-like object for

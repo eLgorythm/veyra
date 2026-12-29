@@ -1,5 +1,9 @@
 //! Property identities, initial values, typed validation and
 //! shorthand expansion.
+use veyra_css::anchor::{
+    contains_anchor_fn, parse_anchor_fn, parse_anchor_name, parse_anchor_size_fn,
+    parse_position_anchor, parse_position_area, substitute_anchor_fns,
+};
 use veyra_css::{calc_is_length_percentage, calc_type, CalcType, CssValue, Declaration, LengthUnit};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -34,6 +38,8 @@ pub enum PropertyId {
     AnimationFillMode, AnimationPlayState,
     TransitionProperty, TransitionDuration,
     TransitionTimingFunction, TransitionDelay,
+    // --- M266: CSS Anchor Positioning Tier 1 ---
+    AnchorName, PositionAnchor, PositionArea,
     Custom(String),
     Unknown(String),
 }
@@ -150,6 +156,9 @@ impl PropertyId {
             "transition-duration" => PropertyId::TransitionDuration,
             "transition-timing-function" => PropertyId::TransitionTimingFunction,
             "transition-delay" => PropertyId::TransitionDelay,
+            "anchor-name" => PropertyId::AnchorName,
+            "position-anchor" => PropertyId::PositionAnchor,
+            "position-area" => PropertyId::PositionArea,
             other => PropertyId::Unknown(other.to_string()),
         }
     }
@@ -249,6 +258,9 @@ impl PropertyId {
             PropertyId::TransitionDuration => "transition-duration",
             PropertyId::TransitionTimingFunction => "transition-timing-function",
             PropertyId::TransitionDelay => "transition-delay",
+            PropertyId::AnchorName => "anchor-name",
+            PropertyId::PositionAnchor => "position-anchor",
+            PropertyId::PositionArea => "position-area",
             PropertyId::Custom(s) | PropertyId::Unknown(s) => s.as_str(),
         }
     }
@@ -357,13 +369,16 @@ impl PropertyId {
             PropertyId::TransitionDuration => 90,
             PropertyId::TransitionTimingFunction => 91,
             PropertyId::TransitionDelay => 92,
+            PropertyId::AnchorName => 93,
+            PropertyId::PositionAnchor => 94,
+            PropertyId::PositionArea => 95,
             PropertyId::Custom(_) | PropertyId::Unknown(_) => return None,
         })
     }
 
     /// M75: number of slots `PropertyId::slot` can return
     /// (`0..KNOWN_SLOT_COUNT`).
-    pub const KNOWN_SLOT_COUNT: usize = 93;
+    pub const KNOWN_SLOT_COUNT: usize = 96;
 
     /// M95: all 79 known properties in slot order — the single
     /// enumeration of the property universe. `name()` stays the
@@ -411,6 +426,7 @@ impl PropertyId {
             PropertyId::AnimationFillMode, PropertyId::AnimationPlayState,
             PropertyId::TransitionProperty, PropertyId::TransitionDuration,
             PropertyId::TransitionTimingFunction, PropertyId::TransitionDelay,
+            PropertyId::AnchorName, PropertyId::PositionAnchor, PropertyId::PositionArea,
         ]
     }
 
@@ -530,6 +546,10 @@ impl PropertyId {
             PropertyId::TransitionDuration => CssValue::Keyword("0s".to_string()),
             PropertyId::TransitionTimingFunction => CssValue::Keyword("ease".to_string()),
             PropertyId::TransitionDelay => CssValue::Keyword("0s".to_string()),
+            // M266 initials (CSS Anchor Positioning 1).
+            PropertyId::AnchorName => CssValue::Keyword("none".to_string()),
+            PropertyId::PositionAnchor => CssValue::Keyword("auto".to_string()),
+            PropertyId::PositionArea => CssValue::Keyword("none".to_string()),
             PropertyId::Custom(_) => CssValue::Keyword(String::new()),
             PropertyId::Unknown(_) => CssValue::Keyword(String::new()),
         }
@@ -1392,6 +1412,13 @@ fn is_length_or_pct(v: &CssValue) -> bool {
     // FontSize, gaps, radii, grid minmax args).
     if let CssValue::Function(name, args) = v {
         if name == "calc" {
+            // M266: anchor()/anchor-size() inside calc() are
+            // only valid where the property arm opts in (see
+            // `is_anchor_length`); the generic length check
+            // must not admit them everywhere.
+            if contains_anchor_fn(v, "anchor") || contains_anchor_fn(v, "anchor-size") {
+                return false;
+            }
             return calc_is_length_percentage(args);
         }
     }
@@ -1513,6 +1540,58 @@ fn is_keyword_in(v: &CssValue, allowed: &[&str]) -> bool {
     matches!(v, CssValue::Keyword(k) if allowed.contains(&k.as_str()))
 }
 
+/// M266: a `<length-percentage>` that may use the anchor
+/// function `which` (`anchor` for inset properties,
+/// `anchor-size` for sizing properties), bare or inside
+/// `calc()`. The other anchor function is rejected, and a
+/// calc() must still type-check with the anchor functions
+/// substituted by a dummy length.
+fn is_anchor_length(v: &CssValue, which: &str) -> bool {
+    let other = if which == "anchor" { "anchor-size" } else { "anchor" };
+    if contains_anchor_fn(v, other) {
+        return false;
+    }
+    if !contains_anchor_fn(v, which) {
+        return is_length_or_pct(v);
+    }
+    // Every anchor function present must parse.
+    fn all_parse(v: &CssValue, which: &str) -> bool {
+        match v {
+            CssValue::Function(name, args) => {
+                if name == which {
+                    if which == "anchor" {
+                        parse_anchor_fn(v).is_some()
+                    } else {
+                        parse_anchor_size_fn(v).is_some()
+                    }
+                } else {
+                    args.iter().all(|a| all_parse(a, which))
+                }
+            }
+            CssValue::List(items) | CssValue::Group(items) => {
+                items.iter().all(|a| all_parse(a, which))
+            }
+            _ => true,
+        }
+    }
+    if !all_parse(v, which) {
+        return false;
+    }
+    match v {
+        CssValue::Function(name, _) if name == which => true,
+        CssValue::Function(name, _) if name == "calc" => {
+            let substituted = substitute_anchor_fns(v, &mut |_| {
+                Some(CssValue::Length(0.0, LengthUnit::Px))
+            });
+            match &substituted {
+                CssValue::Function(_, sub_args) => calc_is_length_percentage(sub_args),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Typed validation: a value that fails validation is dropped by the
 /// cascade (except custom properties, which are always kept).
 /// `var()`, `initial`, `inherit`, `unset` are always valid here —
@@ -1561,7 +1640,8 @@ pub fn validate_value(prop: &PropertyId, value: &CssValue) -> bool {
         }
         PropertyId::TextAlign => is_keyword_in(value, &["left", "right", "center", "justify", "start", "end"]),
         PropertyId::Width | PropertyId::Height => {
-            is_length_or_pct(value) || is_keyword_in(value, &["auto", "min-content", "max-content", "fit-content"])
+            is_anchor_length(value, "anchor-size")
+                || is_keyword_in(value, &["auto", "min-content", "max-content", "fit-content"])
         }
         PropertyId::MarginTop | PropertyId::MarginRight | PropertyId::MarginBottom | PropertyId::MarginLeft => {
             is_length_or_pct(value) || is_keyword_in(value, &["auto"])
@@ -1577,18 +1657,18 @@ pub fn validate_value(prop: &PropertyId, value: &CssValue) -> bool {
         // M3 layout properties.
         PropertyId::Position => is_keyword_in(value, &["static", "relative", "absolute", "fixed", "sticky"]),
         PropertyId::Top | PropertyId::Right | PropertyId::Bottom | PropertyId::Left => {
-            is_length_or_pct(value) || is_keyword_in(value, &["auto"])
+            is_anchor_length(value, "anchor") || is_keyword_in(value, &["auto"])
         }
         PropertyId::Overflow | PropertyId::OverflowX | PropertyId::OverflowY => {
             is_keyword_in(value, &["visible", "hidden", "scroll", "auto", "clip"])
         }
         PropertyId::BoxSizing => is_keyword_in(value, &["content-box", "border-box"]),
         PropertyId::MinWidth | PropertyId::MinHeight => {
-            is_length_or_pct(value)
+            is_anchor_length(value, "anchor-size")
                 || is_keyword_in(value, &["auto", "min-content", "max-content", "fit-content"])
         }
         PropertyId::MaxWidth | PropertyId::MaxHeight => {
-            is_length_or_pct(value)
+            is_anchor_length(value, "anchor-size")
                 || is_keyword_in(value, &["none", "min-content", "max-content", "fit-content"])
         }
         PropertyId::FlexDirection => {
@@ -1767,6 +1847,10 @@ pub fn validate_value(prop: &PropertyId, value: &CssValue) -> bool {
             CssValue::Length(..) | CssValue::Number(_) | CssValue::Function(..) => true,
             _ => false,
         },
+        // M266 anchor positioning properties.
+        PropertyId::AnchorName => parse_anchor_name(value).is_some(),
+        PropertyId::PositionAnchor => parse_position_anchor(value).is_some(),
+        PropertyId::PositionArea => parse_position_area(value).is_some(),
         PropertyId::Custom(_) => true,
         PropertyId::Unknown(_) => false,
     }
@@ -1870,6 +1954,24 @@ mod tests {
         assert!(!validate_value(&PropertyId::Opacity, &CssValue::Number(2.0)));
         assert!(validate_value(&PropertyId::Opacity, &CssValue::Number(0.5)));
         assert!(!validate_value(&PropertyId::Unknown("x".into()), &CssValue::Keyword("y".into())));
+    }
+
+    #[test]
+    fn m266_anchor_validation() {
+        let v = |css: &str| CssValue::parse(css);
+        assert!(validate_value(&PropertyId::AnchorName, &v("--btn")));
+        assert!(validate_value(&PropertyId::AnchorName, &v("none")));
+        assert!(!validate_value(&PropertyId::AnchorName, &v("btn")));
+        assert!(validate_value(&PropertyId::PositionAnchor, &v("--btn")));
+        assert!(validate_value(&PropertyId::PositionAnchor, &v("auto")));
+        assert!(validate_value(&PropertyId::PositionArea, &v("bottom span-right")));
+        assert!(!validate_value(&PropertyId::PositionArea, &v("top bottom")));
+        assert!(validate_value(&PropertyId::Top, &v("anchor(--btn bottom)")));
+        assert!(validate_value(&PropertyId::Top, &v("calc(anchor(bottom) + 8px)")));
+        assert!(!validate_value(&PropertyId::Top, &v("anchor-size(width)")));
+        assert!(validate_value(&PropertyId::Width, &v("anchor-size(--btn width)")));
+        assert!(!validate_value(&PropertyId::Width, &v("anchor(bottom)")));
+        assert!(!validate_value(&PropertyId::MarginTop, &v("anchor(bottom)")));
     }
 
     #[test]

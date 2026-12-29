@@ -660,6 +660,9 @@ mod tests {
             PropertyId::TransitionDuration,
             PropertyId::TransitionTimingFunction,
             PropertyId::TransitionDelay,
+            PropertyId::AnchorName,
+            PropertyId::PositionAnchor,
+            PropertyId::PositionArea,
         ];
         assert_eq!(all.len(), PropertyId::KNOWN_SLOT_COUNT);
         let mut seen = [false; PropertyId::KNOWN_SLOT_COUNT];

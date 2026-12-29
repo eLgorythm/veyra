@@ -573,7 +573,7 @@ fn relative_offset(
 /// whole tree is laid out: a relative shift must not move the
 /// in-flow position siblings were laid out against, and must not
 /// move fixed-position descendants (viewport containing block).
-fn apply_relative_shifts(node: &mut LayoutNode) {
+pub(crate) fn apply_relative_shifts(node: &mut LayoutNode) {
     let (dx, dy) = (node.relative_offset.x, node.relative_offset.y);
     if dx != 0.0 || dy != 0.0 {
         node.shift_subtree_except_fixed(dx, dy);
@@ -1183,7 +1183,7 @@ fn layout_abs_list(
 }
 
 /// Compute scrollable overflow size and the clip rect.
-fn compute_overflow(node: &mut LayoutNode) {
+pub(crate) fn compute_overflow(node: &mut LayoutNode) {
     let content = node.box_model.content;
     let mut union = node.border_box();
     for child in &node.children {
@@ -1332,6 +1332,9 @@ pub fn layout_document_with_intrinsic(
     };
     layout_node(&mut root, &ctx, &cb, &constraints, 16.0, 400, None, None, None, None);
     apply_relative_shifts(&mut root);
+    // M266: anchor positioning resolves against final
+    // border boxes, so it runs after relative shifts.
+    crate::anchor::resolve_anchor_positioning(&mut root, &ctx);
     LayoutTree { root: Some(root), viewport }
 }
 

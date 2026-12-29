@@ -5,6 +5,7 @@
 //! Selector *matching* lives in `veyra-style`; this crate only parses
 //! selectors into an AST and computes specificity.
 
+pub mod anchor;
 pub mod calc;
 pub mod cssom;
 pub mod error;
