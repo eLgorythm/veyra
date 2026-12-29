@@ -53,7 +53,7 @@ pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usi
             |Jump{..}|JumpIfTrue{..}|JumpIfFalse{..}
             |JumpIfNotLessThan{..}|JumpIfNotLessThanOrEqual{..}
             |JumpIfNotGreaterThan{..}|JumpIfNotGreaterThanOrEqual{..}|JumpIfNotEqual{..}
-            |IncrementLoopIteration|Return|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
+            |IncrementLoopIteration|Return|StoreUndefined{..}|StoreNan{..}|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
             _ => return None,
         }
     }
@@ -75,7 +75,7 @@ pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usi
         b.switch_to_block(entry);
         let regs_ptr = b.block_params(entry)[0];
         // Spill-all: one stack slot per register, loaded from / stored to regs[].
-        let total = register_count.max(1) + 98;
+        let total = register_count.max(1) + 99;
         let slots: Vec<_> = (0..total).map(|_| {
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0))
         }).collect();
@@ -87,6 +87,20 @@ pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usi
         for (pc, _) in &instrs { blocks.insert(*pc, b.create_block()); }
         let exit = b.create_block();
         b.ins().jump(blocks[&entry_pc.unwrap_or(instrs[0].0)], &[]);
+        let written: Vec<usize> = {
+            let mut w = vec![false; register_count.max(1)];
+            for (_, ins) in &instrs {
+                use Instruction::*;
+                let dst = match ins {
+                    Add{dst,..}|Sub{dst,..}|Mul{dst,..}|Div{dst,..}|Inc{dst,..}|Dec{dst,..}|Move{dst,..}
+                    |StoreUndefined{dst}|StoreNan{dst} => Some(reg(*dst)),
+                    Neg{value}|Pos{value} => Some(reg(*value)),
+                    _ => None,
+                };
+                if let Some(d) = dst { if d < w.len() { w[d] = true; } }
+            }
+            w.iter().enumerate().filter(|(_,v)| **v).map(|(i,_)| i).collect()
+        };
         let load = |b: &mut FunctionBuilder, slots: &[_], i: usize| b.ins().stack_load(types::I64, types::F64, slots[i], 0);
         for (idx, (pc, ins)) in instrs.iter().enumerate() {
             b.switch_to_block(blocks[pc]);
@@ -136,12 +150,16 @@ pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usi
                 Jump{address} => { b.ins().jump(blocks[&(address.as_u32() as usize)],&[]); }
                 JumpIfTrue{address,value} => {
                     let v=load(&mut b,&slots,reg(*value)); let z=b.ins().f64const(0.0);
-                    let c=b.ins().fcmp(FCC::NotEqual,v,z);
+                    let nz=b.ins().fcmp(FCC::NotEqual,v,z);
+                    let nn=b.ins().fcmp(FCC::Equal,v,v);
+                    let c=b.ins().band(nz,nn);
                     b.ins().brif(c,blocks[&(address.as_u32() as usize)],&[],next,&[]);
                 }
                 JumpIfFalse{address,value} => {
                     let v=load(&mut b,&slots,reg(*value)); let z=b.ins().f64const(0.0);
-                    let c=b.ins().fcmp(FCC::Equal,v,z);
+                    let eq=b.ins().fcmp(FCC::Equal,v,z);
+                    let nan=b.ins().fcmp(FCC::NotEqual,v,v);
+                    let c=b.ins().bor(eq,nan);
                     b.ins().brif(c,blocks[&(address.as_u32() as usize)],&[],next,&[]);
                 }
                 JumpIfNotLessThan{address,lhs,rhs} => {
@@ -174,8 +192,23 @@ pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usi
                 PopIntoRegister{dst} => { let sp=load(&mut b,&slots,register_count+65); let one=b.ins().f64const(1.0); let nsp=b.ins().fsub(sp,one); b.ins().stack_store(types::I64, nsp,slots[register_count+65],0); let spi=b.ins().fcvt_to_sint(types::I64, nsp); let eight=b.ins().iconst(types::I64,8); let off=b.ins().imul(spi,eight); let base=b.ins().iadd_imm(regs_ptr, ((register_count+1)*8) as i64); let addr=b.ins().iadd(base,off); let v=b.ins().load(types::F64, MachMemFlags::new(), addr, 0); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 SetAccumulator{src} => { let v=load(&mut b,&slots,reg(*src)); b.ins().stack_store(types::I64, v,slots[register_count],0); b.ins().jump(next,&[]); }
                 SetRegisterFromAccumulator{dst} => { let v=load(&mut b,&slots,register_count); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
+                StoreUndefined{dst}|StoreNan{dst} => { let v=b.ins().f64const(f64::NAN); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 CheckReturn => { b.ins().jump(next,&[]); }
-                IncrementLoopIteration => { b.ins().jump(next,&[]); }
+                IncrementLoopIteration => {
+                    // Guard back-edge: written register NaN -> deopt spill.
+                    let mut bad = b.ins().iconst(types::I8, 0);
+                    for &wi in &written {
+                        let v = load(&mut b,&slots,wi);
+                        let isnan = b.ins().fcmp(FCC::NotEqual, v, v);
+                        bad = b.ins().bor(bad, isnan);
+                    }
+                    let deopt = b.create_block();
+                    b.ins().brif(bad, deopt, &[], next, &[]);
+                    b.switch_to_block(deopt);
+                    let pcv = b.ins().f64const(*pc as f64);
+                    b.ins().stack_store(types::I64, pcv, slots[register_count+98], 0);
+                    b.ins().jump(exit, &[]);
+                }
                 Return => { b.ins().jump(exit,&[]); }
                 _ => unreachable!(),
             }
@@ -185,8 +218,15 @@ pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usi
             let v = b.ins().stack_load(types::I64, types::F64, *s, 0);
             b.ins().store(MachMemFlags::new(), v, regs_ptr, (i * 8) as i32);
         }
-        let zero = b.ins().iconst(types::I32, 0);
-        b.ins().return_(&[zero]);
+        let dpc = b.ins().stack_load(types::I64, types::F64, slots[register_count+98], 0);
+        let is_deopt = b.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::NotEqual, dpc, dpc);
+        let _ = is_deopt;
+        let zero = b.ins().f64const(0.0);
+        let nz = b.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::NotEqual, dpc, zero);
+        let one = b.ins().iconst(types::I32, 1);
+        let z32 = b.ins().iconst(types::I32, 0);
+        let status = b.ins().select(nz, one, z32);
+        b.ins().return_(&[status]);
         b.seal_all_blocks();
         b.finalize(frontend_config);
     }
@@ -214,17 +254,110 @@ impl TierUp {
         let compiled = compile_osr(cb.jit_bytecode(), cb.jit_bytecode_bytes().len(), rc, Some(entry_pc as usize))?;
         Some(Self { compiled, register_count: rc })
     }
+    /// Guarded OSR compile: dataflow may-mask; Bail (None) if a masked
+    /// (non-numeric NaN-slot) register/argument may be read.
+    pub fn compile_osr_guarded(cb: &boa_engine::jit_internals::CodeBlock, entry_pc: u32, mask_regs: u64, mask_args: u32) -> Option<Self> {
+        let rc = cb.jit_register_count() as usize;
+        if rc > 64 { return None; }
+        let instrs: Vec<(usize, Instruction)> = InstructionIterator::new(cb.jit_bytecode())
+            .map(|(pc, _op, ins)| (pc, ins)).collect();
+        // CFG dataflow may-mask from OSR entry; join = union.
+        #[derive(Clone, PartialEq)]
+        struct St { may: Vec<bool>, acc: bool, stack: Vec<bool> }
+        let init = St { may: (0..rc.max(1)).map(|i| i < rc && (mask_regs >> i) & 1 == 1).collect(),
+                        acc: true, stack: Vec::new() };
+        let idx_of: std::collections::HashMap<usize, usize> =
+            instrs.iter().enumerate().map(|(i, (pc, _))| (*pc, i)).collect();
+        let mut states: Vec<Option<St>> = vec![None; instrs.len()];
+        let Some(&entry_idx) = idx_of.get(&(entry_pc as usize)) else { return None };
+        states[entry_idx] = Some(init);
+        let mut work = vec![entry_idx];
+        while let Some(i) = work.pop() {
+            let st = states[i].clone().unwrap();
+            let mut out = st.clone();
+            let ins = &instrs[i].1;
+            use Instruction::*;
+            let (reads, write): (Vec<usize>, Option<(usize, bool)>) = match ins {
+                Add{dst,lhs,rhs}|Sub{dst,lhs,rhs}|Mul{dst,lhs,rhs}|Div{dst,lhs,rhs} =>
+                    (vec![reg(*lhs),reg(*rhs)], Some((reg(*dst), st.may[reg(*lhs)]||st.may[reg(*rhs)]))),
+                LessThan{dst,lhs,rhs}|LessThanOrEq{dst,lhs,rhs}|GreaterThan{dst,lhs,rhs}
+                |GreaterThanOrEq{dst,lhs,rhs}|Eq{dst,lhs,rhs}|StrictEq{dst,lhs,rhs}
+                |NotEq{dst,lhs,rhs}|StrictNotEq{dst,lhs,rhs} =>
+                    (vec![reg(*lhs),reg(*rhs)], Some((reg(*dst), false))),
+                Inc{dst,src}|Dec{dst,src}|Move{dst,src} =>
+                    (vec![reg(*src)], Some((reg(*dst), st.may[reg(*src)]))),
+                Neg{value}|Pos{value} => (vec![reg(*value)], Some((reg(*value), st.may[reg(*value)]))),
+                JumpIfTrue{value,..}|JumpIfFalse{value,..} => (vec![reg(*value)], None),
+                JumpIfNotLessThan{lhs,rhs,..}|JumpIfNotLessThanOrEqual{lhs,rhs,..}
+                |JumpIfNotGreaterThan{lhs,rhs,..}|JumpIfNotGreaterThanOrEqual{lhs,rhs,..}
+                |JumpIfNotEqual{lhs,rhs,..} => (vec![reg(*lhs),reg(*rhs)], None),
+                StoreZero{dst}|StoreOne{dst}|StoreInt8{dst,..}|StoreInt16{dst,..}|StoreInt32{dst,..}
+                |StoreFloat{dst,..}|StoreDouble{dst,..} => (vec![], Some((reg(*dst), false))),
+                StoreUndefined{dst} => (vec![], Some((reg(*dst), true))),
+                StoreNan{dst} => (vec![], Some((reg(*dst), false))),
+                GetArgument{index,dst} => {
+                    let ai = usize::from(*index);
+                    if ai < 32 && (mask_args >> ai) & 1 == 1 { return None; }
+                    (vec![], Some((reg(*dst), false)))
+                }
+                PushFromRegister{src} => { out.stack.push(st.may[reg(*src)]); (vec![reg(*src)], None) }
+                PopIntoRegister{dst} => { let m = out.stack.pop().unwrap_or(true); (vec![], Some((reg(*dst), m))) }
+                SetAccumulator{src} => { out.acc = st.may[reg(*src)]; (vec![reg(*src)], None) }
+                SetRegisterFromAccumulator{dst} => (vec![], Some((reg(*dst), st.acc))),
+                _ => (vec![], None),
+            };
+            for r in reads { if r < rc && st.may[r] { return None; } }
+            if let Some((d, m)) = write { if d < rc { out.may[d] = m; } }
+            let mut succ: Vec<usize> = Vec::new();
+            let target = match ins {
+                Jump{address}|JumpIfTrue{address,..}|JumpIfFalse{address,..}
+                |JumpIfNotLessThan{address,..}|JumpIfNotLessThanOrEqual{address,..}
+                |JumpIfNotGreaterThan{address,..}|JumpIfNotGreaterThanOrEqual{address,..}
+                |JumpIfNotEqual{address,..} => Some(address.as_u32() as usize),
+                _ => None,
+            };
+            if let Some(t) = target { if let Some(&ti) = idx_of.get(&t) { succ.push(ti); } }
+            if !matches!(ins, Jump{..}|Return) && i + 1 < instrs.len() { succ.push(i + 1); }
+            for si in succ {
+                let merged = match &states[si] {
+                    None => out.clone(),
+                    Some(old) => St {
+                        may: old.may.iter().zip(&out.may).map(|(a, b)| *a || *b).collect(),
+                        acc: old.acc || out.acc,
+                        stack: (0..old.stack.len().max(out.stack.len())).map(|k| old.stack.get(k).copied().unwrap_or(true) || out.stack.get(k).copied().unwrap_or(true)).collect(),
+                    },
+                };
+                if states[si].as_ref() != Some(&merged) {
+                    states[si] = Some(merged);
+                    work.push(si);
+                }
+            }
+        }
+        let compiled = compile_osr(cb.jit_bytecode(), cb.jit_bytecode_bytes().len(), rc, Some(entry_pc as usize))?;
+        Some(Self { compiled, register_count: rc })
+    }
+    /// Run guarded OSR; writes regs back, returns outcome.
+    pub fn run_osr_outcome(&self, regs_in: &mut [f64]) -> boa_engine::jit_internals::TierUpOutcome {
+        use boa_engine::jit_internals::TierUpOutcome;
+        let mut regs = vec![0.0f64; self.register_count + 99];
+        let n = regs_in.len().min(self.register_count + 98);
+        regs[..n].copy_from_slice(&regs_in[..n]);
+        let status = unsafe { self.compiled.run(&mut regs) };
+        regs_in[..n].copy_from_slice(&regs[..n]);
+        if status == 0 { TierUpOutcome::Completed(regs[self.register_count]) }
+        else { TierUpOutcome::Deopt(regs[self.register_count + 98] as u32) }
+    }
     /// Run OSR over a full rc+98 register file; returns accumulator.
     pub fn run_osr(&self, regs_in: &[f64]) -> Option<f64> {
-        let mut regs = vec![0.0f64; self.register_count + 98];
-        let n = regs_in.len().min(regs.len());
+        let mut regs = vec![0.0f64; self.register_count + 99];
+        let n = regs_in.len().min(self.register_count + 98);
         regs[..n].copy_from_slice(&regs_in[..n]);
         let rc = unsafe { self.compiled.run(&mut regs) };
         if rc == 0 { Some(regs[self.register_count]) } else { None }
     }
     /// Run from entry; returns (status, accumulator).
     pub fn run_entry(&self) -> (i32, f64) {
-        let mut regs = vec![0.0f64; self.register_count + 98];
+        let mut regs = vec![0.0f64; self.register_count + 99];
         let rc = unsafe { self.compiled.run(&mut regs) };
         (rc, regs[self.register_count])
     }
@@ -233,10 +366,18 @@ impl TierUp {
 
 pub static COMPILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// VM tier-up hook: compile OSR at entry_pc and run; None = interpreter.
-pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &[f64]) -> Option<f64> {
-    let tier = TierUp::compile_osr(cb, pc)?;
+pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &mut [f64]) -> boa_engine::jit_internals::TierUpOutcome {
+    use boa_engine::jit_internals::TierUpOutcome;
+    let rc = cb.jit_register_count() as usize;
+    let mut mask_regs = 0u64;
+    for i in 0..rc.min(64) { if regs.get(i).is_some_and(|v| v.is_nan()) { mask_regs |= 1 << i; } }
+    let mut mask_args = 0u32;
+    for j in 0..32 { if regs.get(rc + 66 + j).is_some_and(|v| v.is_nan()) { mask_args |= 1 << j; } }
+    let Some(tier) = TierUp::compile_osr_guarded(cb, pc, mask_regs, mask_args) else {
+        return TierUpOutcome::Bail;
+    };
     COMPILES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    tier.run_osr(regs)
+    tier.run_osr_outcome(regs)
 }
 pub fn register_hook() {
     boa_engine::jit_internals::register_tier_up_hook(tier_up_hook);
@@ -318,4 +459,33 @@ mod tests {
         assert_eq!(hot2, hot);
         println!("differential ctx2={hot2} compiles={}", COMPILES.load(Ordering::SeqCst));
     }
+    #[test]
+    fn guard_deopt_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        COMPILES.store(0, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function g(x){ let s=x; for(let i=0;i<20000;i++){ s+=i; } return s; } g('a');",
+        )).unwrap();
+        println!("arg-string bail compiles={} is_string={}", COMPILES.load(Ordering::SeqCst), v.is_string());
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 0);
+        assert!(v.is_string());
+        COMPILES.store(0, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function h(){ let s=0; for(let i=0;i<20000;i++){ if(i===1500){ s='x'; } s+=i; } return s; } h();",
+        )).unwrap();
+        println!("type-change compiles={} is_string={}", COMPILES.load(Ordering::SeqCst), v.is_string());
+        assert!(v.is_string());
+        COMPILES.store(0, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function n(){ let s=0; for(let i=0;i<20000;i++){ s+=i; if(i===1500){ s=0/0; } } return s; } n();",
+        )).unwrap().as_number().unwrap();
+        println!("nan deopt compiles={} val={v}", COMPILES.load(Ordering::SeqCst));
+        assert!(v.is_nan());
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "compiled then deopted");
+    }
+
 }
