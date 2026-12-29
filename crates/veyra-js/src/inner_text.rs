@@ -92,6 +92,49 @@ pub(crate) fn computed_prop_string(style: Option<&ComputedStyle>, kebab: &str) -
             format!("{t} {r} {b} {l}")
         };
     }
+    // M265: animation/transition shorthand serialization
+    // from the longhand lists (coordinated by index).
+    if kebab == "animation" || kebab == "transition" {
+        let longhands: &[&str] = if kebab == "animation" {
+            &[
+                "animation-name",
+                "animation-duration",
+                "animation-timing-function",
+                "animation-delay",
+                "animation-iteration-count",
+                "animation-direction",
+                "animation-fill-mode",
+                "animation-play-state",
+            ]
+        } else {
+            &[
+                "transition-property",
+                "transition-duration",
+                "transition-timing-function",
+                "transition-delay",
+            ]
+        };
+        let lists: Vec<Vec<String>> = longhands
+            .iter()
+            .map(|lh| {
+                computed_prop_string(style, lh)
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .collect()
+            })
+            .collect();
+        let count = lists.first().map(|l| l.len()).unwrap_or(1).max(1);
+        let items: Vec<String> = (0..count)
+            .map(|i| {
+                lists
+                    .iter()
+                    .map(|l| l[i % l.len()].clone())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        return items.join(", ");
+    }
     match kebab {
         // Per-side border widths are not modeled as their own
         // properties — derive them from the `border-width`
@@ -102,13 +145,24 @@ pub(crate) fn computed_prop_string(style: Option<&ComputedStyle>, kebab: &str) -
         // shorthand expansion used here (2/3-value forms).
         "border-right-width" => border_side_width(style, true),
         "border-bottom-width" => border_side_width(style, false),
-        _ => match style.and_then(|s| s.get_str(kebab)) {
-            Some(value) => value.to_css(),
-            None => match PropertyId::from_name(kebab) {
-                PropertyId::Unknown(_) | PropertyId::Custom(_) => String::new(),
-                id => id.initial_value().to_css(),
-            },
-        },
+        _ => {
+            // M265: animation/transition longhands store raw
+            // comma-list text as a Keyword; identifier escaping
+            // would corrupt times (`2s` -> `\\2s`).
+            let raw_list = kebab.starts_with("animation-")
+                || kebab.starts_with("transition-");
+            let render = |value: &CssValue| match value {
+                CssValue::Keyword(k) if raw_list => k.clone(),
+                other => other.to_css(),
+            };
+            match style.and_then(|s| s.get_str(kebab)) {
+                Some(value) => render(value),
+                None => match PropertyId::from_name(kebab) {
+                    PropertyId::Unknown(_) | PropertyId::Custom(_) => String::new(),
+                    id => render(&id.initial_value()),
+                },
+            }
+        }
     }
 }
 

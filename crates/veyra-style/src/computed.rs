@@ -1142,7 +1142,25 @@ fn build_style(
     // declaration wins — filling their initials for every
     // element would move the M11 style hash, and readers
     // fall back to the initial value when absent.
-    for prop in [PropertyId::ContainerType, PropertyId::ContainerName] {
+    // M265: animation/transition longhands, same
+    // store-only-when-won rule (readers fall back to the
+    // initial value when absent; M11 hash unmoved).
+    for prop in [
+        PropertyId::ContainerType,
+        PropertyId::ContainerName,
+        PropertyId::AnimationName,
+        PropertyId::AnimationDuration,
+        PropertyId::AnimationTimingFunction,
+        PropertyId::AnimationDelay,
+        PropertyId::AnimationIterationCount,
+        PropertyId::AnimationDirection,
+        PropertyId::AnimationFillMode,
+        PropertyId::AnimationPlayState,
+        PropertyId::TransitionProperty,
+        PropertyId::TransitionDuration,
+        PropertyId::TransitionTimingFunction,
+        PropertyId::TransitionDelay,
+    ] {
         if let Some(winner) = regular.iter().find(|(p, _)| *p == prop).map(|(_, v)| v) {
             let resolved =
                 resolve_prop(prop.clone(), Some(winner), parent_style, &customs, initials);

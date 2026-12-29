@@ -1896,6 +1896,11 @@ pub struct SharedDocState {
     /// writes restyle synchronously but must not force a
     /// layout flush). The style hook keys its cache on this.
     pub(crate) style_generation: Rc<Cell<u64>>,
+    /// M265: DOM/style-source change generation for the CSS
+    /// animation/transition synchronizer. Bumped by
+    /// `mark_mutated` only — overlay frame updates
+    /// (`mark_overlay_changed`) must not retrigger a sync.
+    pub(crate) dom_change_generation: Rc<Cell<u64>>,
     /// Host hook for `fetch()`, installed by `Engine`
     /// (`BoaRuntime::set_fetch_hook`). `None` means `fetch()` is
     /// unavailable and rejects with a `TypeError`.
@@ -2277,6 +2282,7 @@ impl Default for SharedDocState {
             mutated: false,
             mutation_generation: Rc::new(Cell::new(0)),
             style_generation: Rc::new(Cell::new(0)),
+            dom_change_generation: Rc::new(Cell::new(0)),
             fetch_hook: None,
             prompt_hook: None,
             ws_cookie_hook: None,
@@ -5627,6 +5633,11 @@ impl BoaRuntime {
     /// created during this tick fire on a later tick.
     pub fn tick(&mut self, now: Instant) -> usize {
         self.state.borrow_mut().now = now;
+        // M265: CSS animations/transitions sync at the tick
+        // point (creates load-time animations, diffs style
+        // changes made since the last tick). No-op when the
+        // DOM-change generation has not moved.
+        crate::waapi_bindings::sync_css_animations(&mut self.context, &self.state);
         // M111 §2.9: cross-realm `MutationObserver` delivery —
         // drain the shared mutation log into this runtime's
         // observers first, so the delivery jobs scheduled here run

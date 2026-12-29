@@ -17,8 +17,7 @@
 //!
 //! Tier 2 / recorded remainders: nested-declaration grouping
 //! insert (SyntaxError today), `conditionText` mutation
-//! (getter only), keyframes mutation (unknown at-rules are
-//! dropped from the model, never fake objects), full
+//! (getter only), full
 //! serialization canonicalization, selective invalidation
 //! (full recollect; change kind recorded), `@page`
 //! serialization (spec undefined), named access
@@ -42,7 +41,8 @@ use boa_engine::{js_string, Context, JsObject, JsString, JsValue as BoaValue};
 use boa_gc::{custom_trace, Finalize, Trace};
 use veyra_css::cssom::{
     grouping_delete_rule, grouping_insert_rule, media_list_append, media_list_delete,
-    media_list_text, parse_media_list, parse_rule_node, ChangeKind, CssomError, RuleKind,
+    media_list_text, parse_keyframe_rule_node, parse_media_list, parse_rule_node, ChangeKind,
+    CssomError, RuleKind,
     RuleRef, SheetRef, SheetState,
 };
 use veyra_css::{parse_inline_style, CssStyleDeclaration, SelectorList, Stylesheet};
@@ -272,6 +272,8 @@ fn rule_proto_name(kind: &RuleKind) -> &'static str {
         RuleKind::Import { .. } => "CSSImportRule",
         RuleKind::FontFace { .. } => "CSSFontFaceRule",
         RuleKind::Namespace { .. } => "CSSNamespaceRule",
+        RuleKind::Keyframes { .. } => "CSSKeyframesRule",
+        RuleKind::Keyframe { .. } => "CSSKeyframeRule",
     }
 }
 
@@ -1113,6 +1115,7 @@ fn rule_decls(rule: &RuleRef) -> CssStyleDeclaration {
     match &rule.borrow().kind {
         RuleKind::Style { declarations, .. } => declarations.clone(),
         RuleKind::FontFace { declarations } => declarations.clone(),
+        RuleKind::Keyframe { declarations, .. } => declarations.clone(),
         _ => CssStyleDeclaration::default(),
     }
 }
@@ -1125,6 +1128,7 @@ fn with_rule_decls<R>(
     match &mut node.kind {
         RuleKind::Style { declarations, .. } => Some(f(declarations)),
         RuleKind::FontFace { declarations } => Some(f(declarations)),
+        RuleKind::Keyframe { declarations, .. } => Some(f(declarations)),
         _ => None,
     }
 }
@@ -1983,7 +1987,7 @@ fn install_rule_subtype_members(
     });
     define_accessor(proto, "selectorText", Some(get), Some(set), ctx)
         .map_err(|e| type_error(e.to_string()))?;
-    for name in ["CSSStyleRule", "CSSFontFaceRule"] {
+    for name in ["CSSStyleRule", "CSSFontFaceRule", "CSSKeyframeRule"] {
         let proto = &protos[name];
         let get = native_fn(ctx, "get style", 0, state, |this, _args, state, ctx| {
             let rule = this_rule(this)?;
@@ -2130,6 +2134,123 @@ fn install_rule_subtype_members(
         })
     });
     define_accessor(proto, "namespaceURI", Some(get), None, ctx)
+        .map_err(|e| type_error(e.to_string()))?;
+    // M265 CSSKeyframesRule: name / cssRules / appendRule /
+    // deleteRule / findRule.
+    let proto = &protos["CSSKeyframesRule"];
+    let get = native_fn(ctx, "get name", 0, state, |this, _args, _state, _ctx| {
+        let rule = this_rule(this)?;
+        let node = rule.borrow(); Ok(match &node.kind {
+            RuleKind::Keyframes { name, .. } => js_str(name),
+            _ => js_str(""),
+        })
+    });
+    let set = native_fn(ctx, "set name", 1, state, |this, args, state, ctx| {
+        let rule = this_rule(this)?;
+        let text = arg_string(args, 0, ctx)?;
+        if let RuleKind::Keyframes { name, .. } = &mut rule.borrow_mut().kind {
+            *name = text;
+        }
+        note_rule_change(&rule, ChangeKind::SelectorOrCondition);
+        mark_mutated(state);
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(proto, "name", Some(get), Some(set), ctx)
+        .map_err(|e| type_error(e.to_string()))?;
+    let get = native_fn(ctx, "get cssRules", 0, state, |this, _args, state, ctx| {
+        let rule = this_rule(this)?;
+        group_rules_list(state, &rule, ctx)
+    });
+    define_accessor(proto, "cssRules", Some(get), None, ctx)
+        .map_err(|e| type_error(e.to_string()))?;
+    set_method(proto, ctx, state, "appendRule", 1, |this, args, state, ctx| {
+        let rule = this_rule(this)?;
+        let text = arg_string(args, 0, ctx)?;
+        let node = parse_keyframe_rule_node(&text).map_err(|e| cssom_err(ctx, e))?;
+        // Same keyText replaces the existing frame (spec).
+        let key_text = match &node.borrow().kind {
+            RuleKind::Keyframe { key_text, .. } => key_text.clone(),
+            _ => String::new(),
+        };
+        if let RuleKind::Keyframes { rules, .. } = &mut rule.borrow_mut().kind {
+            rules.retain(|r| {
+                !matches!(&r.borrow().kind, RuleKind::Keyframe { key_text: k, .. } if *k == key_text)
+            });
+            rules.push(node);
+        }
+        note_rule_change(&rule, ChangeKind::Insertion);
+        mark_mutated(state);
+        Ok(BoaValue::undefined())
+    });
+    set_method(proto, ctx, state, "deleteRule", 1, |this, args, state, ctx| {
+        let rule = this_rule(this)?;
+        let key = arg_string(args, 0, ctx)?;
+        if let RuleKind::Keyframes { rules, .. } = &mut rule.borrow_mut().kind {
+            rules.retain(|r| {
+                !matches!(&r.borrow().kind, RuleKind::Keyframe { key_text: k, .. } if *k == key)
+            });
+        }
+        note_rule_change(&rule, ChangeKind::Removal);
+        mark_mutated(state);
+        Ok(BoaValue::undefined())
+    });
+    set_method(proto, ctx, state, "findRule", 1, |this, args, state, ctx| {
+        let rule = this_rule(this)?;
+        let key = arg_string(args, 0, ctx)?;
+        let found = match &rule.borrow().kind {
+            RuleKind::Keyframes { rules, .. } => rules
+                .iter()
+                .find(|r| {
+                    matches!(&r.borrow().kind, RuleKind::Keyframe { key_text: k, .. } if *k == key)
+                })
+                .cloned(),
+            _ => None,
+        };
+        Ok(match found {
+            Some(frame) => BoaValue::from(wrap_rule(state, &frame, ctx)),
+            None => BoaValue::null(),
+        })
+    });
+    // M265 CSSKeyframeRule: keyText.
+    let proto = &protos["CSSKeyframeRule"];
+    let get = native_fn(ctx, "get keyText", 0, state, |this, _args, _state, _ctx| {
+        let rule = this_rule(this)?;
+        let node = rule.borrow(); Ok(match &node.kind {
+            RuleKind::Keyframe { key_text, .. } => js_str(key_text),
+            _ => js_str(""),
+        })
+    });
+    let set = native_fn(ctx, "set keyText", 1, state, |this, args, state, ctx| {
+        let rule = this_rule(this)?;
+        let text = arg_string(args, 0, ctx)?;
+        // Invalid keyText: silent no-op (spec). Validate by
+        // parsing a synthetic block.
+        if parse_keyframe_rule_node(&format!("{text} {{}}")).is_ok() {
+            if let RuleKind::Keyframe { key_text, offsets, .. } =
+                &mut rule.borrow_mut().kind
+            {
+                *key_text = text.clone();
+                *offsets = text
+                    .split(',')
+                    .filter_map(|p| {
+                        let p = p.trim().to_ascii_lowercase();
+                        match p.as_str() {
+                            "from" => Some(0.0),
+                            "to" => Some(1.0),
+                            _ => p
+                                .strip_suffix('%')
+                                .and_then(|n| n.trim().parse::<f64>().ok())
+                                .map(|n| n / 100.0),
+                        }
+                    })
+                    .collect();
+            }
+            note_rule_change(&rule, ChangeKind::SelectorOrCondition);
+            mark_mutated(state);
+        }
+        Ok(BoaValue::undefined())
+    });
+    define_accessor(proto, "keyText", Some(get), Some(set), ctx)
         .map_err(|e| type_error(e.to_string()))?;
     Ok(())
 }
@@ -2354,6 +2475,8 @@ pub(crate) fn install_cssom(
         ("CSSImportRule", Some("CSSRule")),
         ("CSSFontFaceRule", Some("CSSRule")),
         ("CSSNamespaceRule", Some("CSSRule")),
+        ("CSSKeyframesRule", Some("CSSRule")),
+        ("CSSKeyframeRule", Some("CSSRule")),
         ("StyleSheetList", None),
         ("CSSRuleList", None),
         ("MediaList", None),
@@ -2456,6 +2579,8 @@ pub(crate) fn install_cssom(
         "CSSImportRule",
         "CSSFontFaceRule",
         "CSSNamespaceRule",
+        "CSSKeyframesRule",
+        "CSSKeyframeRule",
         "StyleSheetList",
         "CSSRuleList",
         "MediaList",

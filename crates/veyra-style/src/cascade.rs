@@ -36,6 +36,10 @@ pub enum Origin {
     /// origin — above normal inline, below author
     /// `!important`).
     Animation,
+    /// M265: CSS transition values (CSS Cascade 5
+    /// transition origin — above author AND inline
+    /// `!important`, below UA `!important`).
+    Transition,
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +79,11 @@ fn rank(important: bool, origin: Origin) -> u32 {
         (true, Origin::Author) => 4,
         (true, Origin::Inline) => 5,
         (true, Origin::Animation) => 3,
-        (true, Origin::UserAgent) => 6,
+        // M265: transitions beat author/inline !important;
+        // only UA !important sits above them.
+        (false, Origin::Transition) => 6,
+        (true, Origin::Transition) => 6,
+        (true, Origin::UserAgent) => 7,
     }
 }
 
@@ -190,7 +198,11 @@ pub fn collect_matched_filtered(
     // M258: WAAPI animated values from the overlay, in
     // composite order (later animations win ties via the
     // disjoint order range above inline's).
-    for (property, value) in crate::animation::animated_declarations(node) {
+    for (property, value, kind) in crate::animation::animated_declarations_kind(node) {
+        let origin = match kind {
+            crate::animation::OverlayKind::Animation => Origin::Animation,
+            crate::animation::OverlayKind::Transition => Origin::Transition,
+        };
         let decls = veyra_css::parse_inline_style(&format!("{property}: {value}"));
         for decl in &decls.declarations {
             for expanded in expand_shorthand(decl) {
@@ -205,7 +217,7 @@ pub fn collect_matched_filtered(
                     property: prop,
                     value: expanded.value.clone(),
                     important: false,
-                    origin: Origin::Animation,
+                    origin,
                     specificity: (1, 0, 0),
                     order: 2_000_000 + order,
                     layer: None,
@@ -407,6 +419,8 @@ mod tests {
             (false, Origin::Inline, "inline"),
             (true, Origin::Author, "author-imp"),
             (true, Origin::Inline, "inline-imp"),
+            (false, Origin::Animation, "animation"),
+            (false, Origin::Transition, "transition"),
             (true, Origin::UserAgent, "ua-imp"),
         ];
         let decls: Vec<MatchedDeclaration> = combos
@@ -420,6 +434,25 @@ mod tests {
         let winners = winning_declarations(decls);
         assert_eq!(winners.len(), 1);
         assert_eq!(winner_value(&winners, &PropertyId::Color), "ua-imp");
+    }
+
+    #[test]
+    fn m265_transition_beats_important_animation_loses() {
+        // CSS Cascade 5: transition origin sits above author
+        // !important; animation origin below it.
+        let decls = vec![
+            decl(PropertyId::Opacity, "author-imp", true, Origin::Author, (9, 9, 9), 3),
+            decl(PropertyId::Opacity, "animation", false, Origin::Animation, (0, 0, 0), 2),
+            decl(PropertyId::Opacity, "transition", false, Origin::Transition, (0, 0, 0), 1),
+        ];
+        let winners = winning_declarations(decls);
+        assert_eq!(winner_value(&winners, &PropertyId::Opacity), "transition");
+        let decls = vec![
+            decl(PropertyId::Opacity, "animation", false, Origin::Animation, (9, 9, 9), 2),
+            decl(PropertyId::Opacity, "author-imp", true, Origin::Author, (0, 0, 0), 1),
+        ];
+        let winners = winning_declarations(decls);
+        assert_eq!(winner_value(&winners, &PropertyId::Opacity), "author-imp");
     }
 
     #[test]
@@ -615,6 +648,18 @@ mod tests {
             PropertyId::TransformOrigin,
             PropertyId::ContainerType,
             PropertyId::ContainerName,
+            PropertyId::AnimationName,
+            PropertyId::AnimationDuration,
+            PropertyId::AnimationTimingFunction,
+            PropertyId::AnimationDelay,
+            PropertyId::AnimationIterationCount,
+            PropertyId::AnimationDirection,
+            PropertyId::AnimationFillMode,
+            PropertyId::AnimationPlayState,
+            PropertyId::TransitionProperty,
+            PropertyId::TransitionDuration,
+            PropertyId::TransitionTimingFunction,
+            PropertyId::TransitionDelay,
         ];
         assert_eq!(all.len(), PropertyId::KNOWN_SLOT_COUNT);
         let mut seen = [false; PropertyId::KNOWN_SLOT_COUNT];

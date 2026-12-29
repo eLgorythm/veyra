@@ -1,7 +1,9 @@
 //! CSS parser: token-stream based, brace-depth aware, error-recovering.
 use crate::error::CssError;
 use crate::selector::SelectorList;
-use crate::stylesheet::{CssRule, CssStyleDeclaration, Declaration, StyleRule, Stylesheet};
+use crate::stylesheet::{
+    CssRule, CssStyleDeclaration, Declaration, KeyframeRule, StyleRule, Stylesheet,
+};
 use crate::tokenizer::{tokenize, tokens_to_css, Token};
 use crate::value::CssValue;
 
@@ -256,6 +258,33 @@ impl Parser {
                 self.depth -= 1;
                 Some(CssRule::FontFace { declarations: decls })
             }
+            "keyframes" | "-webkit-keyframes" => {
+                // M265: `@keyframes <custom-ident|string> { ... }`.
+                // A missing/reserved name invalidates the rule.
+                let kf_name = parse_keyframes_name(&prelude_str);
+                if terminator != 1 {
+                    if terminator == 2 {
+                        self.bump();
+                    }
+                    self.err("@keyframes without a block");
+                    return None;
+                }
+                if self.depth >= MAX_AT_RULE_DEPTH {
+                    self.consume_block_raw();
+                    self.err("@keyframes nested too deep; block dropped");
+                    return None;
+                }
+                let Some(kf_name) = kf_name else {
+                    self.consume_block_raw();
+                    self.err("@keyframes with an invalid name; rule dropped");
+                    return None;
+                };
+                self.bump(); // '{'
+                self.depth += 1;
+                let frames = self.parse_keyframe_blocks();
+                self.depth -= 1;
+                Some(CssRule::Keyframes { name: kf_name, frames })
+            }
             _ => {
                 // Unknown at-rule: keep for serialization, consume safely.
                 if terminator == 1 {
@@ -311,6 +340,57 @@ impl Parser {
         self.bump(); // '{'
         let declarations = self.parse_declarations();
         Some(CssRule::Style(StyleRule { selectors, declarations }))
+    }
+
+    /// M265: keyframe blocks until the closing `}` of the
+    /// `@keyframes` block (consumed). Each block is a
+    /// selector list (`from`/`to`/`<percentage>`, comma
+    /// separated) and a declaration block. A block with an
+    /// invalid selector is dropped alone (the rest of the
+    /// rule survives); `!important` declarations inside a
+    /// keyframe are ignored (flag stripped).
+    fn parse_keyframe_blocks(&mut self) -> Vec<KeyframeRule> {
+        let mut frames = Vec::new();
+        loop {
+            self.skip_trivia_and_semi();
+            match self.peek() {
+                Token::Eof => break,
+                Token::RBrace => {
+                    self.bump();
+                    break;
+                }
+                _ => {}
+            }
+            // Selector prelude until `{`.
+            let mut prelude: Vec<Token> = Vec::new();
+            let mut has_block = false;
+            loop {
+                match self.peek() {
+                    Token::Eof => break,
+                    Token::LBrace => {
+                        has_block = true;
+                        break;
+                    }
+                    Token::RBrace => break,
+                    _ => prelude.push(self.bump()),
+                }
+            }
+            if !has_block {
+                break;
+            }
+            let key_text = tokens_to_css(&prelude).trim().to_string();
+            self.bump(); // '{'
+            let mut declarations = self.parse_declarations();
+            let Some(offsets) = parse_keyframe_selectors(&key_text) else {
+                self.err("invalid keyframe selector; block dropped");
+                continue;
+            };
+            for decl in &mut declarations.declarations {
+                decl.important = false;
+            }
+            frames.push(KeyframeRule { offsets, key_text, declarations });
+        }
+        frames
     }
 
     /// Parse declarations until `}` (consumed) or EOF.
@@ -620,6 +700,37 @@ mod tests {
     }
 
     #[test]
+    fn m265_keyframes_parser() {
+        let sheet = Stylesheet::parse(
+            "@keyframes fade { from { opacity: 0 } 50% { opacity: .5 !important } to { opacity: 1 } }",
+        );
+        match &sheet.rules[0] {
+            CssRule::Keyframes { name, frames } => {
+                assert_eq!(name, "fade");
+                assert_eq!(frames.len(), 3);
+                assert_eq!(frames[0].offsets, vec![0.0]);
+                assert_eq!(frames[1].offsets, vec![0.5]);
+                assert_eq!(frames[2].offsets, vec![1.0]);
+                // !important inside keyframes is stripped.
+                assert!(!frames[1].declarations.declarations[0].important);
+            }
+            other => panic!("expected keyframes, got {other:?}"),
+        }
+        // Invalid keyframe selector drops that block only;
+        // out-of-range percentages are invalid.
+        let sheet = Stylesheet::parse(
+            "@keyframes x { 150% { opacity: 0 } banana { opacity: .5 } to { opacity: 1 } }",
+        );
+        match &sheet.rules[0] {
+            CssRule::Keyframes { frames, .. } => assert_eq!(frames.len(), 1),
+            other => panic!("expected keyframes, got {other:?}"),
+        }
+        // Reserved/invalid name drops the rule.
+        let sheet = Stylesheet::parse("@keyframes none { to { opacity: 1 } } p { color: red }");
+        assert_eq!(sheet.rules.len(), 1);
+    }
+
+    #[test]
     fn m219_layer_and_import_conditions() {
         let sheet = Stylesheet::parse(
             "@layer base, theme; @import url(\"a.css\") layer(theme) supports((display: grid)) screen; @import \"b.css\" layer; @layer base { p { color: red } } @layer { p { color: blue } }",
@@ -724,6 +835,60 @@ mod tests {
         let decls = &sheet.style_rules()[0].declarations;
         assert_eq!(decls.get("--main").unwrap().property, "--main");
         assert!(matches!(decls.get("color").unwrap().value, CssValue::Var(_)));
+    }
+}
+
+/// M265: `@keyframes` name — a custom ident or a string.
+/// Reserved keywords (`none`, `initial`, … and the
+/// animation shorthand keywords) are invalid names.
+fn parse_keyframes_name(prelude: &str) -> Option<String> {
+    let t = prelude.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        let inner = &t[1..t.len() - 1];
+        return if inner.is_empty() { None } else { Some(inner.to_string()) };
+    }
+    if t.split_whitespace().count() != 1 {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "none" | "initial" | "inherit" | "unset" | "revert" | "default"
+    ) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// M265: keyframe selector list → offsets in [0, 1].
+/// `from` = 0, `to` = 1, `N%` = N/100 (N outside 0..=100
+/// invalidates the block, per spec).
+fn parse_keyframe_selectors(text: &str) -> Option<Vec<f64>> {
+    let mut offsets = Vec::new();
+    for part in text.split(',') {
+        let p = part.trim().to_ascii_lowercase();
+        let offset = match p.as_str() {
+            "from" => 0.0,
+            "to" => 1.0,
+            _ => {
+                let num = p.strip_suffix('%')?.trim().parse::<f64>().ok()?;
+                if !(0.0..=100.0).contains(&num) {
+                    return None;
+                }
+                num / 100.0
+            }
+        };
+        offsets.push(offset);
+    }
+    if offsets.is_empty() {
+        None
+    } else {
+        Some(offsets)
     }
 }
 

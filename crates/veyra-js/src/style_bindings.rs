@@ -932,7 +932,8 @@ mod tests {
         // Vendor names are has-only: no kebab resolution.
         assert_eq!(kebab_for_key("WebkitAnimation"), None);
         assert_eq!(kebab_for_key("MozTransition"), None);
-        assert_eq!(kebab_for_key("animation"), None);
+        // M265: animation/transition shorthands resolve.
+        assert_eq!(kebab_for_key("animation").as_deref(), Some("animation"));
         // Custom properties are methods-only.
         assert_eq!(kebab_for_key("--my-var"), None);
         // Unknown names resolve to nothing.

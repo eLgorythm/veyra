@@ -24,7 +24,7 @@ pub use selector::{
     CompoundSelector, PseudoClass, PseudoElement, SelectorList, TypeSelector,
 };
 pub use stylesheet::{
-    parse_inline_style, CssRule, CssStyleDeclaration, Declaration, StyleRule,
+    parse_inline_style, CssRule, CssStyleDeclaration, Declaration, KeyframeRule, StyleRule,
     Stylesheet,
 };
 pub use tokenizer::{tokenize, tokens_to_css, Token, Tokenizer};
