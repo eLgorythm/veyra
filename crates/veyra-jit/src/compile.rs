@@ -7,12 +7,19 @@ use cranelift_module::{Linkage, Module};
 use std::collections::HashMap;
 use crate::gc::{jit_safepoint, SAFEPOINT_INTERVAL};
 use crate::helper::jit_alloc;
-use crate::{DEOPT_SLOT, LAYOUT_EXTRA, MAX_BYTECODE_BYTES, MAX_REGISTERS, STACK_SLOTS};
+use crate::guard::validate_instruction_bounds;
+use crate::{register_file_len, DEOPT_SLOT, MAX_ARGS, MAX_BYTECODE_BYTES, MAX_REGISTERS, SAFEPOINT_SLOT, STACK_SLOTS};
 
-pub struct Compiled { _module: JITModule, func: unsafe extern "C" fn(*mut f64) -> i32 }
+pub struct Compiled { _module: JITModule, func: unsafe extern "C" fn(*mut f64) -> i32, register_count: usize }
 impl Compiled {
     /// Run over the register file; returns status 0 = completed.
-    pub unsafe fn run(&self, regs: &mut [f64]) -> i32 { (self.func)(regs.as_mut_ptr()) }
+    /// Panics if the buffer is shorter than register_file_len(rc):
+    /// native code touches deopt/safepoint slots at rc+98/rc+99.
+    pub unsafe fn run(&self, regs: &mut [f64]) -> i32 {
+        assert!(regs.len() >= register_file_len(self.register_count),
+            "register file too short: {} < {}", regs.len(), register_file_len(self.register_count));
+        (self.func)(regs.as_mut_ptr())
+    }
 }
 
 
@@ -23,13 +30,15 @@ pub fn compile(bytecode: &Bytecode, bytecode_len: usize, register_count: usize) 
     compile_osr(bytecode, bytecode_len, register_count, None)
 }
 /// OSR compile: entry jumps to `entry_pc` block instead of first pc.
-/// Register layout total rc+98: regs, acc@rc, 64 stack, sp@rc+65, args@rc+66..rc+98.
+/// Register layout total register_file_len(rc)=rc+100: regs, acc@rc,
+/// 64 stack, sp@rc+65, args@rc+66..rc+98, deopt@rc+98, safepoint@rc+99.
 pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>) -> Option<Compiled> { compile_osr_masked(bytecode, bytecode_len, register_count, entry_pc, 0, 0) }
 pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>, mask_regs: u64, mask_args: u32) -> Option<Compiled> {
     if bytecode_len > MAX_BYTECODE_BYTES || register_count > MAX_REGISTERS { return None; }
     let instrs: Vec<(usize, Instruction)> = InstructionIterator::new(bytecode)
         .map(|(pc, _op, ins)| (pc, ins)).collect();
     if instrs.is_empty() { return None; }
+    if !validate_instruction_bounds(&instrs, entry_pc, register_count) { return None; }
     // Validate subset first: bail before any codegen (cold/unsupported = 0 compiles).
     for (_, ins) in &instrs {
         use Instruction::*;
@@ -63,6 +72,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
     let sp_id = module.declare_function("veyra_jit_safepoint", Linkage::Import, &sp_sig).ok()?;
     let mut al_sig = module.make_signature();
     al_sig.params.push(AbiParam::new(types::I64));
+    al_sig.params.push(AbiParam::new(types::I64));
     al_sig.returns.push(AbiParam::new(types::I64));
     let al_id = module.declare_function("veyra_jit_alloc", Linkage::Import, &al_sig).ok()?;
     let mut ctx = module.make_context();
@@ -78,7 +88,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
         let sp_ref = module.declare_func_in_func(sp_id, b.func);
         let al_ref = module.declare_func_in_func(al_id, b.func);
         // Spill-all: one stack slot per register, loaded from / stored to regs[].
-        let total = register_count + LAYOUT_EXTRA;
+        let total = register_file_len(register_count);
         let slots: Vec<_> = (0..total).map(|_| {
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0))
         }).collect();
@@ -86,7 +96,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
             b.ins().stack_store(types::I64, v, *s, 0);
         }
-        { let z=b.ins().f64const(0.0); b.ins().stack_store(types::I64, z, slots[register_count+99], 0); }
+        { let z=b.ins().f64const(0.0); b.ins().stack_store(types::I64, z, slots[register_count+SAFEPOINT_SLOT], 0); }
         let mut blocks: HashMap<usize, cranelift_codegen::ir::Block> = HashMap::new();
         for (pc, _) in &instrs { blocks.insert(*pc, b.create_block()); }
         let exit = b.create_block();
@@ -191,7 +201,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     let c=b.ins().fcmp(FCC::Equal,lv,rv);
                     b.ins().brif(c,next,&[],blocks[&(address.as_u32() as usize)],&[]);
                 }
-                GetArgument{index,dst} => { let i = usize::from(*index); let v = if i < 32 { load(&mut b,&slots,register_count+66+i) } else { b.ins().f64const(0.0) }; b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
+                GetArgument{index,dst} => { let i = usize::from(*index); let v = if i < MAX_ARGS { load(&mut b,&slots,register_count+66+i) } else { b.ins().f64const(0.0) }; b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 PushFromRegister{src} => {
                     let sp=load(&mut b,&slots,register_count+65);
                     let z=b.ins().f64const(0.0); let lim=b.ins().f64const(STACK_SLOTS as f64);
@@ -246,7 +256,14 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                         b.ins().store(MachMemFlags::new(), v, regs_ptr, (i * 8) as i32);
                     }
                     let d = b.ins().iconst(types::I64, reg(*dst) as i64);
-                    b.ins().call(al_ref, &[d]);
+                    // Adjacent copy: root the same object under the
+                    // copy destination too (two-dst alloc).
+                    let d2 = match instrs.get(idx + 1).map(|(_, n)| n) {
+                        Some(Move{dst: d2, src}) if reg(*src) == reg(*dst) => reg(*d2) as i64,
+                        _ => -1,
+                    };
+                    let d2 = b.ins().iconst(types::I64, d2);
+                    b.ins().call(al_ref, &[d, d2]);
                     for (i, sl) in slots.iter().enumerate() {
                         let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
                         b.ins().stack_store(types::I64, v, *sl, 0);
@@ -271,16 +288,16 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     b.ins().brif(bad, deopt, &[], spcheck, &[]);
                     b.switch_to_block(spcheck);
                     {
-                        let cnt = load(&mut b,&slots,register_count+99);
+                        let cnt = load(&mut b,&slots,register_count+SAFEPOINT_SLOT);
                         let one = b.ins().f64const(1.0);
                         let cnt = b.ins().fadd(cnt, one);
-                        b.ins().stack_store(types::I64, cnt, slots[register_count+99], 0);
+                        b.ins().stack_store(types::I64, cnt, slots[register_count+SAFEPOINT_SLOT], 0);
                         let interval = b.ins().f64const(SAFEPOINT_INTERVAL as f64);
                         let due = b.ins().fcmp(FCC::GreaterThanOrEqual, cnt, interval);
                         let sp = b.create_block();
                         b.ins().brif(due, sp, &[], next, &[]);
                         b.switch_to_block(sp);
-                        { let z=b.ins().f64const(0.0); b.ins().stack_store(types::I64, z, slots[register_count+99], 0); }
+                        { let z=b.ins().f64const(0.0); b.ins().stack_store(types::I64, z, slots[register_count+SAFEPOINT_SLOT], 0); }
                         // Spill all slots, call helper (force GC), reload.
                         for (i, sl) in slots.iter().enumerate() {
                             let v = b.ins().stack_load(types::I64, types::F64, *sl, 0);
@@ -297,7 +314,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     }
                     b.switch_to_block(deopt);
                     let pcv = b.ins().f64const(*pc as f64);
-                    b.ins().stack_store(types::I64, pcv, slots[register_count+98], 0);
+                    b.ins().stack_store(types::I64, pcv, slots[register_count+DEOPT_SLOT], 0);
                     b.ins().jump(exit, &[]);
                 }
                 Return => { b.ins().jump(exit,&[]); }
@@ -309,7 +326,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             let v = b.ins().stack_load(types::I64, types::F64, *s, 0);
             b.ins().store(MachMemFlags::new(), v, regs_ptr, (i * 8) as i32);
         }
-        let dpc = b.ins().stack_load(types::I64, types::F64, slots[register_count+98], 0);
+        let dpc = b.ins().stack_load(types::I64, types::F64, slots[register_count+DEOPT_SLOT], 0);
         let is_deopt = b.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::NotEqual, dpc, dpc);
         let _ = is_deopt;
         let zero = b.ins().f64const(0.0);
@@ -327,7 +344,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
     module.finalize_definitions().ok()?;
     let ptr = module.get_finalized_function(id);
     let func: unsafe extern "C" fn(*mut f64) -> i32 = unsafe { std::mem::transmute(ptr) };
-    Some(Compiled { _module: module, func })
+    Some(Compiled { _module: module, func, register_count })
 }
 
 

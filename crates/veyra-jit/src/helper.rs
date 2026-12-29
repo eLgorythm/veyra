@@ -1,6 +1,23 @@
 pub static HELPER_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub(crate) extern "C" fn jit_alloc(dst: i64) -> i64 {
+/// Alloc helper: one object rooted under dst and, when dst2 >= 0,
+/// also under dst2 (same identity). Negative dst = no allocation.
+pub(crate) extern "C" fn jit_alloc(dst: i64, dst2: i64) -> i64 {
     HELPER_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if dst >= 0 { boa_engine::jit_internals::jit_alloc_empty_object(dst as usize); }
+    if dst >= 0 {
+        boa_engine::jit_internals::jit_alloc_empty_object_two(
+            dst as usize,
+            (dst2 >= 0).then_some(dst2 as usize),
+        );
+    }
     dst
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn alloc_two_dst_no_template_no_panic() {
+        let before = super::HELPER_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(super::jit_alloc(3, 5), 3);
+        assert_eq!(super::jit_alloc(-1, -1), -1);
+        assert!(super::HELPER_CALLS.load(std::sync::atomic::Ordering::SeqCst) >= before + 2);
+    }
 }

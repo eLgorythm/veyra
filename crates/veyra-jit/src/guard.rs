@@ -1,26 +1,81 @@
 use boa_engine::jit_internals::{CodeBlock, Instruction, InstructionIterator};
 use crate::compile::reg;
+use crate::{MAX_ARGS, MAX_REGISTERS, STACK_SLOTS};
+use std::collections::HashSet;
+
+
+/// Bounds validation before guard/codegen: entry pc and every jump
+/// target must be instruction pcs, every register operand of the
+/// supported subset must be < register_count (<= MAX_REGISTERS),
+/// GetArgument index < MAX_ARGS. False = bail to interpreter;
+/// never index a slot on unvalidated operands.
+pub fn validate_instruction_bounds(
+    instrs: &[(usize, Instruction)],
+    entry_pc: Option<usize>,
+    register_count: usize,
+) -> bool {
+    if register_count > MAX_REGISTERS || instrs.is_empty() { return false; }
+    let pcs: HashSet<usize> = instrs.iter().map(|(pc, _)| *pc).collect();
+    if let Some(e) = entry_pc { if !pcs.contains(&e) { return false; } }
+    let ok = |r: &boa_engine::jit_internals::RegisterOperand| reg(*r) < register_count;
+    for (_, ins) in instrs {
+        use Instruction::*;
+        let valid = match ins {
+            StoreZero{dst}|StoreOne{dst}|StoreInt8{dst,..}|StoreInt16{dst,..}
+            |StoreInt32{dst,..}|StoreFloat{dst,..}|StoreDouble{dst,..}
+            |StoreUndefined{dst}|StoreNan{dst}|StoreEmptyObject{dst}
+            |PopIntoRegister{dst}|SetRegisterFromAccumulator{dst} => ok(dst),
+            Add{dst,lhs,rhs}|Sub{dst,lhs,rhs}|Mul{dst,lhs,rhs}|Div{dst,lhs,rhs}
+            |LessThan{dst,lhs,rhs}|LessThanOrEq{dst,lhs,rhs}
+            |GreaterThan{dst,lhs,rhs}|GreaterThanOrEq{dst,lhs,rhs}
+            |Eq{dst,lhs,rhs}|StrictEq{dst,lhs,rhs}
+            |NotEq{dst,lhs,rhs}|StrictNotEq{dst,lhs,rhs} => ok(dst) && ok(lhs) && ok(rhs),
+            Inc{dst,src}|Dec{dst,src}|Move{dst,src} => ok(dst) && ok(src),
+            Neg{value}|Pos{value}|PushFromRegister{src: value}
+            |SetAccumulator{src: value} => ok(value),
+            Jump{address} => pcs.contains(&(address.as_u32() as usize)),
+            JumpIfTrue{address,value}|JumpIfFalse{address,value} =>
+                ok(value) && pcs.contains(&(address.as_u32() as usize)),
+            JumpIfNotLessThan{address,lhs,rhs}|JumpIfNotLessThanOrEqual{address,lhs,rhs}
+            |JumpIfNotGreaterThan{address,lhs,rhs}|JumpIfNotGreaterThanOrEqual{address,lhs,rhs}
+            |JumpIfNotEqual{address,lhs,rhs} =>
+                ok(lhs) && ok(rhs) && pcs.contains(&(address.as_u32() as usize)),
+            GetArgument{index,dst} => usize::from(*index) < MAX_ARGS && ok(dst),
+            IncrementLoopIteration|Return|CheckReturn => true,
+            _ => false,
+        };
+        if !valid { return false; }
+    }
+    true
+}
 
 /// Guard dataflow may-mask; false = Bail if a masked (non-numeric
 /// NaN-slot) register/argument may be read.
-pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_args: u32, rc: usize) -> bool {
+pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_args: u32, acc_masked: bool, rc: usize) -> bool {
     let instrs: Vec<(usize, Instruction)> = InstructionIterator::new(cb.jit_bytecode())
         .map(|(pc, _op, ins)| (pc, ins)).collect();
+    if !validate_instruction_bounds(&instrs, Some(entry_pc as usize), rc) { return false; }
     // CFG dataflow may-mask from OSR entry; join = union.
     #[derive(Clone, PartialEq)]
     struct St { may: Vec<bool>, acc: bool, stack: Vec<bool> }
     let init = St { may: (0..rc.max(1)).map(|i| i < rc && (mask_regs >> i) & 1 == 1).collect(),
-                    acc: true, stack: Vec::new() };
+                    acc: acc_masked, stack: Vec::new() };
     let idx_of: std::collections::HashMap<usize, usize> =
         instrs.iter().enumerate().map(|(i, (pc, _))| (*pc, i)).collect();
     let mut states: Vec<Option<St>> = vec![None; instrs.len()];
     let Some(&entry_idx) = idx_of.get(&(entry_pc as usize)) else { return false };
     states[entry_idx] = Some(init);
     let mut work = vec![entry_idx];
+    let mut in_work = vec![false; instrs.len()];
+    in_work[entry_idx] = true;
+    // Anti-hang cap scaled to the program, not a flat constant:
+    // each pop can only grow may-mask state bounded by rc+stack.
+    let cap = instrs.len().saturating_mul(rc + 2 + 128);
     let mut steps = 0usize;
     while let Some(i) = work.pop() {
+        in_work[i] = false;
         steps += 1;
-        if steps > 1_000_000 { return false; } // dataflow bound: anti-hang
+        if steps > cap { return false; }
         let st = states[i].clone().unwrap();
         let mut out = st.clone();
         let ins = &instrs[i].1;
@@ -49,7 +104,7 @@ pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_ar
                 if ai < 32 && (mask_args >> ai) & 1 == 1 { return false; }
                 (vec![], Some((reg(*dst), false)))
             }
-            PushFromRegister{src} => { if out.stack.len() >= 64 { return false; } out.stack.push(st.may[reg(*src)]); (vec![], None) }
+            PushFromRegister{src} => { if out.stack.len() >= STACK_SLOTS { return false; } out.stack.push(st.may[reg(*src)]); (vec![], None) }
             PopIntoRegister{dst} => { let m = out.stack.pop().unwrap_or(true); (vec![], Some((reg(*dst), m))) }
             SetAccumulator{src} => { out.acc = st.may[reg(*src)]; (vec![], None) }
             SetRegisterFromAccumulator{dst} => (vec![], Some((reg(*dst), st.acc))),
@@ -76,9 +131,10 @@ pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_ar
                     stack: (0..old.stack.len().max(out.stack.len())).map(|k| old.stack.get(k).copied().unwrap_or(true) || out.stack.get(k).copied().unwrap_or(true)).collect(),
                 },
             };
+            if merged.stack.len() > STACK_SLOTS { return false; }
             if states[si].as_ref() != Some(&merged) {
                 states[si] = Some(merged);
-                work.push(si);
+                if !in_work[si] { in_work[si] = true; work.push(si); }
             }
         }
     }

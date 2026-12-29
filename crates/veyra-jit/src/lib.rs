@@ -11,7 +11,8 @@ mod helper;
 mod tierup;
 
 pub use compile::{compile, compile_osr, compile_osr_masked, Compiled};
-pub use gc::{FORCES, LAST_ROOT_ARGS, LAST_ROOT_REGS, SAFEPOINTS, SAFEPOINT_INTERVAL};
+pub use gc::{FORCES, LAST_ROOT_ACC, LAST_ROOT_ARGS, LAST_ROOT_REGS, SAFEPOINTS, SAFEPOINT_INTERVAL};
+pub use guard::validate_instruction_bounds;
 pub use helper::HELPER_CALLS;
 pub use tierup::{register_hook, tier_up_hook, TierUp, COMPILES};
 
@@ -20,9 +21,15 @@ pub const MAX_BYTECODE_BYTES: usize = 64 * 1024;
 pub const MAX_REGISTERS: usize = 64;
 pub const MAX_ARGS: usize = 32;
 pub const STACK_SLOTS: usize = 64;
-pub const DEOPT_SLOT: usize = 98;
+pub const VISIBLE_REGISTER_FILE_EXTRA: usize =
+    boa_engine::jit_internals::VISIBLE_REGISTER_FILE_EXTRA;
+pub const DEOPT_PC_OFFSET: usize = boa_engine::jit_internals::DEOPT_PC_OFFSET;
+pub const DEOPT_SLOT: usize = DEOPT_PC_OFFSET;
 pub const SAFEPOINT_SLOT: usize = 99;
-pub const LAYOUT_EXTRA: usize = 100;
+pub const LAYOUT_EXTRA: usize = VISIBLE_REGISTER_FILE_EXTRA;
+pub const fn register_file_len(register_count: usize) -> usize {
+    boa_engine::jit_internals::register_file_len(register_count)
+}
 
 #[derive(Debug, PartialEq)]
 pub enum TierDecision { Cold, Compile, Blacklisted }
@@ -278,7 +285,57 @@ mod tests {
         bad_argc[rc + 65] = 33.0;
         assert_eq!(tier_up_hook(cb, 0, &mut bad_argc), boa_engine::jit_internals::TierUpOutcome::Bail, "argc33 bail");
         assert_eq!(LAYOUT_EXTRA, 100);
+        assert_eq!(VISIBLE_REGISTER_FILE_EXTRA, 100);
         assert_eq!(DEOPT_SLOT, 98);
+        assert_eq!(DEOPT_PC_OFFSET, 98);
         assert_eq!(SAFEPOINT_SLOT, 99);
+        assert_eq!(register_file_len(rc), rc + 100);
+        // Fractional argc bail.
+        let mut frac = vec![0.0f64; register_file_len(rc)];
+        frac[rc + 65] = 1.5;
+        assert_eq!(tier_up_hook(cb, 0, &mut frac), boa_engine::jit_internals::TierUpOutcome::Bail, "argc frac bail");
+    }
+    #[test]
+    fn security_package_cases() {
+        use boa_engine::jit_internals::{masked_kind, masked_nan, RootMap};
+        // 1. Register-file contract rc+100, deopt slot inside it.
+        assert_eq!(register_file_len(0), 100);
+        assert_eq!(register_file_len(64), 164);
+        assert!(DEOPT_PC_OFFSET < VISIBLE_REGISTER_FILE_EXTRA);
+        // 3. masked_kind distinguishes masked NaN from plain NaN.
+        assert_eq!(masked_kind(f64::NAN), None, "plain NaN not masked");
+        assert_eq!(masked_kind(1.5), None);
+        assert_eq!(masked_kind(masked_nan(1, 3)), Some(1));
+        assert_eq!(masked_kind(masked_nan(2, 96)), Some(2));
+        assert_eq!(masked_kind(masked_nan(3, 0)), Some(3));
+        // RootMap carries acc.
+        let map = RootMap { regs: 1, args: 2, stack: 4, acc: true };
+        boa_engine::jit_internals::set_current_root_map(Some(map));
+        assert_eq!(boa_engine::jit_internals::current_root_map(), Some(map));
+        boa_engine::jit_internals::set_current_root_map(None);
+        assert!(!RootMap::default().acc);
+        // 4. Two-dst alloc API (no template here: no panic, no root).
+        boa_engine::jit_internals::jit_alloc_empty_object_two(3, Some(5));
+        // 2+5. Bounds validation + guard bail on bad entry / small rc.
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes("function f(){ let s=0; for(let i=0;i<2000;i++){ s+=i; } return s; } f();")).unwrap();
+        let handles = boa_engine::jit_internals::hot_code_block_handles();
+        let (cb, _, _) = handles.iter().find(|(_, n, _)| n == "f").unwrap();
+        let rc = cb.jit_register_count() as usize;
+        let instrs: Vec<_> = boa_engine::jit_internals::InstructionIterator::new(cb.jit_bytecode())
+            .map(|(pc, _op, ins)| (pc, ins)).collect();
+        assert!(validate_instruction_bounds(&instrs, Some(instrs[0].0), rc), "valid bounds");
+        assert!(!validate_instruction_bounds(&instrs, Some(999_999), rc), "bad entry pc");
+        assert!(!validate_instruction_bounds(&instrs, Some(instrs[0].0), 1), "register operand >= rc");
+        assert!(!validate_instruction_bounds(&instrs, Some(instrs[0].0), 65), "rc > 64");
+        assert!(!crate::guard::guard_check(cb, 999_999, 0, 0, false, rc), "guard bad entry bail");
+        // Plain-NaN entry register is numeric, not masked: hot loop
+        // with NaN written mid-loop still deopts to exact NaN.
+        register_hook();
+        COMPILES.store(0, std::sync::atomic::Ordering::SeqCst);
+        let v = eval("function n(){ let s=0; for(let i=0;i<20000;i++){ s+=i; if(i===1500){ s=0/0; } } return s; } n();");
+        assert!(v.is_nan());
+        assert_eq!(COMPILES.load(std::sync::atomic::Ordering::SeqCst), 1);
+        println!("security contract/masked/acc/bounds ok rc={rc}");
     }
 }
