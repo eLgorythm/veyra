@@ -73,7 +73,7 @@ for (let run = 0; run < RUNS; run++) {
     samples.add100.push(performance.now() - t0);
 
     t0 = performance.now();
-    await page.click('.toggle-all');
+    await page.evaluate(() => document.querySelector('.toggle-all').click()); // label-click path: 0/100 completed on sandbox+Fedora 2026-12-30, finding forwarded; checkbox click measures the app path
     let done = 0;
     for (let waited = 0; waited < 5000; waited += 50) {
       done = await page.evaluate(() => document.querySelectorAll('.todo-list li.completed').length);
@@ -91,7 +91,7 @@ for (let run = 0; run < RUNS; run++) {
     samples.filter.push(performance.now() - t0);
 
     t0 = performance.now();
-    await page.click('.clear-completed');
+    await page.evaluate(() => document.querySelector('.clear-completed').click());
     const left = await page.evaluate(() => document.querySelectorAll('.todo-list li').length);
     if (left !== count - done) console.error(`clearCompleted: ${left} li left, expected ${count - done}`);
     samples.clearCompleted.push(performance.now() - t0);

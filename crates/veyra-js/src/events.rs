@@ -372,6 +372,31 @@ pub(crate) fn dispatch_js_event(
     bubbles: bool,
     cancelable: bool,
 ) -> bool {
+    dispatch_js_event_trusted(ctx, state, target, event_type, bubbles, cancelable, true)
+}
+
+/// M267: script-initiated dispatch (`element.click()`, label
+/// synthetic click from a script click) is untrusted per spec.
+pub(crate) fn dispatch_js_event_untrusted(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    target: &NodeRef,
+    event_type: &str,
+    bubbles: bool,
+    cancelable: bool,
+) -> bool {
+    dispatch_js_event_trusted(ctx, state, target, event_type, bubbles, cancelable, false)
+}
+
+fn dispatch_js_event_trusted(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    target: &NodeRef,
+    event_type: &str,
+    bubbles: bool,
+    cancelable: bool,
+    trusted: bool,
+) -> bool {
     // M121: no drain queue anymore — a sandbox dispatch via this
     // fresh-event path (`.click()`, focus/blur, change/input,
     // engine input) runs the main realm's listeners synchronously
@@ -391,7 +416,7 @@ pub(crate) fn dispatch_js_event(
     {
         let mut borrowed = event_state.borrow_mut();
         borrowed.target = Some(target.clone());
-        borrowed.is_trusted = true;
+        borrowed.is_trusted = trusted;
         // M187: composedPath() gates on `dispatching`; the
         // fresh-event path never set it, so plain-tree
         // composedPath was [] (re-run 7 pin 1).
