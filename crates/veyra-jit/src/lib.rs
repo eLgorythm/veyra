@@ -13,6 +13,12 @@ use std::collections::HashMap;
 
 pub const OSR_THRESHOLD: u64 = 1000;
 pub const MAX_BYTECODE_BYTES: usize = 64 * 1024;
+pub const MAX_REGISTERS: usize = 64;
+pub const MAX_ARGS: usize = 32;
+pub const STACK_SLOTS: usize = 64;
+pub const DEOPT_SLOT: usize = 98;
+pub const SAFEPOINT_SLOT: usize = 99;
+pub const LAYOUT_EXTRA: usize = 100;
 
 #[derive(Debug, PartialEq)]
 pub enum TierDecision { Cold, Compile, Blacklisted }
@@ -28,6 +34,12 @@ impl Compiled {
     pub unsafe fn run(&self, regs: &mut [f64]) -> i32 { (self.func)(regs.as_mut_ptr()) }
 }
 
+pub static HELPER_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+extern "C" fn jit_alloc(dst: i64) -> i64 {
+    HELPER_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if dst >= 0 { boa_engine::jit_internals::jit_alloc_empty_object(dst as usize); }
+    dst
+}
 pub static SAFEPOINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static FORCES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static LAST_ROOT_REGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -60,7 +72,7 @@ pub fn compile(bytecode: &Bytecode, bytecode_len: usize, register_count: usize) 
 /// Register layout total rc+98: regs, acc@rc, 64 stack, sp@rc+65, args@rc+66..rc+98.
 pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>) -> Option<Compiled> { compile_osr_masked(bytecode, bytecode_len, register_count, entry_pc, 0, 0) }
 pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>, mask_regs: u64, mask_args: u32) -> Option<Compiled> {
-    if bytecode_len > MAX_BYTECODE_BYTES { return None; }
+    if bytecode_len > MAX_BYTECODE_BYTES || register_count > MAX_REGISTERS { return None; }
     let instrs: Vec<(usize, Instruction)> = InstructionIterator::new(bytecode)
         .map(|(pc, _op, ins)| (pc, ins)).collect();
     if instrs.is_empty() { return None; }
@@ -76,7 +88,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             |Jump{..}|JumpIfTrue{..}|JumpIfFalse{..}
             |JumpIfNotLessThan{..}|JumpIfNotLessThanOrEqual{..}
             |JumpIfNotGreaterThan{..}|JumpIfNotGreaterThanOrEqual{..}|JumpIfNotEqual{..}
-            |IncrementLoopIteration|Return|StoreUndefined{..}|StoreNan{..}|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
+            |IncrementLoopIteration|Return|StoreEmptyObject{..}|StoreUndefined{..}|StoreNan{..}|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
             _ => return None,
         }
     }
@@ -88,12 +100,17 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
     let frontend_config = isa.frontend_config();
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     builder.symbol("veyra_jit_safepoint", jit_safepoint as *const u8);
+    builder.symbol("veyra_jit_alloc", jit_alloc as *const u8);
     let mut module = JITModule::new(builder);
     let mut sp_sig = module.make_signature();
     sp_sig.params.push(AbiParam::new(types::I64));
     sp_sig.params.push(AbiParam::new(types::I64));
     sp_sig.returns.push(AbiParam::new(types::I64));
     let sp_id = module.declare_function("veyra_jit_safepoint", Linkage::Import, &sp_sig).ok()?;
+    let mut al_sig = module.make_signature();
+    al_sig.params.push(AbiParam::new(types::I64));
+    al_sig.returns.push(AbiParam::new(types::I64));
+    let al_id = module.declare_function("veyra_jit_alloc", Linkage::Import, &al_sig).ok()?;
     let mut ctx = module.make_context();
     ctx.func.signature.params.push(AbiParam::new(types::I64));
     ctx.func.signature.returns.push(AbiParam::new(types::I32));
@@ -105,8 +122,9 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
         b.switch_to_block(entry);
         let regs_ptr = b.block_params(entry)[0];
         let sp_ref = module.declare_func_in_func(sp_id, b.func);
+        let al_ref = module.declare_func_in_func(al_id, b.func);
         // Spill-all: one stack slot per register, loaded from / stored to regs[].
-        let total = register_count.max(1) + 100;
+        let total = register_count + LAYOUT_EXTRA;
         let slots: Vec<_> = (0..total).map(|_| {
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0))
         }).collect();
@@ -220,10 +238,69 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     b.ins().brif(c,next,&[],blocks[&(address.as_u32() as usize)],&[]);
                 }
                 GetArgument{index,dst} => { let i = usize::from(*index); let v = if i < 32 { load(&mut b,&slots,register_count+66+i) } else { b.ins().f64const(0.0) }; b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
-                PushFromRegister{src} => { let v=load(&mut b,&slots,reg(*src)); let sp=load(&mut b,&slots,register_count+65); let spi=b.ins().fcvt_to_sint(types::I64, sp); let eight=b.ins().iconst(types::I64,8); let off=b.ins().imul(spi,eight); let base=b.ins().iadd_imm(regs_ptr, ((register_count+1)*8) as i64); let addr=b.ins().iadd(base,off); b.ins().store(MachMemFlags::new(), v, addr, 0); let one=b.ins().f64const(1.0); let nsp=b.ins().fadd(sp,one); b.ins().stack_store(types::I64, nsp,slots[register_count+65],0); b.ins().jump(next,&[]); }
-                PopIntoRegister{dst} => { let sp=load(&mut b,&slots,register_count+65); let one=b.ins().f64const(1.0); let nsp=b.ins().fsub(sp,one); b.ins().stack_store(types::I64, nsp,slots[register_count+65],0); let spi=b.ins().fcvt_to_sint(types::I64, nsp); let eight=b.ins().iconst(types::I64,8); let off=b.ins().imul(spi,eight); let base=b.ins().iadd_imm(regs_ptr, ((register_count+1)*8) as i64); let addr=b.ins().iadd(base,off); let v=b.ins().load(types::F64, MachMemFlags::new(), addr, 0); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
+                PushFromRegister{src} => {
+                    let sp=load(&mut b,&slots,register_count+65);
+                    let z=b.ins().f64const(0.0); let lim=b.ins().f64const(STACK_SLOTS as f64);
+                    let ge=b.ins().fcmp(FCC::GreaterThanOrEqual,sp,z);
+                    let lt=b.ins().fcmp(FCC::LessThan,sp,lim);
+                    let ok=b.ins().band(ge,lt);
+                    let good=b.create_block(); let bad=b.create_block();
+                    b.ins().brif(ok,good,&[],bad,&[]);
+                    b.switch_to_block(bad);
+                    let pcv=b.ins().f64const(*pc as f64);
+                    b.ins().stack_store(types::I64, pcv, slots[register_count+DEOPT_SLOT], 0);
+                    b.ins().jump(exit,&[]);
+                    b.switch_to_block(good);
+                    let v=load(&mut b,&slots,reg(*src));
+                    let spi=b.ins().fcvt_to_sint(types::I64, sp);
+                    let eight=b.ins().iconst(types::I64,8); let off=b.ins().imul(spi,eight);
+                    let base=b.ins().iadd_imm(regs_ptr, ((register_count+1)*8) as i64);
+                    let addr=b.ins().iadd(base,off);
+                    b.ins().store(MachMemFlags::new(), v, addr, 0);
+                    let one=b.ins().f64const(1.0); let nsp=b.ins().fadd(sp,one);
+                    b.ins().stack_store(types::I64, nsp,slots[register_count+65],0);
+                    b.ins().jump(next,&[]);
+                }
+                PopIntoRegister{dst} => {
+                    let sp=load(&mut b,&slots,register_count+65);
+                    let z=b.ins().f64const(0.0); let lim=b.ins().f64const((STACK_SLOTS+1) as f64);
+                    let gt=b.ins().fcmp(FCC::GreaterThan,sp,z);
+                    let le=b.ins().fcmp(FCC::LessThanOrEqual,sp,lim);
+                    let ok=b.ins().band(gt,le);
+                    let good=b.create_block(); let bad=b.create_block();
+                    b.ins().brif(ok,good,&[],bad,&[]);
+                    b.switch_to_block(bad);
+                    let pcv=b.ins().f64const(*pc as f64);
+                    b.ins().stack_store(types::I64, pcv, slots[register_count+DEOPT_SLOT], 0);
+                    b.ins().jump(exit,&[]);
+                    b.switch_to_block(good);
+                    let one=b.ins().f64const(1.0); let nsp=b.ins().fsub(sp,one);
+                    b.ins().stack_store(types::I64, nsp,slots[register_count+65],0);
+                    let spi=b.ins().fcvt_to_sint(types::I64, nsp);
+                    let eight=b.ins().iconst(types::I64,8); let off=b.ins().imul(spi,eight);
+                    let base=b.ins().iadd_imm(regs_ptr, ((register_count+1)*8) as i64);
+                    let addr=b.ins().iadd(base,off);
+                    let v=b.ins().load(types::F64, MachMemFlags::new(), addr, 0);
+                    b.ins().stack_store(types::I64, v,slots[reg(*dst)],0);
+                    b.ins().jump(next,&[]);
+                }
                 SetAccumulator{src} => { let v=load(&mut b,&slots,reg(*src)); b.ins().stack_store(types::I64, v,slots[register_count],0); b.ins().jump(next,&[]); }
                 SetRegisterFromAccumulator{dst} => { let v=load(&mut b,&slots,register_count); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
+                StoreEmptyObject{dst} => {
+                    for (i, sl) in slots.iter().enumerate() {
+                        let v = b.ins().stack_load(types::I64, types::F64, *sl, 0);
+                        b.ins().store(MachMemFlags::new(), v, regs_ptr, (i * 8) as i32);
+                    }
+                    let d = b.ins().iconst(types::I64, reg(*dst) as i64);
+                    b.ins().call(al_ref, &[d]);
+                    for (i, sl) in slots.iter().enumerate() {
+                        let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
+                        b.ins().stack_store(types::I64, v, *sl, 0);
+                    }
+                    let nan=b.ins().f64const(f64::NAN);
+                    b.ins().stack_store(types::I64, nan,slots[reg(*dst)],0);
+                    b.ins().jump(next,&[]);
+                }
                 StoreUndefined{dst}|StoreNan{dst} => { let v=b.ins().f64const(f64::NAN); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 CheckReturn => { b.ins().jump(next,&[]); }
                 IncrementLoopIteration => {
@@ -343,8 +420,9 @@ impl TierUp {
                 |GreaterThanOrEq{dst,lhs,rhs}|Eq{dst,lhs,rhs}|StrictEq{dst,lhs,rhs}
                 |NotEq{dst,lhs,rhs}|StrictNotEq{dst,lhs,rhs} =>
                     (vec![reg(*lhs),reg(*rhs)], Some((reg(*dst), false))),
-                Inc{dst,src}|Dec{dst,src}|Move{dst,src} =>
+                Inc{dst,src}|Dec{dst,src} =>
                     (vec![reg(*src)], Some((reg(*dst), st.may[reg(*src)]))),
+                Move{dst,src} => (vec![], Some((reg(*dst), st.may[reg(*src)]))),
                 Neg{value}|Pos{value} => (vec![reg(*value)], Some((reg(*value), st.may[reg(*value)]))),
                 JumpIfTrue{value,..}|JumpIfFalse{value,..} => (vec![reg(*value)], None),
                 JumpIfNotLessThan{lhs,rhs,..}|JumpIfNotLessThanOrEqual{lhs,rhs,..}
@@ -352,14 +430,14 @@ impl TierUp {
                 |JumpIfNotEqual{lhs,rhs,..} => (vec![reg(*lhs),reg(*rhs)], None),
                 StoreZero{dst}|StoreOne{dst}|StoreInt8{dst,..}|StoreInt16{dst,..}|StoreInt32{dst,..}
                 |StoreFloat{dst,..}|StoreDouble{dst,..} => (vec![], Some((reg(*dst), false))),
-                StoreUndefined{dst} => (vec![], Some((reg(*dst), true))),
+                StoreUndefined{dst}|StoreEmptyObject{dst} => (vec![], Some((reg(*dst), true))),
                 StoreNan{dst} => (vec![], Some((reg(*dst), false))),
                 GetArgument{index,dst} => {
                     let ai = usize::from(*index);
                     if ai < 32 && (mask_args >> ai) & 1 == 1 { return None; }
                     (vec![], Some((reg(*dst), false)))
                 }
-                PushFromRegister{src} => { out.stack.push(st.may[reg(*src)]); (vec![reg(*src)], None) }
+                PushFromRegister{src} => { out.stack.push(st.may[reg(*src)]); (vec![], None) }
                 PopIntoRegister{dst} => { let m = out.stack.pop().unwrap_or(true); (vec![], Some((reg(*dst), m))) }
                 SetAccumulator{src} => { out.acc = st.may[reg(*src)]; (vec![reg(*src)], None) }
                 SetRegisterFromAccumulator{dst} => (vec![], Some((reg(*dst), st.acc))),
@@ -399,7 +477,7 @@ impl TierUp {
     pub fn run_osr_outcome(&self, regs_in: &mut [f64]) -> boa_engine::jit_internals::TierUpOutcome {
         use boa_engine::jit_internals::TierUpOutcome;
         let mut regs = vec![0.0f64; self.register_count + 100];
-        let n = regs_in.len().min(self.register_count + 98);
+        let n = regs_in.len().min(self.register_count + LAYOUT_EXTRA);
         regs[..n].copy_from_slice(&regs_in[..n]);
         let status = unsafe { self.compiled.run(&mut regs) };
         regs_in[..n].copy_from_slice(&regs[..n]);
@@ -409,7 +487,7 @@ impl TierUp {
     /// Run OSR over a full rc+98 register file; returns accumulator.
     pub fn run_osr(&self, regs_in: &[f64]) -> Option<f64> {
         let mut regs = vec![0.0f64; self.register_count + 100];
-        let n = regs_in.len().min(self.register_count + 98);
+        let n = regs_in.len().min(self.register_count + LAYOUT_EXTRA);
         regs[..n].copy_from_slice(&regs_in[..n]);
         let rc = unsafe { self.compiled.run(&mut regs) };
         if rc == 0 { Some(regs[self.register_count]) } else { None }
@@ -428,6 +506,9 @@ pub static COMPILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &mut [f64]) -> boa_engine::jit_internals::TierUpOutcome {
     use boa_engine::jit_internals::TierUpOutcome;
     let rc = cb.jit_register_count() as usize;
+    if rc > MAX_REGISTERS || regs.len() < rc + LAYOUT_EXTRA { return TierUpOutcome::Bail; }
+    let argc0 = regs.get(rc + 65).copied().unwrap_or(0.0);
+    if !(0.0..=(MAX_ARGS as f64)).contains(&argc0) { return TierUpOutcome::Bail; }
     let mut mask_regs = 0u64;
     for i in 0..rc.min(64) { if regs.get(i).is_some_and(|v| v.is_nan()) { mask_regs |= 1 << i; } }
     let mut mask_args = 0u32;
@@ -595,4 +676,52 @@ mod tests {
         assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "compiled then deopted");
     }
 
+
+    #[test]
+    fn runtime_helper_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        for st in [&COMPILES,&HELPER_CALLS,&SAFEPOINTS,&FORCES] { st.store(0, Ordering::SeqCst); }
+        let cold = eval("function g(){ let o={}; return 45; } g();");
+        assert_eq!(cold, 45.0);
+        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst), 0, "cold helper");
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function f(){ let s=0; for(let i=0;i<200000;i++){ let o={}; s+=i; } return s; } f();",
+        )).unwrap().as_number().unwrap();
+        println!("alloc result={v} compiles={} helper={} safepoints={} forces={}",
+            COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst),
+            SAFEPOINTS.load(Ordering::SeqCst), FORCES.load(Ordering::SeqCst));
+        assert_eq!(v, 19999900000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
+        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 190000, "helper per alloc");
+        assert_eq!(SAFEPOINTS.load(Ordering::SeqCst), 19, "safepoints");
+        // Deopt after alloc: object root restored, plain result exact.
+        for st in [&COMPILES,&HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function n(){ let s=0; for(let i=0;i<20000;i++){ let o={}; s+=i; if(i===5000){ s=0/0; } } return s; } n();",
+        )).unwrap().as_number().unwrap();
+        println!("alloc deopt result={v} compiles={} helper={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
+        assert!(v.is_nan());
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
+        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 0);
+    }
+    #[test]
+    fn bounds_bail() {
+        // rc>64 / short buffer / argc>32 wrapper bail, no compile.
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes("function f(){ let s=0; for(let i=0;i<2000;i++){ s+=i; } return s; } f();")).unwrap();
+        let handles = boa_engine::jit_internals::hot_code_block_handles();
+        let (cb, _, _) = handles.iter().find(|(_, n, _)| n == "f").unwrap();
+        let rc = cb.jit_register_count() as usize;
+        let mut short = vec![0.0f64; rc + 98];
+        assert_eq!(tier_up_hook(cb, 0, &mut short), boa_engine::jit_internals::TierUpOutcome::Bail, "rc+98 buffer bail");
+        let mut bad_argc = vec![0.0f64; rc + LAYOUT_EXTRA];
+        bad_argc[rc + 65] = 33.0;
+        assert_eq!(tier_up_hook(cb, 0, &mut bad_argc), boa_engine::jit_internals::TierUpOutcome::Bail, "argc33 bail");
+        assert_eq!(LAYOUT_EXTRA, 100);
+        assert_eq!(DEOPT_SLOT, 98);
+        assert_eq!(SAFEPOINT_SLOT, 99);
+    }
 }
