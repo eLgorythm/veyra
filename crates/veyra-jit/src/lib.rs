@@ -338,4 +338,78 @@ mod tests {
         assert_eq!(COMPILES.load(std::sync::atomic::Ordering::SeqCst), 1);
         println!("security contract/masked/acc/bounds ok rc={rc}");
     }
+    #[test]
+    fn a1_a3_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        // A3: boolean return must be boolean, true and false.
+        for st in [&COMPILES,&HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function f(){ let s=0; for(let i=0;i<20000;i++){ s+=i; } return s>0; } let r=f(); (typeof r==='boolean' && r===true) ? 41 : 0;",
+        )).unwrap().as_number().unwrap();
+        println!("a3 true result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 41.0, "a3 return true boolean");
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a3 compiles");
+        COMPILES.store(0, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function f(){ let s=0; for(let i=0;i<20000;i++){ s+=i; } return s<0; } let r=f(); (r===false) ? 41 : 0;",
+        )).unwrap().as_number().unwrap();
+        println!("a3 false result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 41.0, "a3 return false boolean");
+        // A3 StrictEq guard: bool !== 1, bool === true inside native.
+        COMPILES.store(0, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function f(){ let s=0; for(let i=0;i<20000;i++){ s+=i; } let b=s>0; return (b===1) ? 0 : 41; } f();",
+        )).unwrap().as_number().unwrap();
+        println!("a3 stricteq result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 41.0, "a3 stricteq guard");
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a3 stricteq compiles");
+        // A1: first vs last alloc identity distinct through deopt restore.
+        for st in [&COMPILES,&HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function f(){ let a; let b; let s=0; for(let i=0;i<20000;i++){ let o={}; if(i===1000){a=o;} if(i===19999){b=o;} s+=i; } return (a!==b) ? 41 : 0; } f();",
+        )).unwrap().as_number().unwrap();
+        println!("a1 identity result={v} compiles={} helper={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 41.0, "a1 helper-root identity distinct");
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a1 compiles");
+        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 19000, "a1 helper allocs");
+        // A1 escape: returned alloc is the last one, survives GC loop after.
+        for st in [&COMPILES,&HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function f(){ let o; for(let i=0;i<200000;i++){ o={}; } return o; } let o=f(); o.x=41; function h(){ let s=0; for(let i=0;i<200000;i++){ s+=i; } return s; } h(); (typeof o==='object' && o.x===41) ? 41 : 0;",
+        )).unwrap().as_number().unwrap();
+        println!("a1 escape result={v} compiles={} helper={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 41.0, "a1 escape exact");
+        // A2 probe: Push/Pop-heavy hot expression, exact result either way.
+        COMPILES.store(0, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function f(){ let s=0; for(let i=0;i<20000;i++){ s += (i%2===0) ? i : -i; } return s; } f();",
+        )).unwrap().as_number().unwrap();
+        println!("a2 probe result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, -10000.0, "a2 probe exact");
+    }
+    #[test]
+    fn probe_ops() {
+        for (name, src) in [
+            ("pa3", "function pa3(){ let s=0; for(let i=0;i<2000;i++){ s+=i; } return s>0; } pa3();"),
+            ("pa1", "function pa1(){ let a; let b; let s=0; for(let i=0;i<2000;i++){ let o={}; if(i===1000){a=o;} if(i===1999){b=o;} s+=i; } return (a!==b) ? 41 : 0; } pa1();"),
+            ("pa2", "function pa2(){ let s=0; for(let i=0;i<2000;i++){ s += (i%2===0) ? i : -i; } return s; } pa2();"),
+        ] {
+            let mut ctx = Context::default();
+            ctx.eval(Source::from_bytes(src)).unwrap();
+            let handles = boa_engine::jit_internals::hot_code_block_handles();
+            let (cb, _, _) = handles.iter().find(|(_, n, _)| n == name).unwrap();
+            println!("== {name} rc={}", cb.jit_register_count());
+            for (pc, op, _ins) in boa_engine::jit_internals::InstructionIterator::new(cb.jit_bytecode()) {
+                println!("{pc} {op:?}");
+            }
+            println!("{name} compile_osr={:?} guarded0={:?}", TierUp::compile_osr(cb, 32).is_some(), TierUp::compile_osr_guarded(cb, 32, 0, 0).is_some());
+        }
+    }
 }

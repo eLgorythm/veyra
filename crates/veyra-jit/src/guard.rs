@@ -23,7 +23,7 @@ pub fn validate_instruction_bounds(
         let valid = match ins {
             StoreZero{dst}|StoreOne{dst}|StoreInt8{dst,..}|StoreInt16{dst,..}
             |StoreInt32{dst,..}|StoreFloat{dst,..}|StoreDouble{dst,..}
-            |StoreUndefined{dst}|StoreNan{dst}|StoreEmptyObject{dst}
+            |StoreUndefined{dst}|StoreNan{dst}|StoreEmptyObject{dst}|StoreTrue{dst}|StoreFalse{dst}
             |PopIntoRegister{dst}|SetRegisterFromAccumulator{dst} => ok(dst),
             Add{dst,lhs,rhs}|Sub{dst,lhs,rhs}|Mul{dst,lhs,rhs}|Div{dst,lhs,rhs}
             |LessThan{dst,lhs,rhs}|LessThanOrEq{dst,lhs,rhs}
@@ -84,20 +84,23 @@ pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_ar
             Add{dst,lhs,rhs}|Sub{dst,lhs,rhs}|Mul{dst,lhs,rhs}|Div{dst,lhs,rhs} =>
                 (vec![reg(*lhs),reg(*rhs)], Some((reg(*dst), st.may[reg(*lhs)]||st.may[reg(*rhs)]))),
             LessThan{dst,lhs,rhs}|LessThanOrEq{dst,lhs,rhs}|GreaterThan{dst,lhs,rhs}
-            |GreaterThanOrEq{dst,lhs,rhs}|Eq{dst,lhs,rhs}|StrictEq{dst,lhs,rhs}
-            |NotEq{dst,lhs,rhs}|StrictNotEq{dst,lhs,rhs} =>
-                (vec![reg(*lhs),reg(*rhs)], Some((reg(*dst), false))),
+            |GreaterThanOrEq{dst,lhs,rhs}|Eq{dst,lhs,rhs}|NotEq{dst,lhs,rhs} =>
+                (vec![reg(*lhs),reg(*rhs)], Some((reg(*dst), true))),
+            // StrictEq guard: masked operands allowed (identity/bool
+            // payload compare in native), result bool kind-4 = masked.
+            StrictEq{dst,lhs:_,rhs:_}|StrictNotEq{dst,lhs:_,rhs:_} =>
+                (vec![], Some((reg(*dst), true))),
             Inc{dst,src}|Dec{dst,src} =>
                 (vec![reg(*src)], Some((reg(*dst), st.may[reg(*src)]))),
             Move{dst,src} => (vec![], Some((reg(*dst), st.may[reg(*src)]))),
             Neg{value}|Pos{value} => (vec![reg(*value)], Some((reg(*value), st.may[reg(*value)]))),
-            JumpIfTrue{value,..}|JumpIfFalse{value,..} => (vec![reg(*value)], None),
+            JumpIfTrue{value:_,..}|JumpIfFalse{value:_,..} => (vec![], None),
             JumpIfNotLessThan{lhs,rhs,..}|JumpIfNotLessThanOrEqual{lhs,rhs,..}
             |JumpIfNotGreaterThan{lhs,rhs,..}|JumpIfNotGreaterThanOrEqual{lhs,rhs,..}
             |JumpIfNotEqual{lhs,rhs,..} => (vec![reg(*lhs),reg(*rhs)], None),
             StoreZero{dst}|StoreOne{dst}|StoreInt8{dst,..}|StoreInt16{dst,..}|StoreInt32{dst,..}
             |StoreFloat{dst,..}|StoreDouble{dst,..} => (vec![], Some((reg(*dst), false))),
-            StoreUndefined{dst}|StoreEmptyObject{dst} => (vec![], Some((reg(*dst), true))),
+            StoreUndefined{dst}|StoreEmptyObject{dst}|StoreTrue{dst}|StoreFalse{dst} => (vec![], Some((reg(*dst), true))),
             StoreNan{dst} => (vec![], Some((reg(*dst), false))),
             GetArgument{index,dst} => {
                 let ai = usize::from(*index);

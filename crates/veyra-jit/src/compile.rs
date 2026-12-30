@@ -1,5 +1,6 @@
 use boa_engine::jit_internals::{Bytecode, Instruction, InstructionIterator};
-use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MachMemFlags, StackSlotData, StackSlotKind};
+use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MachMemFlags, StackSlotData, StackSlotKind, Value};
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -24,6 +25,30 @@ impl Compiled {
 
 
 pub(crate) fn reg(r: boa_engine::jit_internals::RegisterOperand) -> usize { usize::from(r) }
+
+/// True (i8) iff v is a kind-nibble masked NaN (kind 1..=4).
+fn is_masked(b: &mut FunctionBuilder, v: Value) -> Value {
+    let bits = b.ins().bitcast(types::I64, MachMemFlags::new(), v);
+    let hi = b.ins().band_imm(bits, 0xFFFF_FFF0_0000_0000u64 as i64);
+    let base = b.ins().iconst(types::I64, boa_engine::jit_internals::MASKED_NAN_BASE as i64);
+    let hi_ok = b.ins().icmp(IntCC::Equal, hi, base);
+    let kind = b.ins().ushr_imm(bits, 20);
+    let kind = b.ins().band_imm(kind, 0xF);
+    let ge1 = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, kind, 1);
+    let le4 = b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, kind, 4);
+    let k_ok = b.ins().band(ge1, le4);
+    b.ins().band(hi_ok, k_ok)
+}
+/// Store boolean c as kind-4 masked NaN (payload 0/1) into slot.
+fn store_bool(b: &mut FunctionBuilder, slots: &[cranelift_codegen::ir::StackSlot], dst: usize, c: Value) {
+    let one = b.ins().iconst(types::I64, 1);
+    let zero = b.ins().iconst(types::I64, 0);
+    let payload = b.ins().select(c, one, zero);
+    let base = b.ins().iconst(types::I64, (boa_engine::jit_internals::MASKED_NAN_BASE | (4 << 20)) as i64);
+    let bits = b.ins().bor(base, payload);
+    let v = b.ins().bitcast(types::F64, MachMemFlags::new(), bits);
+    b.ins().stack_store(types::I64, v, slots[dst], 0);
+}
 
 /// Compile if every instruction is in the arithmetic subset; else None.
 pub fn compile(bytecode: &Bytecode, bytecode_len: usize, register_count: usize) -> Option<Compiled> {
@@ -51,7 +76,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             |Jump{..}|JumpIfTrue{..}|JumpIfFalse{..}
             |JumpIfNotLessThan{..}|JumpIfNotLessThanOrEqual{..}
             |JumpIfNotGreaterThan{..}|JumpIfNotGreaterThanOrEqual{..}|JumpIfNotEqual{..}
-            |IncrementLoopIteration|Return|StoreEmptyObject{..}|StoreUndefined{..}|StoreNan{..}|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
+            |IncrementLoopIteration|Return|StoreEmptyObject{..}|StoreUndefined{..}|StoreNan{..}|StoreTrue{..}|StoreFalse{..}|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
             _ => return None,
         }
     }
@@ -128,13 +153,43 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                 b.ins().jump(next, &[]);
             }}}
             macro_rules! cmp { ($dst:expr,$l:expr,$r:expr,$cc:expr) => {{
+                // A3: comparison result is boolean kind-4, not 1.0/0.0.
+                // Masked operand (bool/object/undefined) -> deopt spill
+                // at this pc; interpreter re-executes with real values.
                 let lv = load(&mut b, &slots, reg(*$l));
                 let rv = load(&mut b, &slots, reg(*$r));
+                let m = { let a = is_masked(&mut b, lv); let bb = is_masked(&mut b, rv); b.ins().bor(a, bb) };
+                let good = b.create_block(); let bad = b.create_block();
+                b.ins().brif(m, bad, &[], good, &[]);
+                b.switch_to_block(bad);
+                let pcv = b.ins().f64const(*pc as f64);
+                b.ins().stack_store(types::I64, pcv, slots[register_count+DEOPT_SLOT], 0);
+                b.ins().jump(exit, &[]);
+                b.switch_to_block(good);
                 let c = b.ins().fcmp($cc, lv, rv);
-                let one = b.ins().f64const(1.0);
-                let zero = b.ins().f64const(0.0);
-                let v = b.ins().select(c, one, zero);
-                b.ins().stack_store(types::I64, v, slots[reg(*$dst)], 0);
+                store_bool(&mut b, &slots, reg(*$dst), c);
+                b.ins().jump(next, &[]);
+            }}}
+            macro_rules! strict_cmp { ($dst:expr,$l:expr,$r:expr,$neg:expr) => {{
+                // A3 StrictEq guard: masked-aware. Bits equal + masked
+                // = same root/bool/undefined identity; masked vs numeric
+                // never strict-equal; numeric uses fcmp (+0===-0, NaN!==NaN).
+                let lv = load(&mut b, &slots, reg(*$l));
+                let rv = load(&mut b, &slots, reg(*$r));
+                let lb = b.ins().bitcast(types::I64, MachMemFlags::new(), lv);
+                let rb = b.ins().bitcast(types::I64, MachMemFlags::new(), rv);
+                let bits_eq = b.ins().icmp(IntCC::Equal, lb, rb);
+                let lm = is_masked(&mut b, lv);
+                let rm = is_masked(&mut b, rv);
+                let both_masked = b.ins().band(lm, rm);
+                let masked_eq = b.ins().band(bits_eq, both_masked);
+                let any_masked = b.ins().bor(lm, rm);
+                let num_eq = b.ins().fcmp(FCC::Equal, lv, rv);
+                let zero8 = b.ins().iconst(types::I8, 0);
+                let num_eq = b.ins().select(any_masked, zero8, num_eq);
+                let eq = b.ins().bor(masked_eq, num_eq);
+                let c = if $neg { let one8 = b.ins().iconst(types::I8, 1); b.ins().bxor(eq, one8) } else { eq };
+                store_bool(&mut b, &slots, reg(*$dst), c);
                 b.ins().jump(next, &[]);
             }}}
             use cranelift_codegen::ir::condcodes::FloatCC as FCC;
@@ -159,21 +214,30 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                 LessThanOrEq{dst,lhs,rhs} => cmp!(dst,lhs,rhs,FCC::LessThanOrEqual),
                 GreaterThan{dst,lhs,rhs} => cmp!(dst,lhs,rhs,FCC::GreaterThan),
                 GreaterThanOrEq{dst,lhs,rhs} => cmp!(dst,lhs,rhs,FCC::GreaterThanOrEqual),
-                Eq{dst,lhs,rhs}|StrictEq{dst,lhs,rhs} => cmp!(dst,lhs,rhs,FCC::Equal),
-                NotEq{dst,lhs,rhs}|StrictNotEq{dst,lhs,rhs} => cmp!(dst,lhs,rhs,FCC::NotEqual),
+                Eq{dst,lhs,rhs} => cmp!(dst,lhs,rhs,FCC::Equal),
+                NotEq{dst,lhs,rhs} => cmp!(dst,lhs,rhs,FCC::NotEqual),
+                StrictEq{dst,lhs,rhs} => strict_cmp!(dst,lhs,rhs,false),
+                StrictNotEq{dst,lhs,rhs} => strict_cmp!(dst,lhs,rhs,true),
                 Jump{address} => { b.ins().jump(blocks[&(address.as_u32() as usize)],&[]); }
-                JumpIfTrue{address,value} => {
+                JumpIfTrue{address,value}|JumpIfFalse{address,value} => {
+                    // Masked truthiness: kind3 undefined=false, kind4
+                    // payload, kind1/2 object=true. Numeric: nz && !NaN.
                     let v=load(&mut b,&slots,reg(*value)); let z=b.ins().f64const(0.0);
                     let nz=b.ins().fcmp(FCC::NotEqual,v,z);
                     let nn=b.ins().fcmp(FCC::Equal,v,v);
-                    let c=b.ins().band(nz,nn);
-                    b.ins().brif(c,blocks[&(address.as_u32() as usize)],&[],next,&[]);
-                }
-                JumpIfFalse{address,value} => {
-                    let v=load(&mut b,&slots,reg(*value)); let z=b.ins().f64const(0.0);
-                    let eq=b.ins().fcmp(FCC::Equal,v,z);
-                    let nan=b.ins().fcmp(FCC::NotEqual,v,v);
-                    let c=b.ins().bor(eq,nan);
+                    let num_c=b.ins().band(nz,nn);
+                    let bits=b.ins().bitcast(types::I64, MachMemFlags::new(), v);
+                    let kind=b.ins().ushr_imm(bits,20); let kind=b.ins().band_imm(kind,0xF);
+                    let payload=b.ins().band_imm(bits,0xF_FFFF);
+                    let is4=b.ins().icmp_imm(IntCC::Equal,kind,4);
+                    let is3=b.ins().icmp_imm(IntCC::Equal,kind,3);
+                    let pay_nz=b.ins().icmp_imm(IntCC::NotEqual,payload,0);
+                    let one8=b.ins().iconst(types::I8,1); let zero8=b.ins().iconst(types::I8,0);
+                    let masked_c=b.ins().select(is3,zero8,one8);
+                    let masked_c=b.ins().select(is4,pay_nz,masked_c);
+                    let m=is_masked(&mut b,v);
+                    let truthy=b.ins().select(m,masked_c,num_c);
+                    let c=if matches!(ins, JumpIfTrue{..}) { truthy } else { b.ins().bxor(truthy,one8) };
                     b.ins().brif(c,blocks[&(address.as_u32() as usize)],&[],next,&[]);
                 }
                 JumpIfNotLessThan{address,lhs,rhs} => {
@@ -263,17 +327,24 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                         _ => -1,
                     };
                     let d2 = b.ins().iconst(types::I64, d2);
-                    b.ins().call(al_ref, &[d, d2]);
+                    let call = b.ins().call(al_ref, &[d, d2]);
+                    let idx = b.inst_results(call)[0];
                     for (i, sl) in slots.iter().enumerate() {
                         let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
                         b.ins().stack_store(types::I64, v, *sl, 0);
                     }
-                    let nan=b.ins().f64const(boa_engine::jit_internals::masked_nan(1, reg(*dst)));
+                    // A1: fresh payload from unique append index.
+                    let idx = b.ins().band_imm(idx, 0xF_FFFF);
+                    let base = b.ins().iconst(types::I64, (boa_engine::jit_internals::MASKED_NAN_BASE | (1 << 20)) as i64);
+                    let bits = b.ins().bor(base, idx);
+                    let nan = b.ins().bitcast(types::F64, MachMemFlags::new(), bits);
                     b.ins().stack_store(types::I64, nan,slots[reg(*dst)],0);
                     b.ins().jump(next,&[]);
                 }
                 StoreUndefined{dst} => { let v=b.ins().f64const(boa_engine::jit_internals::masked_nan(3, 0)); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 StoreNan{dst} => { let v=b.ins().f64const(f64::NAN); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
+                StoreTrue{dst} => { let v=b.ins().f64const(boa_engine::jit_internals::masked_nan(4, 1)); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
+                StoreFalse{dst} => { let v=b.ins().f64const(boa_engine::jit_internals::masked_nan(4, 0)); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 CheckReturn => { b.ins().jump(next,&[]); }
                 IncrementLoopIteration => {
                     // Guard back-edge: written register NaN -> deopt spill.
