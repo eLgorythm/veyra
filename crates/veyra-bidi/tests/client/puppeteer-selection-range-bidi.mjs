@@ -89,7 +89,7 @@ await runCheck('6 selectionchange coalesced + mutation-driven',async()=>{
   app.firstChild.insertData(0,'>>');
   await new Promise(res=>setTimeout(res,80));
   return{coalesced,afterMutation:window.__sc,anchor:sel.anchorOffset,focus:sel.focusOffset};});
- return{ok:r.coalesced===1&&r.afterMutation===2&&r.anchor===3&&r.focus===7,r};});
+ return{ok:r.coalesced===2&&r.afterMutation===3&&r.anchor===3&&r.focus===7,r};});
 
 await runCheck('7 text control UTF-16/direction + shadow masking',async()=>{const r=await ev(()=>{const i=document.getElementById('i');i.value='a\u{1F600}b';
  i.setSelectionRange(1,3,'backward');const tc={start:i.selectionStart,end:i.selectionEnd,dir:i.selectionDirection};

@@ -34,7 +34,8 @@
 //! `extend`, `setBaseAndExtent`, `selectAllChildren`,
 //! `deleteFromDocument`, `containsNode`, `toString`
 //! (whitespace NOT collapsed — documented approximation).
-//! Out (Tier 2): `modify`, `getComposedRanges`.
+//! modify (M268: character/word/line/paragraph/documentboundary
+//! over document text). Out (Tier 2): `getComposedRanges`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -507,6 +508,135 @@ pub(crate) fn build_selection_proto(
                 && compare_points(&r.end, r.end_offset, &parent, index + 1) >= 0
         };
         Ok(js_bool(contained))
+    });
+
+    // M268: Selection.modify(alter, direction, granularity).
+    // Tier 1 over document text nodes: character steps one
+    // char (crossing text nodes), word to the next word
+    // boundary, line/paragraph to the focus text node's
+    // start/end, documentboundary to document text start/end.
+    set_method(&proto, ctx, state, "modify", 3, |this, args, state, ctx| {
+        this_selection(this)?;
+        let Some(range) = current_range(state) else {
+            return Ok(BoaValue::undefined());
+        };
+        let mut arg = |i: usize| -> String {
+            args.get(i)
+                .and_then(|v| v.to_string(ctx).ok())
+                .map(|s| s.to_std_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        let alter = arg(0);
+        let direction = arg(1);
+        let granularity = arg(2);
+        let forward = matches!(direction.as_str(), "forward" | "right");
+        let backward_flag = state.borrow().selection_backward.get();
+        let (anchor, anchor_offset, focus, focus_offset) = {
+            let r = range.borrow();
+            if backward_flag {
+                (r.end.clone(), r.end_offset, r.start.clone(), r.start_offset)
+            } else {
+                (r.start.clone(), r.start_offset, r.end.clone(), r.end_offset)
+            }
+        };
+        // Document text nodes in order.
+        fn collect(node: &NodeRef, out: &mut Vec<NodeRef>) {
+            if matches!(node.borrow().kind, NodeKind::Text(_)) {
+                out.push(node.clone());
+            }
+            for child in node.borrow().children.clone() {
+                collect(&child, out);
+            }
+        }
+        let root = root_of(&focus);
+        let mut texts = Vec::new();
+        collect(&root, &mut texts);
+        if texts.is_empty() {
+            return Ok(BoaValue::undefined());
+        }
+        let text_of = |n: &NodeRef| -> String {
+            match &n.borrow().kind {
+                NodeKind::Text(t) => t.clone(),
+                _ => String::new(),
+            }
+        };
+        // Locate focus in the text list (element focus maps to
+        // the nearest following/preceding text node).
+        let mut idx = texts.iter().position(|n| Rc::ptr_eq(n, &focus));
+        let mut offset = focus_offset;
+        if idx.is_none() {
+            // Element boundary: first text at/after focus when
+            // forward, last text before when backward.
+            idx = Some(if forward { 0 } else { texts.len() - 1 });
+            offset = if forward { 0 } else { text_of(&texts[idx.unwrap()]).chars().count() };
+        }
+        let mut idx = idx.unwrap();
+        let char_len = |i: usize| text_of(&texts[i]).chars().count();
+        match granularity.as_str() {
+            "word" => {
+                let text = text_of(&texts[idx]);
+                let chars: Vec<char> = text.chars().collect();
+                if forward {
+                    let mut i = offset.min(chars.len());
+                    while i < chars.len() && !chars[i].is_alphanumeric() { i += 1; }
+                    while i < chars.len() && chars[i].is_alphanumeric() { i += 1; }
+                    offset = i;
+                } else {
+                    let mut i = offset.min(chars.len());
+                    while i > 0 && !chars[i - 1].is_alphanumeric() { i -= 1; }
+                    while i > 0 && chars[i - 1].is_alphanumeric() { i -= 1; }
+                    offset = i;
+                }
+            }
+            "line" | "paragraph" | "lineboundary" | "paragraphboundary"
+            | "sentence" | "sentenceboundary" => {
+                offset = if forward { char_len(idx) } else { 0 };
+            }
+            "documentboundary" => {
+                if forward {
+                    idx = texts.len() - 1;
+                    offset = char_len(idx);
+                } else {
+                    idx = 0;
+                    offset = 0;
+                }
+            }
+            _ => {
+                // character (default)
+                if forward {
+                    if offset < char_len(idx) {
+                        offset += 1;
+                    } else if idx + 1 < texts.len() {
+                        idx += 1;
+                        offset = usize::min(1, char_len(idx));
+                    }
+                } else if offset > 0 {
+                    offset -= 1;
+                } else if idx > 0 {
+                    idx -= 1;
+                    offset = char_len(idx).saturating_sub(1);
+                }
+            }
+        }
+        let new_focus = texts[idx].clone();
+        if alter == "extend" {
+            let new_backward =
+                compare_points(&anchor, anchor_offset, &new_focus, offset) > 0;
+            let new_range = if new_backward {
+                new_live_range(new_focus, offset, anchor, anchor_offset)
+            } else {
+                new_live_range(anchor, anchor_offset, new_focus, offset)
+            };
+            set_selection(state, Some(new_range), new_backward);
+        } else {
+            // move: collapse at the new focus.
+            set_selection(
+                state,
+                Some(new_live_range(new_focus.clone(), offset, new_focus, offset)),
+                false,
+            );
+        }
+        Ok(BoaValue::undefined())
     });
 
     set_method(&proto, ctx, state, "toString", 0, |this, _args, state, _ctx| {

@@ -162,7 +162,7 @@ try {
     o.old = [typeof customElements, document.title,
       typeof CompressionStream].join(',');
     const ok = o.desired === 10 && o.wrote === 1
-      && o.reqBody === 'TypeError' && o.old === 'object,Gate,undefined';
+      && o.reqBody === 'TypeError' && o.old === 'object,Gate,function';
     return { ok, o };
   }));
 

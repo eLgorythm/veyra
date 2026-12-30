@@ -229,7 +229,7 @@ try {
 
     // (7) Back across same-fragment entries: popstate, NO hashchange.
     await evalNav(page, () => history.back());
-    await waitFor(page, psLog, 'ps;', '7 popstate fired on same-fragment back');
+    await waitFor(page, psLog, 'ps;ps;ps;ps;', '7 popstate fired on same-fragment back');
     eq(await page.evaluate(() => window.location.href), `${base}/#trav1`, '7 landed on #trav1');
     eq(await page.evaluate(hcLog), logAfter4, '7 same-fragment back fires no hashchange');
 
@@ -241,7 +241,7 @@ try {
       logAfter4 + hcRec(`${base}/#trav1`, `${base}/#replaced`),
       '8 back across fragment change fires',
     );
-    eq(await page.evaluate(psLog), 'ps;ps;', '8 popstate fired on both backs');
+    eq(await page.evaluate(psLog), 'ps;'.repeat(5), '8 popstate fired on clicks and both backs');
     eq(
       await page.evaluate(() => window.location.href),
       `${base}/#replaced`,

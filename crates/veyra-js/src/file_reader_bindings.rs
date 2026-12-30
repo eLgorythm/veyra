@@ -15,8 +15,10 @@
 //! never in plain Rust state (the empty `Trace` stays sound).
 //! `error` is always `null` in Tier 1 (the only failure — a
 //! non-`Blob` argument — throws synchronously instead).
-//! `progress` is NOT fired (the read is one step — documented,
-//! not faked). `abort()` while LOADING cancels the queued job
+//! M268: `progress` fires once with loaded=total=size (the
+//! read is one step, but the event sequence loadstart ->
+//! progress -> load -> loadend matches Chrome); every
+//! FileReader event is a ProgressEvent. `abort()` while LOADING cancels the queued job
 //! (the job checks the flag and stays silent) and fires
 //! `abort` + `loadend` synchronously, like XHR's `abort()`.
 //! Base64 is hand-rolled (~20 lines, standard alphabet — no
@@ -36,7 +38,7 @@ use boa_gc::{custom_trace, Finalize, Trace};
 use crate::bindings::{
     call_listener_callback, define_accessor, delete_from_refs, get_from_refs, js_bool, js_str,
     native_fn, next_ref_id, parse_listener_options, set_method, store_in_refs, this_event_state,
-    throw_dom_exception, type_error, wrap_event, EventState,
+    throw_dom_exception, type_error, wrap_progress_event, EventState,
 };
 use crate::blob_bindings::{blob_of, make_array_buffer, BlobData};
 use crate::runtime::{boa_error_to_js, HostState, JsError, ListenerEntry};
@@ -191,6 +193,18 @@ fn dispatch_reader_event(
     reader_state: &Rc<RefCell<FileReaderState>>,
     event_type: &str,
 ) {
+    dispatch_reader_progress(ctx, state, reader_obj, reader_state, event_type, 0, 0)
+}
+
+fn dispatch_reader_progress(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+    reader_obj: &JsObject,
+    reader_state: &Rc<RefCell<FileReaderState>>,
+    event_type: &str,
+    loaded: u64,
+    total: u64,
+) {
     let event_state = Rc::new(RefCell::new(EventState::new(
         event_type.to_string(),
         false,
@@ -198,7 +212,7 @@ fn dispatch_reader_event(
         false,
     )));
     event_state.borrow_mut().is_trusted = true;
-    let event_obj = wrap_event(event_state.clone(), ctx, state);
+    let event_obj = wrap_progress_event(event_state.clone(), loaded, total, ctx, state);
     dispatch_reader_event_state(
         ctx,
         state,
@@ -294,7 +308,8 @@ fn schedule_read_delivery(
                     state2.borrow_mut().host_jobs_run += 1;
                     return Ok(BoaValue::undefined());
                 };
-                dispatch_reader_event(ctx, &state2, &reader_obj, &reader_state2, "loadstart");
+                let total = blob.bytes.len() as u64;
+                dispatch_reader_progress(ctx, &state2, &reader_obj, &reader_state2, "loadstart", 0, total);
                 if reader_state2.borrow().cancelled {
                     state2.borrow_mut().host_jobs_run += 1;
                     return Ok(BoaValue::undefined());
@@ -312,9 +327,10 @@ fn schedule_read_delivery(
                 };
                 let id = reader_state2.borrow().id;
                 store_in_refs(&state2, &format!("__filereader_result_{id}"), result, ctx);
+                dispatch_reader_progress(ctx, &state2, &reader_obj, &reader_state2, "progress", total, total);
                 reader_state2.borrow_mut().ready_state = 2;
-                dispatch_reader_event(ctx, &state2, &reader_obj, &reader_state2, "load");
-                dispatch_reader_event(ctx, &state2, &reader_obj, &reader_state2, "loadend");
+                dispatch_reader_progress(ctx, &state2, &reader_obj, &reader_state2, "load", total, total);
+                dispatch_reader_progress(ctx, &state2, &reader_obj, &reader_state2, "loadend", total, total);
                 state2.borrow_mut().host_jobs_run += 1;
                 Ok(BoaValue::undefined())
             },

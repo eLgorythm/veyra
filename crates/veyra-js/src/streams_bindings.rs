@@ -196,7 +196,8 @@ mod tests {
         ] {
             assert!(STREAM_GLOBALS.contains(&required), "{required}");
         }
-        // Honest absence: no BYOB/compression constructors.
+        // Honest absence: no BYOB constructor (compression
+        // landed M268 as its own global, not a stream global).
         assert!(!STREAM_GLOBALS.contains(&"CompressionStream"));
         assert!(!STREAM_GLOBALS.contains(&"ReadableStreamBYOBReader"));
     }

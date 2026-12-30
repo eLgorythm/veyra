@@ -1871,6 +1871,10 @@ pub struct SharedDocState {
     /// node pointer → message (absent = ""). Shared across
     /// the tab's realms like `input_state`.
     pub(crate) custom_validity: HashMap<usize, String>,
+    /// M268: pointer capture map, pointerId -> capture target
+    /// (`setPointerCapture`). Engine pointer events retarget
+    /// to the capture node; implicit release on pointerup.
+    pub(crate) pointer_captures: HashMap<i64, NodeRef>,
     /// Clipboard store (M147): the per-browser-context
     /// in-memory text, installed by the engine
     /// (`BoaRuntime::set_clipboard_store`) into every fresh
@@ -2278,6 +2282,7 @@ impl Default for SharedDocState {
             media_state: HashMap::new(),
             output_state: HashMap::new(),
             custom_validity: HashMap::new(),
+            pointer_captures: HashMap::new(),
             clipboard: None,
             mutated: false,
             mutation_generation: Rc::new(Cell::new(0)),
@@ -6080,6 +6085,18 @@ impl BoaRuntime {
                 &mut self.context, &self.state, target, result, pre, true,
             );
         }
+        // M268: implicit pointer-capture release after
+        // pointerup / pointercancel.
+        if matches!(event_type, "pointerup" | "pointercancel") {
+            let released = self.state.borrow().shared.borrow_mut()
+                .pointer_captures.remove(&1);
+            if let Some(node) = released {
+                crate::events::dispatch_js_event(
+                    &mut self.context, &self.state, &node,
+                    "lostpointercapture", true, false,
+                );
+            }
+        }
         result
     }
 
@@ -6171,6 +6188,23 @@ impl BoaRuntime {
                 &self.state, &mut self.context, target,
             );
         }
+        // M268: pointer capture retargeting — while a capture
+        // is held (mouse pointerId 1), pointer + compat mouse
+        // events target the capture node, not the hit node.
+        let capture_target = if event_type.starts_with("pointer")
+            || event_type.starts_with("mouse")
+            || matches!(event_type, "click" | "dblclick" | "contextmenu" | "auxclick")
+        {
+            self.state.borrow().shared.borrow()
+                .pointer_captures.get(&1).cloned()
+        } else {
+            None
+        };
+        let target_owned;
+        let target = match &capture_target {
+            Some(node) => { target_owned = node.clone(); &target_owned }
+            None => target,
+        };
         use crate::bindings::{get_from_refs, wrap_event_with_proto, EventState};
         let Some(proto) = get_from_refs(&self.state, "__mouse_event_proto", &mut self.context)
             .and_then(|v| v.as_object())
@@ -6257,7 +6291,7 @@ impl BoaRuntime {
             None => BoaValue::null(),
         };
         if event_obj
-            .set(JsString::from("state"), boa_state, false, &mut self.context)
+            .set(JsString::from("__state"), boa_state, false, &mut self.context)
             .is_err()
         {
             return false;
@@ -6294,7 +6328,7 @@ impl BoaRuntime {
         let event_obj = wrap_event(event_state.clone(), &mut self.context, &self.state);
         if event_obj
             .set(
-                JsString::from("oldURL"),
+                JsString::from("__oldURL"),
                 BoaValue::from(JsString::from(old_url)),
                 false,
                 &mut self.context,
@@ -6305,7 +6339,7 @@ impl BoaRuntime {
         }
         if event_obj
             .set(
-                JsString::from("newURL"),
+                JsString::from("__newURL"),
                 BoaValue::from(JsString::from(new_url)),
                 false,
                 &mut self.context,

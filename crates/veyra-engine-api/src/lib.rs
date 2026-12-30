@@ -5080,7 +5080,7 @@ impl Engine {
                 self.browser.active_tab().history.current_index(),
             ) {
                 if let Some(slot) = states.get_mut(index) {
-                    *slot = prev_state;
+                    *slot = prev_state.clone();
                 }
             }
         }
@@ -5102,6 +5102,13 @@ impl Engine {
                 runtime.set_history_index(
                     self.browser.active_tab().history.current_index().unwrap_or(0),
                 );
+                // M268: a fragment navigation is a same-document
+                // navigation — `popstate` fires BEFORE
+                // `hashchange` (hash routers like React Router's
+                // hash history listen to popstate only; plain
+                // <a href="#/active"> filters never updated
+                // without it — React TodoMVC bench finding).
+                runtime.dispatch_popstate(prev_state.as_ref());
                 // M102: `hashchange` fires only when the
                 // fragment actually changed — guaranteed here
                 // by the early return above. The old URL is the

@@ -680,6 +680,9 @@ pub(crate) fn install_custom_elements(
         }
         let document_root = state.borrow().shared.borrow().document_root.clone();
         veyra_dom::reactions::register_defined(&document_root, &name);
+        // M268: :defined matching changed — cached styles
+        // computed before define are stale.
+        crate::bindings::bump_style_generation(state);
         // Resolve whenDefined waiters.
         let waiters: Vec<u64> = {
             let mut st = state.borrow_mut();

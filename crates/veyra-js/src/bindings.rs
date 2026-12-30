@@ -2134,12 +2134,53 @@ pub(crate) fn wrap_event(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
 ) -> JsObject {
-    let proto = match get_from_refs(state, "__event_proto", ctx)
-        .and_then(|v| v.as_object())
-    {
-        Some(proto) => proto,
-        None => panic!("event prototype not installed"),
+    // M268: a fresh dispatched event carries its spec
+    // interface prototype, not plain Event — script
+    // `element.click()` is a MouseEvent (button 0, modifiers
+    // false; React Router's Link rejects `button ===
+    // undefined`, which broke hash-filter navigation).
+    // Constructor-made events keep their own proto via
+    // `wrap_event_with_proto`; this is only the fresh path.
+    let key = match event_state.borrow().event_type.as_str() {
+        "click" | "dblclick" | "mousedown" | "mouseup" | "mousemove"
+        | "mouseover" | "mouseout" | "mouseenter" | "mouseleave"
+        | "contextmenu" | "auxclick" => "__mouse_event_proto",
+        "pointerdown" | "pointerup" | "pointermove" | "pointerover"
+        | "pointerout" | "pointerenter" | "pointerleave"
+        | "pointercancel" | "gotpointercapture"
+        | "lostpointercapture" => "__pointer_event_proto",
+        "wheel" => "__wheel_event_proto",
+        "keydown" | "keyup" | "keypress" => "__keyboard_event_proto",
+        "input" | "beforeinput" => "__input_event_proto",
+        "focus" | "blur" | "focusin" | "focusout" => "__focus_event_proto",
+        "hashchange" => "__hash_change_event_proto",
+        "popstate" => "__pop_state_event_proto",
+        "touchstart" | "touchend" | "touchmove" | "touchcancel" => {
+            "__touch_event_proto"
+        }
+        _ => "__event_proto",
     };
+    let proto = get_from_refs(state, key, ctx)
+        .and_then(|v| v.as_object())
+        .or_else(|| {
+            get_from_refs(state, "__event_proto", ctx).and_then(|v| v.as_object())
+        })
+        .expect("event prototype not installed");
+    wrap_event_with_proto(event_state, &proto, ctx)
+}
+
+/// M268: plain `Event` wrapper — constructor-made events
+/// keep Event.prototype regardless of type (`new
+/// Event('click').button === undefined` in Chrome); only
+/// fresh dispatched events get the spec interface proto.
+pub(crate) fn wrap_plain_event(
+    event_state: Rc<RefCell<EventState>>,
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> JsObject {
+    let proto = get_from_refs(state, "__event_proto", ctx)
+        .and_then(|v| v.as_object())
+        .expect("event prototype not installed");
     wrap_event_with_proto(event_state, &proto, ctx)
 }
 
@@ -3062,6 +3103,62 @@ fn build_node_proto(
         Ok(BoaValue::undefined())
     });
 
+    // M268: pointer capture (Pointer Events). Capture map
+    // lives in shared state; engine pointer/mouse dispatch
+    // retargets to the capture node and implicitly releases
+    // after pointerup/pointercancel (runtime.rs).
+    set_method(&proto, ctx, state, "setPointerCapture", 1, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let id = args.first().map(|v| v.to_number(ctx)).transpose()
+            .map_err(|e| e)?.unwrap_or(0.0) as i64;
+        let old = {
+            let shared = state.borrow().shared.clone();
+            let mut sh = shared.borrow_mut();
+            sh.pointer_captures.insert(id, node.clone())
+        };
+        if let Some(old) = old {
+            if !std::rc::Rc::ptr_eq(&old, &node) {
+                crate::events::dispatch_js_event(ctx, state, &old, "lostpointercapture", true, false);
+            } else {
+                return Ok(BoaValue::undefined());
+            }
+        }
+        crate::events::dispatch_js_event(ctx, state, &node, "gotpointercapture", true, false);
+        Ok(BoaValue::undefined())
+    });
+    set_method(&proto, ctx, state, "releasePointerCapture", 1, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let id = args.first().map(|v| v.to_number(ctx)).transpose()
+            .map_err(|e| e)?.unwrap_or(0.0) as i64;
+        let held = {
+            let shared = state.borrow().shared.clone();
+            let sh = shared.borrow();
+            sh.pointer_captures.get(&id)
+                .map(|n| std::rc::Rc::ptr_eq(n, &node))
+                .unwrap_or(false)
+        };
+        if !held {
+            return Err(throw_named(ctx, "NotFoundError",
+                "releasePointerCapture: pointer is not captured by this element"));
+        }
+        {
+            let shared = state.borrow().shared.clone();
+            shared.borrow_mut().pointer_captures.remove(&id);
+        }
+        crate::events::dispatch_js_event(ctx, state, &node, "lostpointercapture", true, false);
+        Ok(BoaValue::undefined())
+    });
+    set_method(&proto, ctx, state, "hasPointerCapture", 1, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let id = args.first().map(|v| v.to_number(ctx)).transpose()
+            .map_err(|e| e)?.unwrap_or(0.0) as i64;
+        let shared = state.borrow().shared.clone();
+        let held = shared.borrow().pointer_captures.get(&id)
+            .map(|n| std::rc::Rc::ptr_eq(n, &node))
+            .unwrap_or(false);
+        Ok(js_bool(held))
+    });
+
     // -- accessors --
     let get = native_fn(ctx, "get nodeType", 0, state, |this, _args, _state, _ctx| {
         let node = this_node(this)?;
@@ -3241,6 +3338,55 @@ fn build_node_proto(
         Ok(BoaValue::undefined())
     });
     define_accessor(&proto, "innerHTML", Some(get), Some(set), ctx)?;
+    // M268: `getHTML()` / `setHTMLUnsafe()` (DOM Parsing
+    // update). Tier 1: getHTML serializes light-DOM children
+    // exactly like innerHTML; serializable shadow-root
+    // serialization is the documented remainder.
+    // setHTMLUnsafe is the innerHTML fragment parse (the
+    // "unsafe" name = no sanitizer, which we do not have).
+    set_method(&proto, ctx, state, "getHTML", 0, |this, _args, _state, _ctx| {
+        let node = this_node(this)?;
+        Ok(js_str(&inner_html(&node)))
+    });
+    set_method(&proto, ctx, state, "setHTMLUnsafe", 1, |this, args, state, ctx| {
+        let node = this_node(this)?;
+        let html = arg_string_null_empty(args, 0, ctx)?;
+        let tag = match node.borrow().tag_name().map(|t| t.to_string()) {
+            Some(tag) => tag,
+            None if node.borrow().is_shadow_root() => shadow_host(&node)
+                .and_then(|host| host.borrow().tag_name().map(|t| t.to_string()))
+                .unwrap_or_else(|| "div".to_string()),
+            None if matches!(node.borrow().kind, NodeKind::DocumentFragment) => {
+                "div".to_string()
+            }
+            None => return Ok(BoaValue::undefined()),
+        };
+        let fragment = parse_fragment(&html, &tag);
+        let old_children = node.borrow().children.clone();
+        clear_children(&node);
+        let mut added = Vec::new();
+        for child in fragment {
+            if append_child(&node, child.clone()).is_ok() {
+                added.push(child);
+            }
+        }
+        veyra_dom::attach_declarative_shadow_roots(&node);
+        mark_mutated(state);
+        if !old_children.is_empty() || !added.is_empty() {
+            record_dom_mutation(
+                state,
+                ctx,
+                MutationEvent::ChildList {
+                    target: node.clone(),
+                    added,
+                    removed: old_children,
+                    previous_sibling: None,
+                    next_sibling: None,
+                },
+            );
+        }
+        Ok(BoaValue::undefined())
+    });
     // M129: `outerHTML` (getter-only — the setter is a follow-up).
     // Same shape as the `innerHTML` getter above, on the same
     // Node prototype: `outer_html` serializes the node including
@@ -12790,7 +12936,7 @@ pub(crate) fn build_event_constructor(
         let event_state = Rc::new(RefCell::new(EventState::new(
             event_type, bubbles, cancelable, composed,
         )));
-        Ok(BoaValue::from(wrap_event(event_state, ctx, state)))
+        Ok(BoaValue::from(wrap_plain_event(event_state, ctx, state)))
     });
     let ctor = FunctionObjectBuilder::new(ctx.realm(), native)
         .name("Event")
@@ -16469,6 +16615,8 @@ pub(crate) fn install_globals(
     crate::eventsource_bindings::install_event_source_lazy(ctx, state)?;
     // M261: Cache Storage Tier 1 (window only).
     crate::cache_bindings::install_caches(ctx, state)?;
+    // M268: cookieStore + Compression/DecompressionStream.
+    crate::m268_bindings::install_m268(ctx, state)?;
 
     // `Worker` (M120): Tier 1 dedicated workers — the
     // constructor queues a deferred create action for the
