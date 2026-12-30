@@ -154,9 +154,8 @@ A Cranelift-based JIT for the Boa JavaScript engine is under
 active development on the `veyra-jit` branch (crate `veyra-jit`,
 Boa fork `eLgorythm/boa` branch `veyra-boa`, feature-gated off by
 default). Phase 1 (arithmetic tier-up, guard/deopt, GC safepoints)
-and Phase 2 (runtime helpers) are committed there; Phase 3 (GC
-integration + full deopt) and a module-split refactor are in
-verification. `main` still runs the interpreter only — no JIT
+and Phase 2 (runtime helpers) are committed there; Phase 3 (GC integration + full deopt), module-split
+refactor and security patches are committed there. `main` still runs the interpreter only — no JIT
 claim is made for release builds yet.
 
 ## Benchmarks
