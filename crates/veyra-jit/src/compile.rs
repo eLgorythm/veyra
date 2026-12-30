@@ -57,8 +57,8 @@ pub fn compile(bytecode: &Bytecode, bytecode_len: usize, register_count: usize) 
 /// OSR compile: entry jumps to `entry_pc` block instead of first pc.
 /// Register layout total register_file_len(rc)=rc+100: regs, acc@rc,
 /// 64 stack, sp@rc+65, args@rc+66..rc+98, deopt@rc+98, safepoint@rc+99.
-pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>) -> Option<Compiled> { compile_osr_masked(bytecode, bytecode_len, register_count, entry_pc, 0, 0) }
-pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>, mask_regs: u64, mask_args: u32) -> Option<Compiled> {
+pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>) -> Option<Compiled> { compile_osr_masked(bytecode, bytecode_len, register_count, entry_pc, 0, 0, u64::MAX) }
+pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>, mask_regs: u64, mask_args: u32, budget: u64) -> Option<Compiled> {
     if bytecode_len > MAX_BYTECODE_BYTES || register_count > MAX_REGISTERS { return None; }
     let instrs: Vec<(usize, Instruction)> = InstructionIterator::new(bytecode)
         .map(|(pc, _op, ins)| (pc, ins)).collect();
@@ -114,14 +114,18 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
         let al_ref = module.declare_func_in_func(al_id, b.func);
         // Spill-all: one stack slot per register, loaded from / stored to regs[].
         let total = register_file_len(register_count);
-        let slots: Vec<_> = (0..total).map(|_| {
+        // A5: one native-only budget slot past the register file.
+        let slots: Vec<_> = (0..=total).map(|_| {
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0))
         }).collect();
-        for (i, s) in slots.iter().enumerate() {
+        for (i, s) in slots[..total].iter().enumerate() {
             let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
             b.ins().stack_store(types::I64, v, *s, 0);
         }
         { let z=b.ins().f64const(0.0); b.ins().stack_store(types::I64, z, slots[register_count+SAFEPOINT_SLOT], 0); }
+        // A5 budget: exact integer f64 up to 2^53; larger = infinity.
+        { let bv = if budget <= (1u64 << 53) { budget as f64 } else { f64::INFINITY };
+          let v=b.ins().f64const(bv); b.ins().stack_store(types::I64, v, slots[total], 0); }
         // A4: deopt slot sentinel = plain NaN (no deopt). A deopt
         // stores its pc (0 included); exit status reads the sentinel,
         // never pc != 0, so deopt at pc 0 is not read as Completed.
@@ -275,7 +279,11 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     let z=b.ins().f64const(0.0); let lim=b.ins().f64const(STACK_SLOTS as f64);
                     let ge=b.ins().fcmp(FCC::GreaterThanOrEqual,sp,z);
                     let lt=b.ins().fcmp(FCC::LessThan,sp,lim);
-                    let ok=b.ins().band(ge,lt);
+                    // A7: fractional sp names no slot; deopt, never trunc.
+                    let spi0=b.ins().fcvt_to_sint(types::I64, sp);
+                    let spb=b.ins().fcvt_from_sint(types::F64, spi0);
+                    let int_ok=b.ins().fcmp(FCC::Equal,sp,spb);
+                    let ok=b.ins().band(ge,lt); let ok=b.ins().band(ok,int_ok);
                     let good=b.create_block(); let bad=b.create_block();
                     b.ins().brif(ok,good,&[],bad,&[]);
                     b.switch_to_block(bad);
@@ -298,7 +306,10 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     let z=b.ins().f64const(0.0); let lim=b.ins().f64const((STACK_SLOTS+1) as f64);
                     let gt=b.ins().fcmp(FCC::GreaterThan,sp,z);
                     let le=b.ins().fcmp(FCC::LessThanOrEqual,sp,lim);
-                    let ok=b.ins().band(gt,le);
+                    let spi0=b.ins().fcvt_to_sint(types::I64, sp);
+                    let spb=b.ins().fcvt_from_sint(types::F64, spi0);
+                    let int_ok=b.ins().fcmp(FCC::Equal,sp,spb);
+                    let ok=b.ins().band(gt,le); let ok=b.ins().band(ok,int_ok);
                     let good=b.create_block(); let bad=b.create_block();
                     b.ins().brif(ok,good,&[],bad,&[]);
                     b.switch_to_block(bad);
@@ -319,7 +330,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                 SetAccumulator{src} => { let v=load(&mut b,&slots,reg(*src)); b.ins().stack_store(types::I64, v,slots[register_count],0); b.ins().jump(next,&[]); }
                 SetRegisterFromAccumulator{dst} => { let v=load(&mut b,&slots,register_count); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 StoreEmptyObject{dst} => {
-                    for (i, sl) in slots.iter().enumerate() {
+                    for i in (0..=register_count).chain(register_count+65..total) { let sl = &slots[i]; // A7: operand area excluded
                         let v = b.ins().stack_load(types::I64, types::F64, *sl, 0);
                         b.ins().store(MachMemFlags::new(), v, regs_ptr, (i * 8) as i32);
                     }
@@ -333,7 +344,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     let d2 = b.ins().iconst(types::I64, d2);
                     let call = b.ins().call(al_ref, &[d, d2]);
                     let idx = b.inst_results(call)[0];
-                    for (i, sl) in slots.iter().enumerate() {
+                    for i in (0..=register_count).chain(register_count+65..total) { let sl = &slots[i]; // A7: operand area excluded
                         let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
                         b.ins().stack_store(types::I64, v, *sl, 0);
                     }
@@ -375,6 +386,24 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     b.ins().brif(bad, deopt, &[], spcheck, &[]);
                     b.switch_to_block(spcheck);
                     {
+                        // A5: consume one budget per Increment execution;
+                        // exhausted -> deopt at this pc, interpreter throws
+                        // RuntimeLimit exactly (prev = max+1). NaN deopt
+                        // above does not consume, interpreter counts it.
+                        let bud = load(&mut b,&slots,total);
+                        let z = b.ins().f64const(0.0);
+                        let exhausted = b.ins().fcmp(FCC::LessThanOrEqual, bud, z);
+                        let bdeopt = b.create_block();
+                        let bok = b.create_block();
+                        b.ins().brif(exhausted, bdeopt, &[], bok, &[]);
+                        b.switch_to_block(bdeopt);
+                        let pcv = b.ins().f64const(*pc as f64);
+                        b.ins().stack_store(types::I64, pcv, slots[register_count+DEOPT_SLOT], 0);
+                        b.ins().jump(exit, &[]);
+                        b.switch_to_block(bok);
+                        let one_b = b.ins().f64const(1.0);
+                        let bud = b.ins().fsub(bud, one_b);
+                        b.ins().stack_store(types::I64, bud, slots[total], 0);
                         let cnt = load(&mut b,&slots,register_count+SAFEPOINT_SLOT);
                         let one = b.ins().f64const(1.0);
                         let cnt = b.ins().fadd(cnt, one);
@@ -386,14 +415,14 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                         b.switch_to_block(sp);
                         { let z=b.ins().f64const(0.0); b.ins().stack_store(types::I64, z, slots[register_count+SAFEPOINT_SLOT], 0); }
                         // Spill all slots, call helper (force GC), reload.
-                        for (i, sl) in slots.iter().enumerate() {
+                        for i in (0..=register_count).chain(register_count+65..total) { let sl = &slots[i]; // A7: operand area excluded
                             let v = b.ins().stack_load(types::I64, types::F64, *sl, 0);
                             b.ins().store(MachMemFlags::new(), v, regs_ptr, (i * 8) as i32);
                         }
                         let mr = b.ins().iconst(types::I64, mask_regs as i64);
                         let ma = b.ins().iconst(types::I64, i64::from(mask_args));
                         b.ins().call(sp_ref, &[mr, ma]);
-                        for (i, sl) in slots.iter().enumerate() {
+                        for i in (0..=register_count).chain(register_count+65..total) { let sl = &slots[i]; // A7: operand area excluded
                             let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
                             b.ins().stack_store(types::I64, v, *sl, 0);
                         }
@@ -409,10 +438,14 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             }
         }
         b.switch_to_block(exit);
-        for (i, s) in slots.iter().enumerate() {
+        for i in (0..=register_count).chain(register_count+65..total) { let s = &slots[i]; // A7: operand area excluded
             let v = b.ins().stack_load(types::I64, types::F64, *s, 0);
             b.ins().store(MachMemFlags::new(), v, regs_ptr, (i * 8) as i32);
         }
+        // A5: budget remaining writeback (safepoint slot, exit only)
+        // so the fork can advance frame loop count by consumed budget.
+        { let bud=b.ins().stack_load(types::I64, types::F64, slots[total], 0);
+          b.ins().store(MachMemFlags::new(), bud, regs_ptr, ((register_count+SAFEPOINT_SLOT)*8) as i32); }
         let dpc = b.ins().stack_load(types::I64, types::F64, slots[register_count+DEOPT_SLOT], 0);
         // A4: deopt iff slot is not the NaN sentinel (pc 0 counts).
         let is_deopt = b.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, dpc, dpc);

@@ -23,10 +23,13 @@ impl TierUp {
         Self::compile_osr_guarded_acc(cb, entry_pc, mask_regs, mask_args, true)
     }
     pub(crate) fn compile_osr_guarded_acc(cb: &boa_engine::jit_internals::CodeBlock, entry_pc: u32, mask_regs: u64, mask_args: u32, acc_masked: bool) -> Option<Self> {
+        Self::compile_osr_guarded_budget(cb, entry_pc, mask_regs, mask_args, acc_masked, u64::MAX)
+    }
+    pub(crate) fn compile_osr_guarded_budget(cb: &boa_engine::jit_internals::CodeBlock, entry_pc: u32, mask_regs: u64, mask_args: u32, acc_masked: bool, budget: u64) -> Option<Self> {
         let rc = cb.jit_register_count() as usize;
         if rc > MAX_REGISTERS { return None; }
         if !guard_check(cb, entry_pc, mask_regs, mask_args, acc_masked, rc) { return None; }
-        let compiled = compile_osr_masked(cb.jit_bytecode(), cb.jit_bytecode_bytes().len(), rc, Some(entry_pc as usize), mask_regs, mask_args)?;
+        let compiled = compile_osr_masked(cb.jit_bytecode(), cb.jit_bytecode_bytes().len(), rc, Some(entry_pc as usize), mask_regs, mask_args, budget)?;
         Some(Self { compiled, register_count: rc })
     }
     /// Run guarded OSR; writes regs back, returns outcome.
@@ -58,7 +61,7 @@ impl TierUp {
 
 pub static COMPILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// VM tier-up hook: compile OSR at entry_pc and run; None = interpreter.
-pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &mut [f64]) -> boa_engine::jit_internals::TierUpOutcome {
+pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &mut [f64], budget: u64) -> boa_engine::jit_internals::TierUpOutcome {
     use boa_engine::jit_internals::TierUpOutcome;
     let rc = cb.jit_register_count() as usize;
     if rc > MAX_REGISTERS || regs.len() < register_file_len(rc) { return TierUpOutcome::Bail; }
@@ -70,7 +73,7 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
     let argc = regs.get(rc + 65).copied().unwrap_or(0.0) as usize;
     for j in 0..argc.min(MAX_ARGS) { if regs.get(rc + 66 + j).is_some_and(|v| boa_engine::jit_internals::masked_kind(*v).is_some()) { mask_args |= 1 << j; } }
     let mask_acc = regs.get(rc).is_some_and(|v| boa_engine::jit_internals::masked_kind(*v).is_some());
-    let Some(tier) = TierUp::compile_osr_guarded_acc(cb, pc, mask_regs, mask_args, mask_acc) else {
+    let Some(tier) = TierUp::compile_osr_guarded_budget(cb, pc, mask_regs, mask_args, mask_acc, budget) else {
         return TierUpOutcome::Bail;
     };
     COMPILES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

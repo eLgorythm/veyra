@@ -280,10 +280,10 @@ mod tests {
         let (cb, _, _) = handles.iter().find(|(_, n, _)| n == "f").unwrap();
         let rc = cb.jit_register_count() as usize;
         let mut short = vec![0.0f64; rc + 98];
-        assert_eq!(tier_up_hook(cb, 0, &mut short), boa_engine::jit_internals::TierUpOutcome::Bail, "rc+98 buffer bail");
+        assert_eq!(tier_up_hook(cb, 0, &mut short, u64::MAX), boa_engine::jit_internals::TierUpOutcome::Bail, "rc+98 buffer bail");
         let mut bad_argc = vec![0.0f64; rc + LAYOUT_EXTRA];
         bad_argc[rc + 65] = 33.0;
-        assert_eq!(tier_up_hook(cb, 0, &mut bad_argc), boa_engine::jit_internals::TierUpOutcome::Bail, "argc33 bail");
+        assert_eq!(tier_up_hook(cb, 0, &mut bad_argc, u64::MAX), boa_engine::jit_internals::TierUpOutcome::Bail, "argc33 bail");
         assert_eq!(LAYOUT_EXTRA, 100);
         assert_eq!(VISIBLE_REGISTER_FILE_EXTRA, 100);
         assert_eq!(DEOPT_SLOT, 98);
@@ -293,7 +293,7 @@ mod tests {
         // Fractional argc bail.
         let mut frac = vec![0.0f64; register_file_len(rc)];
         frac[rc + 65] = 1.5;
-        assert_eq!(tier_up_hook(cb, 0, &mut frac), boa_engine::jit_internals::TierUpOutcome::Bail, "argc frac bail");
+        assert_eq!(tier_up_hook(cb, 0, &mut frac, u64::MAX), boa_engine::jit_internals::TierUpOutcome::Bail, "argc frac bail");
     }
     #[test]
     fn security_package_cases() {
@@ -504,5 +504,86 @@ mod tests {
         assert_eq!(v, 41.0, "identity distinct past 1048576 allocs");
         assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "identity48 compiles");
         assert!(HELPER_CALLS.load(Ordering::SeqCst) > 1_048_576, "helper past old boundary");
+    }
+
+    #[test]
+    fn a5a7_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        // A5 interpreter boundary: limit100, n101 Ok, n102 RuntimeLimit.
+        for (n, ok) in [(99usize,true),(100,true),(101,true),(102,false),(103,false)] {
+            let mut ctx = Context::default();
+            ctx.runtime_limits_mut().set_loop_iteration_limit(100);
+            let r = ctx.eval(Source::from_bytes(&format!(
+                "function pa5a(){{ let s=0; for(let i=0;i<{n};i++){{ s+=i; }} return s; }} pa5a();")));
+            println!("a5 interp limit100 n={n} ok={}", r.is_ok());
+            assert_eq!(r.is_ok(), ok, "a5 interp boundary n={n}");
+        }
+        // A5 JIT boundary exact: limit5000, n5001 Ok, n5002+ RuntimeLimit.
+        for (n, ok) in [(4998usize,true),(4999,true),(5000,true),(5001,true),(5002,false),(20000,false)] {
+            COMPILES.store(0, Ordering::SeqCst);
+            let mut ctx = Context::default();
+            ctx.runtime_limits_mut().set_loop_iteration_limit(5000);
+            let r = ctx.eval(Source::from_bytes(&format!(
+                "function pa5b(){{ let s=0; for(let i=0;i<{n};i++){{ s+=i; }} return s; }} pa5b();")));
+            println!("a5 jit limit5000 n={n} ok={} compiles={}", r.is_ok(), COMPILES.load(Ordering::SeqCst));
+            assert_eq!(r.is_ok(), ok, "a5 jit boundary n={n}");
+            assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a5 compiles n={n}");
+            if ok { assert_eq!(r.unwrap().as_number().unwrap(), (n*(n-1)/2) as f64); }
+        }
+        // A5 tight limit just above tier-up: limit1001, n1002 Ok, n1003 Err.
+        for (n, ok) in [(1002usize,true),(1003,false)] {
+            COMPILES.store(0, Ordering::SeqCst);
+            let mut ctx = Context::default();
+            ctx.runtime_limits_mut().set_loop_iteration_limit(1001);
+            let r = ctx.eval(Source::from_bytes(&format!(
+                "function pa5c(){{ let s=0; for(let i=0;i<{n};i++){{ s+=i; }} return s; }} pa5c();")));
+            println!("a5 jit limit1001 n={n} ok={} compiles={}", r.is_ok(), COMPILES.load(Ordering::SeqCst));
+            assert_eq!(r.is_ok(), ok, "a5 tight boundary n={n}");
+        }
+        // A6 plain NaN over object register + deopt: NaN, not stale object.
+        COMPILES.store(0, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function pa6(){ let o={}; let s=0; for(let i=0;i<20000;i++){ s+=i; if(i===5000){ o=0/0; s=0/0; } } return o; } let r=pa6(); (typeof r==='object') ? 41 : (r!==r ? 42 : 0);",
+        )).unwrap().as_number().unwrap();
+        println!("a6 result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 42.0, "a6 plain NaN not resurrected");
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a6 compiles");
+        // A7 JS alloc loop exact, helper per alloc.
+        for st in [&COMPILES,&HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function pa7a(){ let s=0; let o; for(let i=0;i<20000;i++){ s += (i>=0) ? (o={},42) : 0; } return s; } pa7a();",
+        )).unwrap().as_number().unwrap();
+        println!("a7 js result={v} compiles={} helper={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 840000.0, "a7 js exact");
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a7 compiles");
+        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst), 19001, "a7 helper");
+        // A7 crafted fractional sp: deopt at Push, operand slot untouched.
+        let handles = boa_engine::jit_internals::hot_code_block_handles();
+        let (cb,_,_) = handles.iter().find(|(_,n,_)| n=="pa7a").unwrap();
+        let rc = cb.jit_register_count() as usize;
+        let mut push_pc=None; let mut push_src=None;
+        for (pc,_op,ins) in boa_engine::jit_internals::InstructionIterator::new(cb.jit_bytecode()) {
+            if let boa_engine::jit_internals::Instruction::PushFromRegister{src} = ins { push_pc=Some(pc); push_src=Some(usize::from(src)); }
+        }
+        let (push_pc,push_src)=(push_pc.unwrap(),push_src.unwrap());
+        let tier = TierUp::compile_osr(cb, push_pc as u32).unwrap();
+        let mut regs = vec![0.0f64; register_file_len(rc)];
+        regs[push_src]=42.0; regs[rc+65]=19.999; regs[rc+1+19]=7.0;
+        let out = tier.run_osr_outcome(&mut regs);
+        println!("a7 crafted sp19.999 outcome={out:?} sp={} slot19={}", regs[rc+65], regs[rc+1+19]);
+        assert!(matches!(out, boa_engine::jit_internals::TierUpOutcome::Deopt(p) if p as usize==push_pc), "a7 crafted deopt push pc");
+        assert_eq!(regs[rc+65], 19.999, "a7 sp untouched");
+        assert_eq!(regs[rc+1+19], 7.0, "a7 operand slot untouched");
+        // A7 integer sp: push42/pop/acc42, operand slot preserved at exit.
+        let mut regs = vec![0.0f64; register_file_len(rc)];
+        regs[push_src]=42.0; regs[rc+65]=0.0;
+        let out = tier.run_osr_outcome(&mut regs);
+        println!("a7 integer sp0 outcome={out:?} sp={} slot0={} acc={}", regs[rc+65], regs[rc+1], regs[rc]);
+        assert!(matches!(out, boa_engine::jit_internals::TierUpOutcome::Completed(a) if a==42.0), "a7 completed 42");
+        assert_eq!(regs[rc+1], 42.0, "a7 operand slot42 preserved");
+        assert_eq!(regs[rc+65], 0.0, "a7 sp back to 0");
     }
 }
