@@ -4022,6 +4022,8 @@ impl BoaRuntime {
     /// `VeyraModuleLoader` (M10) — `Context::default()` would
     /// install Boa's path-based filesystem loader instead.
     pub fn new(document: &Document) -> Result<Self, JsError> {
+        #[cfg(feature = "jit")]
+        crate::register_jit_hook();
         let shared = Rc::new(RefCell::new(SharedDocState {
             document_root: document.root.clone(),
             document_url: document.url.clone(),

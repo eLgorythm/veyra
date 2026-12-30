@@ -618,4 +618,31 @@ mod tests {
         println!("a9 nested result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
         assert_eq!(v, 42.0, "a9 nested exact");
     }
+    #[test]
+    fn a11a15_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        // A15 missing argument is undefined in hot native run.
+        COMPILES.store(0, Ordering::SeqCst);
+        let v = eval("function pa15(a,b){ let s=0; for(let i=0;i<20000;i++){ s+=i; } return s + ((b===void 0) ? 42 : 41); } pa15(1);");
+        println!("a15 missing-arg result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 199990042.0, "a15 undefined"); assert_eq!(COMPILES.load(Ordering::SeqCst),1,"a15 compiles");
+        // A11 repeat hook: same hot function called again reuses compile.
+        COMPILES.store(0, Ordering::SeqCst);
+        let v = eval("function pa11(x){ let s=0; for(let i=0;i<20000;i++){ s+=i; } return s+x; } pa11('a'); pa11(0);");
+        println!("a11 repeat result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 199990000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a11 retry cache compiles once");
+        // A13 alloc roots pruned after run.
+        COMPILES.store(0, Ordering::SeqCst);
+        let v = eval("function pa13(){ let s=0; for(let i=0;i<20000;i++){ let o={}; s+=i; } return s; } pa13();");
+        let roots = boa_engine::jit_internals::helper_roots_len();
+        println!("a13 result={v} compiles={} roots={roots}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 199990000.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1,"a13 compiles"); assert_eq!(roots, 0, "a13 prune roots0");
+        // A14 registry dedup exact.
+        let hot = boa_engine::jit_internals::hot_code_blocks();
+        let mut ids: Vec<u64> = hot.iter().map(|r| r.0).collect(); ids.sort(); ids.dedup();
+        println!("a14 registry rows={} unique={}", hot.len(), ids.len());
+        assert_eq!(hot.len(), ids.len(), "a14 dedup");
+    }
 }

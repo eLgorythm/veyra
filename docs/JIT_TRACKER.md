@@ -1,6 +1,6 @@
 # Tracker Pembangunan JIT Veyra
 
-Dokumen ini mencatat pembangunan JIT Veyra dari awal sampai 30 Desember 2026:
+Dokumen ini mencatat pembangunan JIT Veyra dari awal sampai 31 Desember 2026:
 keputusan, tahap, commit, verdict, battery, dan sisa jujurnya dalam satu tempat.
 Pegangan rancangan tetap `docs/JIT_PRD.md`; papan status hidup ada di Space
 Veyra JIT. Dokumen ini ringkasan sejarah, bukan pengganti keduanya.
@@ -10,12 +10,12 @@ Veyra JIT. Dokumen ini ringkasan sejarah, bukan pengganti keduanya.
 **100% = JIT benar secara semantik, stabil, dan terukur peningkatan
 performanya dibanding interpreter Boa.**
 
-Progress per 30 Desember 2026: **±45%** (perkiraan jujur, bukan hasil ukur).
+Progress per 31 Desember 2026: **±45%** (perkiraan jujur, bukan hasil ukur).
 
 | Sub-indikator | Keadaan |
 |---|---|
-| Semantik | Berjalan. Fondasi Fase 1–3 selesai; tambalan A1–A10 tertutup ter-push; A11–A15 sisa antrean pra-Fase 4. |
-| Stabil | Battery `veyra-jit` 15/15 serial, nol regresi pada tahap terakhir yang terverifikasi. |
+| Semantik | Berjalan. Fondasi Fase 1–3 selesai; tambalan A1–A15 tuntas ter-push (A2 potential tidak terpicu); antrean pra-Fase 4 bersih, Fase 4 menunggu Gas El. |
+| Stabil | Battery `veyra-jit` 17/17 serial, nol regresi pada tahap terakhir yang terverifikasi. |
 | Performa | **Belum tercapai.** Benchmark preliminary menunjukkan JIT masih lebih lambat dari interpreter (lihat bagian Benchmark). Benchmark resmi ditahan El. |
 
 Artinya: separuh jalan di fondasi dan korektness; inline caching Fase 4,
@@ -89,10 +89,12 @@ tidak disentuh tahap JIT mana pun.
 | 30 Des 2026 | Tambal A4 + payload 48-bit | `1f9ccdd` | `6ac8266` | A4 deopt-pc0 (status dari sentinel NaN, bukan nilai pc); payload identitas dilebarkan 20-bit → standar 48-bit + guard overflow 2^48 deopt; identitas berjarak 1.048.576 alloc tetap distinct, helper 1.049.002; suite serial 14/14, audit Machi conditional pass veyra-js 758/0. |
 | 30 Des 2026 | Tambal A5–A7 | `07678d9` | `4fe694b` | A5 interrupt budget persis (limit 5000: n5001 Ok, n5002/n20000 Err), A6 plain NaN tidak membangkitkan object basi, A7 crafted sp Deopt di pc Push operand utuh. Audit pertama Machi FAIL (A5 off-by-one, A7 Push hilang), revisi conditional pass; parent lulus bersyarat, suite serial 15/15 nol regresi. |
 
-| 30 Des 2026 | Tambal A8–A10 + tracker ini | (commit ini) | (commit ini) | A10 CheckReturn terbukti JS High (constructor return primitif, object hilang) → resume di CheckReturn, result 42 typeof object; A8 root map outer preserved; A9 nested save/restore roots. Audit Machi JIT-15 conditional pass battery 15/15; parent lulus bersyarat suite serial 16/16 nol regresi. Progress tetap ±45% — performa belum tercapai. |
+| 30 Des 2026 | Tambal A8–A10 + tracker ini | `e4c3ace` | `b9ce4f4` | A10 CheckReturn terbukti JS High (constructor return primitif, object hilang) → resume di CheckReturn, result 42 typeof object; A8 root map outer preserved; A9 nested save/restore roots. Audit Machi JIT-15 conditional pass battery 15/15; parent lulus bersyarat suite serial 16/16 nol regresi. Progress tetap ±45% — performa belum tercapai. |
 
-HEAD sebelum batch ini: `main` `505b42a`, branch `veyra-jit`
-`4fe694b`, fork `veyra-boa` `07678d9`.
+| 31 Des 2026 | Tambal A11–A15 | `21b2e2c` | (commit ini) | A15 missing-arg undefined kind-3, result 199990042 persis; A11 retry hook tiap 1000 hot + cache tier, compiles 0→1; A12 wiring `register_jit_hook` di `BoaRuntime::new` cfg `jit` (sebelumnya mati); A14 registry HashMap O(1); A13 roots 0 sesudah alloc run. Audit Machi JIT-16 conditional pass battery 17/17 veyra-js 758/0; parent lulus bersyarat suite serial 17/17 nol regresi. Sapuan A1–A15 tuntas. Progress tetap ±45% — performa belum tercapai. |
+
+HEAD sebelum batch A11–A15: `main` `015f467` (M269), branch
+`veyra-jit` `f648e8c` (sync M269), fork `veyra-boa` `e4c3ace`.
 
 Catatan proses yang tercatat di sepanjang jalan:
 
@@ -114,7 +116,8 @@ Sapuan Guin bersih di pohon lokalnya; sapuan auditor Machi menemukan
 **15 item kategori wajib-tambal A1–A15**, beberapa terpicu JS nyata.
 Fase 4 ditahan sampai kategori ini bersih atau El mengubah perintah.
 
-Selesai: A1, A3, A4, A5, A6, A7, A8, A9, A10 (lihat tabel). A2 tidak
+Selesai: A1, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13, A14, A15
+(lihat tabel). A2 tidak
 terpicu di tiga lapis, tetap potential tercatat.
 
 **Batch A8–A10 selesai** (digas El 30 Desember 2026, basis fork
@@ -129,14 +132,14 @@ sekalian tracker ini):
 - Audit Machi JIT-15 conditional pass battery 15/15; parent lulus
   bersyarat suite serial 16/16 nol regresi.
 
-**Antrean A11–A15** (nama dari sapuan Machi; PoC + rancangan perbaikan
-wajib dari Machi per batch sebelum ditambal, tidak menambal buta):
-
-- A11 repeat hook
-- A12 wiring mati
-- A13 alloc senyap
-- A14 registry O(n)
-- A15 GetArgument NaN
+**Batch A11–A15 selesai** (digas El 30 Desember 2026, basis fork
+`e4c3ace` / `veyra-jit` `b9ce4f4`, ter-commit+ter-push atas izin El
+31 Desember 2026): A11 repeat hook (retry + cache tier), A12 wiring
+mati (`register_jit_hook` di `BoaRuntime::new`), A13 alloc senyap
+(roots 0), A14 registry O(n) → HashMap O(1), A15 GetArgument NaN
+(undefined kind-3). Audit Machi JIT-16 conditional pass battery
+17/17 veyra-js 758/0; parent lulus bersyarat suite serial 17/17.
+**Sapuan wajib-tambal A1–A15 tuntas** — Fase 4 menunggu Gas El.
 
 Sisa potential tercatat atas perintah El: sp pecahan crafted + operand
 entry (sisa A5–A7, bukan bug aktif).
@@ -205,10 +208,11 @@ Disetujui El 29 Desember 2026, diperluas 30 Desember 2026:
 - File baru langsung modular sejak awal, jangan menunggu menumpuk
   (aturan El 30 Desember 2026).
 
-## Sisa gap di luar A11–A15
+## Sisa gap di luar A1–A15
 
-- Registry thread_local campur antar-Context/realm + dedup O(n); cache
-  kode belum antar-Context.
+- Registry thread_local campur antar-Context/realm (dedup sudah O(1)
+  sejak A14); cache kode belum antar-Context; cache tier + JIT_DONE
+  thread_local tumbuh tanpa evict.
 - Retensi roots jangka panjang belum soak; helper roots tumbuh per alloc
   sampai native run selesai.
 - Shape/Slot langsung belum diekspor dari fork; gate cek tag mirror

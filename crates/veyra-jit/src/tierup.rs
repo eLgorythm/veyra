@@ -72,11 +72,35 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
     let mut mask_args = 0u32;
     let argc = regs.get(rc + 65).copied().unwrap_or(0.0) as usize;
     for j in 0..argc.min(MAX_ARGS) { if regs.get(rc + 66 + j).is_some_and(|v| boa_engine::jit_internals::masked_kind(*v).is_some()) { mask_args |= 1 << j; } }
+    // A15: missing arguments are undefined, not the stale/zero slot
+    // past argc. Fill masked-undefined and mark masked for guard.
+    for j in argc.min(MAX_ARGS)..MAX_ARGS {
+        if let Some(slot) = regs.get_mut(rc + 66 + j) { *slot = boa_engine::jit_internals::masked_nan(3, 0); }
+        mask_args |= 1 << j;
+    }
     let mask_acc = regs.get(rc).is_some_and(|v| boa_engine::jit_internals::masked_kind(*v).is_some());
-    let Some(tier) = TierUp::compile_osr_guarded_budget(cb, pc, mask_regs, mask_args, mask_acc, budget) else {
-        return TierUpOutcome::Bail;
+    // A11 retry cache: repeat hook (e.g. deopt then re-entry) reuses
+    // the compiled tier instead of recompiling every time. Budget is
+    // part of the key: a tier baked with a larger budget must never
+    // serve a tighter limit (A5).
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<(u64,u32,u64,u32,bool,u64), std::rc::Rc<TierUp>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key = (cb.jit_debug_id(), pc, mask_regs, mask_args, mask_acc, budget);
+    let tier = CACHE.with(|c| c.borrow().get(&key).cloned());
+    let tier = match tier {
+        Some(t) => t,
+        None => {
+            let Some(t) = TierUp::compile_osr_guarded_budget(cb, pc, mask_regs, mask_args, mask_acc, budget) else {
+                return TierUpOutcome::Bail;
+            };
+            COMPILES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let t = std::rc::Rc::new(t);
+            CACHE.with(|c| { c.borrow_mut().insert(key, t.clone()); });
+            t
+        }
     };
-    COMPILES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut mask_stack = 0u64;
     for k in 0..64 { if regs.get(rc + 1 + k).is_some_and(|v| boa_engine::jit_internals::masked_kind(*v).is_some()) { mask_stack |= 1 << k; } }
     // A8: preserve any outer run's root map; nested tier-up must not

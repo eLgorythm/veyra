@@ -104,8 +104,9 @@ pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_ar
             StoreNan{dst} => (vec![], Some((reg(*dst), false))),
             GetArgument{index,dst} => {
                 let ai = usize::from(*index);
-                if ai < 32 && (mask_args >> ai) & 1 == 1 { return false; }
-                (vec![], Some((reg(*dst), false)))
+                // A15: masked/missing argument reads as masked
+                // (undefined/object), never as numeric.
+                (vec![], Some((reg(*dst), ai < 32 && (mask_args >> ai) & 1 == 1)))
             }
             PushFromRegister{src} => { if out.stack.len() >= STACK_SLOTS { return false; } out.stack.push(st.may[reg(*src)]); (vec![], None) }
             PopIntoRegister{dst} => { let m = out.stack.pop().unwrap_or(true); (vec![], Some((reg(*dst), m))) }

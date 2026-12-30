@@ -389,6 +389,13 @@ pub use scroll::{
 };
 pub use indexed_db::{IdbHook, IdbMaps, IdbOrigin, IdbValue};
 pub use cache_storage::{CacheHook, CacheMaps};
+
+/// A12 wiring: with feature `jit`, actually register the tier-up hook.
+/// Without this the JIT crate was linked but never invoked (dead wiring).
+#[cfg(feature = "jit")]
+pub fn register_jit_hook() {
+    veyra_jit::register_hook();
+}
 pub use inner_text::inner_text;
 pub use storage::{origin_of, StorageHook, StorageKind, StorageMaps, Store, MAX_STORAGE_BYTES_PER_ORIGIN};
 
