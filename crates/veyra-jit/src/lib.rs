@@ -586,4 +586,36 @@ mod tests {
         assert_eq!(regs[rc+1], 42.0, "a7 operand slot42 preserved");
         assert_eq!(regs[rc+65], 0.0, "a7 sp back to 0");
     }
+    #[test]
+    fn a8a10_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        // A10 CheckReturn: constructor returning primitive -> this object.
+        COMPILES.store(0, Ordering::SeqCst);
+        let v = eval("function pa10(){ let s=0; for(let i=0;i<20000;i++){ s+=i; } return 41; } let r=new pa10(); (typeof r==='object') ? 42 : 41;");
+        println!("a10 object result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 42.0, "a10 constructor primitive return yields object");
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a10 compiles");
+        // A10 derived constructor returning primitive -> TypeError.
+        COMPILES.store(0, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let r = ctx.eval(Source::from_bytes(
+            "class pa10b{} class pa10c extends pa10b{ constructor(){ super(); let s=0; for(let i=0;i<20000;i++){ s+=i; } return 41; } } new pa10c();"));
+        println!("a10 derived err={} compiles={}", r.is_err(), COMPILES.load(Ordering::SeqCst));
+        assert!(r.is_err(), "a10 derived primitive return throws");
+        // A8 outer root map preserved across inner tier-up.
+        let outer = boa_engine::jit_internals::RootMap { regs: 0b101, args: 3, stack: 0b10, acc: true };
+        boa_engine::jit_internals::set_current_root_map(Some(outer));
+        COMPILES.store(0, Ordering::SeqCst);
+        let v = eval("function pa8(){ let s=0; for(let i=0;i<20000;i++){ s+=i; } return s; } pa8();");
+        let after = boa_engine::jit_internals::current_root_map();
+        boa_engine::jit_internals::set_current_root_map(None);
+        println!("a8 result={v} compiles={} outer_preserved={}", COMPILES.load(Ordering::SeqCst), after == Some(outer));
+        assert_eq!(after, Some(outer), "a8 outer root map preserved");
+        // A9 nested JS: inner hot + outer alloc identity exact.
+        COMPILES.store(0, Ordering::SeqCst);
+        let v = eval("function pa9in(){ let s=0; for(let i=0;i<20000;i++){ s+=i; } return s; } function pa9(){ let a={}; let t=pa9in(); let b={}; return (a!==b && t===199990000) ? 42 : 41; } pa9();");
+        println!("a9 nested result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 42.0, "a9 nested exact");
+    }
 }

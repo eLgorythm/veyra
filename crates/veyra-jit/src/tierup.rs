@@ -79,11 +79,14 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
     COMPILES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut mask_stack = 0u64;
     for k in 0..64 { if regs.get(rc + 1 + k).is_some_and(|v| boa_engine::jit_internals::masked_kind(*v).is_some()) { mask_stack |= 1 << k; } }
+    // A8: preserve any outer run's root map; nested tier-up must not
+    // clobber it to None on exit.
+    let prev_root_map = boa_engine::jit_internals::current_root_map();
     boa_engine::jit_internals::set_current_root_map(Some(boa_engine::jit_internals::RootMap {
         regs: mask_regs, args: mask_args, stack: mask_stack, acc: mask_acc,
     }));
     let out = tier.run_osr_outcome(regs);
-    boa_engine::jit_internals::set_current_root_map(None);
+    boa_engine::jit_internals::set_current_root_map(prev_root_map);
     out
 }
 pub fn register_hook() {

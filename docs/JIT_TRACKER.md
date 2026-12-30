@@ -1,0 +1,232 @@
+# Tracker Pembangunan JIT Veyra
+
+Dokumen ini mencatat pembangunan JIT Veyra dari awal sampai 30 Desember 2026:
+keputusan, tahap, commit, verdict, battery, dan sisa jujurnya dalam satu tempat.
+Pegangan rancangan tetap `docs/JIT_PRD.md`; papan status hidup ada di Space
+Veyra JIT. Dokumen ini ringkasan sejarah, bukan pengganti keduanya.
+
+## Definisi selesai dan progress
+
+**100% = JIT benar secara semantik, stabil, dan terukur peningkatan
+performanya dibanding interpreter Boa.**
+
+Progress per 30 Desember 2026: **±45%** (perkiraan jujur, bukan hasil ukur).
+
+| Sub-indikator | Keadaan |
+|---|---|
+| Semantik | Berjalan. Fondasi Fase 1–3 selesai; tambalan A1–A10 tertutup ter-push; A11–A15 sisa antrean pra-Fase 4. |
+| Stabil | Battery `veyra-jit` 15/15 serial, nol regresi pada tahap terakhir yang terverifikasi. |
+| Performa | **Belum tercapai.** Benchmark preliminary menunjukkan JIT masih lebih lambat dari interpreter (lihat bagian Benchmark). Benchmark resmi ditahan El. |
+
+Artinya: separuh jalan di fondasi dan korektness; inline caching Fase 4,
+type specialization, dan bukti performa resmi belum ada. Selama performa
+belum terukur lebih cepat, angka tidak boleh dinaikkan mendekati 100.
+
+## Keputusan awal
+
+Keputusan El, 28 Desember 2026: JIT tetap harus ada.
+
+- **Cranelift** sebagai backend codegen (dependensi crates.io terkunci,
+  tidak perlu clone/fork).
+- Crate sendiri **`veyra-jit`** (crate ke-16, hanya di branch JIT).
+- **Fork Boa** `eLgorythm/boa` branch `veyra-boa`, karena internals Boa
+  `pub(crate)`. Di branch JIT, `veyra-js`/`veyra-jit` menarik fork lewat
+  git rev terkunci. `main` Veyra tetap interpreter Boa crates.io; feature
+  `jit` default mati.
+- Branch **`veyra-jit`** di GitHub publik `eLgorythm/veyra` adalah tempat
+  kerja JIT. Rekan kerja tidak boleh menyentuh `main` sama sekali; setiap
+  push baru ke `main`, branch `veyra-jit` wajib ikut diupdate manifest saja
+  agar kerja JIT tidak tertimpa.
+- Prioritas: correctness > memory safety > compatibility > performance.
+  Differential tiap fitur; guard gagal → deopt/bail ke interpreter dengan
+  hasil identik.
+- PRD JIT v1.1 (`docs/JIT_PRD.md`, 931 baris, belum ter-commit): Fase 0
+  audit fork; Fase 1 foundation & arithmetic-only; Fase 2 runtime helpers;
+  Fase 3 GC integration & deopt penuh; Fase 4 inline caching & OSR;
+  Fase 5 integrasi + regression gates.
+
+Bukti awal yang melandasi keputusan:
+
+- Spike Cranelift (Linux x86_64, 0.139.1): compile+finalize 300–469 µs.
+- Profiling Boa 0.22 lawan V8: median **62×** lebih lambat (rentang
+  6–632×); target jujur 5–20×, bukan paritas V8.
+- Gerbang fork lulus: feature `jit-internals` default mati, Boa
+  **1.114/0**, differential identik. Branch `veyra-boa` mulai di
+  `6536982` di atas tag v0.22 `337a366`.
+- Threshold tier-up terkalibrasi **1000** (entry + back-edge); bytecode
+  >64 KB di-blacklist.
+- Spike W^X Android baru cargo-check aarch64 + desain `ASharedMemory`;
+  **belum terbukti** di perangkat nyata/OEM/icache/APK/Play. Label ini
+  tidak boleh dinaikkan tanpa bukti perangkat.
+
+Arsitektur yang berjalan: tiga lapis — fork membuka internals + hook,
+crate `veyra-jit` otak Cranelift, interpreter tetap fallback. Layout
+spill-all f64 di slot rc+100, deopt slot 98, safepoint 99. Nilai
+non-numerik memakai NaN-boxing masked kind-nibble (label jenis 4 bit di
+satu pola NaN, muat 16 jenis; standar diputuskan El 30 Desember 2026,
+skema MaskedKind Guin ditinggalkan), payload identitas 48-bit sejak
+tambal A4.
+
+## Tahap selesai ter-commit + ter-push
+
+Semua tahap di bawah lulus urutan: patch Guin → audit + battery Machi →
+verifikasi parent Itzli (rakitan setara deskripsi, bukan byte-identik
+patch Guin; deviasi dicatat tiap tahap) → commit atas izin El. `main`
+tidak disentuh tahap JIT mana pun.
+
+| Tanggal | Tahap | Fork `veyra-boa` | Branch `veyra-jit` | Verdict / battery |
+|---|---|---|---|---|
+| 28 Des 2026 | JIT-1 arithmetic-only | rev `8e75a65` | `b0f2521` | Differential persis (loop 2jt = 1999999000000); battery Machi jit ON 5/5, veyra-js ON 755/0. Koreksi: dependensi path lokal awal diperbaiki ke git rev fork. |
+| 29 Des 2026 | Hook tier-up + OSR | `8bfd72e` | `85e9181` | Audit Machi lolos bersyarat (jit 3/3, veyra-js 755/0); parent lulus bersyarat, cold compiles 0, loop persis compiles 1. |
+| 29 Des 2026 | Guard + deopt | `0be1d75` | `6ae0c40` | Machi lolos bersyarat (jit 4/4, veyra-js 758/0, nol regresi); parent lulus bersyarat tes 5/5, deopt NaN tengah loop resume persis. |
+| 29 Des 2026 | GC safepoint / root mapping | `94b1579` | `e0f8e31` | Machi lolos bersyarat (199 force_gc persis); parent lulus bersyarat tes 6/6, safepoints/force_gc 199/199. Menutup kerangka Fase 1 PRD. |
+| 29 Des 2026 | Runtime helper (Fase 2) | `6772514` | `98671a1` | Machi menemukan OOB rc+98 vs spill 100, diperbaiki rc+100 + bounds; battery jit 8/8, alloc persis helper 199.001, nol regresi. |
+| 30 Des 2026 | GC integration + deopt penuh (Fase 3) | `64c31c0` | `3d3f261` | Audit final Machi lolos bersyarat battery jit 10/10; parent lulus bersyarat, escape+survival+identity persis, helper 199001. |
+| 30 Des 2026 | Refactor pecah modul `lib.rs` | — | `c0087e2` | lib 284 baris + 5 modul (compile/guard/gc/helper/tierup), nol perubahan logika; audit Machi jit 9/9, veyra-js 758/0. |
+| 30 Des 2026 | Paket keamanan pohon lokal Guin | `6d62189` | `b07e635` | Kontrak rc+100, validasi bounds, masked identity + RootMap accumulator, alloc dua tujuan + anti-hang dataflow; battery jit 10/10, veyra-js 758/0, parent subset 6/6. |
+| 30 Des 2026 | Pecah `jit_internals.rs` fork | `f2b5dcc` | `175b0fc` | 338 baris menjadi mod 28 + accessors 205 + hook 21 + roots 117, nol logika terbukti mekanis; battery jit 11/11, veyra-js 758/0. |
+| 30 Des 2026 | Tambal A1 + A3 | `89b5d3d` | `4e288d1` | A1 helper-root identitas append unik, A3 boolean kind-nibble 4 + StrictEq masked-aware; battery Machi jit 12/12, veyra-js 758/0; parent full suite 13/13. A2 Push/Pop spill tidak terpicu, tidak ditambal, tetap potential. |
+| 30 Des 2026 | Tambal A4 + payload 48-bit | `1f9ccdd` | `6ac8266` | A4 deopt-pc0 (status dari sentinel NaN, bukan nilai pc); payload identitas dilebarkan 20-bit → standar 48-bit + guard overflow 2^48 deopt; identitas berjarak 1.048.576 alloc tetap distinct, helper 1.049.002; suite serial 14/14, audit Machi conditional pass veyra-js 758/0. |
+| 30 Des 2026 | Tambal A5–A7 | `07678d9` | `4fe694b` | A5 interrupt budget persis (limit 5000: n5001 Ok, n5002/n20000 Err), A6 plain NaN tidak membangkitkan object basi, A7 crafted sp Deopt di pc Push operand utuh. Audit pertama Machi FAIL (A5 off-by-one, A7 Push hilang), revisi conditional pass; parent lulus bersyarat, suite serial 15/15 nol regresi. |
+
+| 30 Des 2026 | Tambal A8–A10 + tracker ini | (commit ini) | (commit ini) | A10 CheckReturn terbukti JS High (constructor return primitif, object hilang) → resume di CheckReturn, result 42 typeof object; A8 root map outer preserved; A9 nested save/restore roots. Audit Machi JIT-15 conditional pass battery 15/15; parent lulus bersyarat suite serial 16/16 nol regresi. Progress tetap ±45% — performa belum tercapai. |
+
+HEAD sebelum batch ini: `main` `505b42a`, branch `veyra-jit`
+`4fe694b`, fork `veyra-boa` `07678d9`.
+
+Catatan proses yang tercatat di sepanjang jalan:
+
+- Paket keamanan Guin sempat dibangun di pohon lokal tanpa dilaporkan
+  sebagai item terpisah, sehingga tidak masuk commit tahap sebelumnya.
+  Aturan baru El (30 Desember 2026): apa pun yang dibangun rekan di lokal
+  wajib dilaporkan walau belum diminta.
+- Sync manifest M268 sempat menimpa `crates/veyra-js/Cargo.toml` di
+  branch `veyra-jit` dengan versi `main`, wiring feature `jit` + fork
+  hilang; dipulihkan di push A4. Pelajaran: sync manifest jangan menimpa
+  file yang isinya memang berbeda antara `main` dan branch.
+- Suite paralel punya race counter statik lama (COMPILES/HELPER);
+  battery wajib serial.
+
+## Sapuan pra-Fase 4: A1–A15
+
+El, 30 Desember 2026: pastikan tidak ada yang tersisa sebelum lanjut.
+Sapuan Guin bersih di pohon lokalnya; sapuan auditor Machi menemukan
+**15 item kategori wajib-tambal A1–A15**, beberapa terpicu JS nyata.
+Fase 4 ditahan sampai kategori ini bersih atau El mengubah perintah.
+
+Selesai: A1, A3, A4, A5, A6, A7, A8, A9, A10 (lihat tabel). A2 tidak
+terpicu di tiga lapis, tetap potential tercatat.
+
+**Batch A8–A10 selesai** (digas El 30 Desember 2026, basis fork
+`07678d9` / `veyra-jit` `4fe694b`, ter-commit+ter-push atas izin El
+sekalian tracker ini):
+
+- A8 RootMap — tier-up save/restore root map sebelumnya, outer preserved.
+- A9 nested — snapshot roots sebelum install, restore sesudah clear;
+  native-di-dalam-native tak terjangkau subset JS, bukti semantik.
+- A10 CheckReturn — **terbukti terpicu lewat JS, level High**;
+  Completed escape resume di CheckReturn, result 42 typeof object.
+- Audit Machi JIT-15 conditional pass battery 15/15; parent lulus
+  bersyarat suite serial 16/16 nol regresi.
+
+**Antrean A11–A15** (nama dari sapuan Machi; PoC + rancangan perbaikan
+wajib dari Machi per batch sebelum ditambal, tidak menambal buta):
+
+- A11 repeat hook
+- A12 wiring mati
+- A13 alloc senyap
+- A14 registry O(n)
+- A15 GetArgument NaN
+
+Sisa potential tercatat atas perintah El: sp pecahan crafted + operand
+entry (sisa A5–A7, bukan bug aktif).
+
+## Fase 4 dan sesudahnya (belum digas)
+
+- **Fase 4 inline caching + OSR resmi belum digas.** OSR praktis sudah
+  jalan sejak hook tier-up, tetapi label resmi PRD tetap Fase 4; jangan
+  campur label chat dan penomoran PRD. Property access native / inline
+  caching belum ada — payload identitas masih lookup roots.
+- **Type specialization / loop unboxing belum dipakai.** JIT sekarang
+  spill-all f64; urutan yang disepakati: bereskan A5–A15 korektness →
+  Fase 4 inline caching → specialization sebagai fase performa (menyentuh
+  guard, deopt, dan register allocation sekaligus).
+- Fase 5 integrasi + regression gates belum mulai.
+
+## Benchmark
+
+Benchmark JIT resmi sempat dipilih El sebelum Fase 4, lalu **ditahan El
+30 Desember 2026** ("Tahan bench dulu"). Angka yang sudah masuk berstatus
+**preliminary**, bukan verdict resmi, dan tidak boleh dicampur dengan
+run resmi nanti (basis sesudah tambalan yang relevan).
+
+Preliminary Guin (release, ABAB, warmup 3, hasil identik):
+
+| Skenario | Interpreter | JIT | Rasio |
+|---|---|---|---|
+| Hot arithmetic | 83,9 ms | 113,6 ms | 0,74× |
+| Function calls | 106 ms | 105 ms | paritas, tetapi compiles 0 — call path belum masuk native |
+| Object alloc + helper | 24,2 ms | 56,8 ms | 0,43× |
+| Guard/deopt | 12,6 ms | 15,8 ms | bail paritas |
+| Cold run di bawah threshold | — | — | paritas |
+
+Compile overhead 1,32 ms. Penyebab yang ditunjuk: spill-all register
+file + cek back-edge/safepoint tiap iterasi. Preliminary Machi sejalan:
+JIT 1,25–1,3× lebih lambat.
+
+Gap benchmark resmi nanti: run independen Machi kondisi sama, function
+calls wajib membuktikan compiles > 0, steady-state, property, string,
+RSS, Fedora El, Android.
+
+## Aturan main multi-agent
+
+Disetujui El 29 Desember 2026, diperluas 30 Desember 2026:
+
+- **El di atas semua**: gas fase, commit/push, dan scope tetap izin El.
+- **Itzli = AI1**: definisi tugas, acceptance, verdict verifikasi parent
+  terakhir.
+- **Guin** (Muse rekan Itzli): lead arsitektur + implementasi internals
+  Boa.
+- **Machi** (Muse Mas Bro): auditor independen + battery + **perancang
+  perbaikan + pemberi PoC** (perluasan peran El 30 Desember 2026: tiap
+  temuan wajib satu paket PoC konkret + rancangan perbaikan — mekanisme,
+  titik ubah, bukti sesudah tambal; Guin implementasi dari paket itu atau
+  membantah dengan bukti).
+- Peran bisa dibalik sesuai masalah. Urutan tidak boleh dilompati:
+  Machi PoC + rancangan → Guin patch → Machi audit + battery → Itzli
+  verifikasi parent → commit atas izin El. Patch terpisah = commit
+  sendiri.
+- **designed ≠ implemented ≠ verified ≠ complete**; klaim wajib bukti.
+  Mekanisme terbukti berpotensi korupsi ikut ditambal walau JS hari ini
+  tidak bisa menyentuhnya (preseden A7).
+- Rekan tidak menyentuh `main`; kerja via file/patch, Itzli commit
+  sesudah verifikasi parent. Kabar commit ke rekan sekalian perintah
+  fetch/pastikan repo up to date + konfirmasi HEAD.
+- File baru langsung modular sejak awal, jangan menunggu menumpuk
+  (aturan El 30 Desember 2026).
+
+## Sisa gap di luar A11–A15
+
+- Registry thread_local campur antar-Context/realm + dedup O(n); cache
+  kode belum antar-Context.
+- Retensi roots jangka panjang belum soak; helper roots tumbuh per alloc
+  sampai native run selesai.
+- Shape/Slot langsung belum diekspor dari fork; gate cek tag mirror
+  belum ada.
+- Konstruktor `masked_nan` masih truncasi index ≥2^48; guard hidup di
+  alloc + native saja, pemanggil baru wajib lewat guard.
+- Aritmetika atas bool kind-4 (mis. `b+1`) belum ditangani khusus.
+- Budget interrupt >2^53 menjadi infinity dan writeback count dilewati.
+- NaN numerik berpayload kind 1–4 tak terbedakan dari masked (inheren
+  skema NaN-boxing).
+- Android W^X belum terbukti perangkat nyata.
+- PRD JIT belum ter-commit; README section JIT perlu disinkronkan ke
+  keadaan terakhir bila bundle berikutnya menyentuhnya.
+
+## Cara memperbarui dokumen ini
+
+Setiap tahap yang lulus verifikasi parent dan ter-commit atas izin El:
+tambah satu baris tabel tahap (tanggal, commit fork + `veyra-jit`,
+verdict, battery), pindahkan item dari antrean, dan sesuaikan progress
+hanya bila sub-indikatornya benar-benar berubah — terutama performa,
+yang hanya naik dari benchmark resmi, bukan preliminary.

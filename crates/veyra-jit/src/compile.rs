@@ -372,7 +372,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                 StoreNan{dst} => { let v=b.ins().f64const(f64::NAN); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 StoreTrue{dst} => { let v=b.ins().f64const(boa_engine::jit_internals::masked_nan(4, 1)); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 StoreFalse{dst} => { let v=b.ins().f64const(boa_engine::jit_internals::masked_nan(4, 0)); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
-                CheckReturn => { b.ins().jump(next,&[]); }
+                CheckReturn => { b.ins().jump(next,&[]); } // A10 handled at Completed escape: interpreter runs CheckReturn
                 IncrementLoopIteration => {
                     // Guard back-edge: written register NaN -> deopt spill.
                     let mut bad = b.ins().iconst(types::I8, 0);
