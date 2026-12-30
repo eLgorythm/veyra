@@ -1833,15 +1833,15 @@ sendiri.
 - M240 canvas2d core completion DONE 2026-12-25 (gate READY; antrean tier-1 audit M231 bersih total).
 - M241 sisa refleksi IDL + salah-perilaku mikro + flush scroll DONE 2026-12-25 (gate READY; tier-1 #1/#2/#7-scroll audit M240).
 - M242 registry interface + rantai instanceof (1a) DONE 2026-12-25 (gate READY; tier-1 #3 + separuh #8 audit M240; DOMParser 1b parkir).
-- M243 DOMParser 1b (text/html inert + subset XML jujur + parsererror) — builder selesai, verdict parent ditunggu (tier-1 #4 audit M240).
-- M245 permukaan BiDi sisa non-emulation (dialog/extra headers/data collector/permissions/download/fragment+failed+aborted/script.message; 48/69 command, 24/24 event) — builder selesai, verdict parent ditunggu. Emulation milestone sendiri.
-- M246 batch Document/Element sisa + responseXML parser XML — builder selesai, verdict parent ditunggu (tier-1 #5/#6 audit M240).
+- M243 DOMParser 1b (text/html inert + subset XML jujur + parsererror) — DONE, parent-verified (tier-1 #4 audit M240).
+- M245 permukaan BiDi sisa non-emulation (dialog/extra headers/data collector/permissions/download/fragment+failed+aborted/script.message; 48/69 command, 24/24 event) — DONE, parent-verified. Emulation milestone sendiri.
+- M246 batch Document/Element sisa + responseXML parser XML — DONE, parent-verified (tier-1 #5/#6 audit M240).
 - M247 audit API ulang lawan M246: 893/291/19 dari 1.203 (74,2%), nol regresi permukaan.
-- M248 batch perbaikan kecil antrean audit #1 (select.remove, init* legacy, relList, view, charset/CDATA/PI/caretPosition, ctor Storage/TreeWalker, on* sisa, flush scroll window) — builder selesai, verdict parent ditunggu. Audit round 1 sesudahnya 905/280/18.
-- M249 emulation BiDi 1a (store global/userContext/context; timezone/locale parsial berlabel, UA/touch/orientation/screenSettings nyata, 4 unsupported eksplisit; dispatch 58/69 dikenal) — builder selesai, verdict parent ditunggu. 1b: geolocation/mediaFeatures/network/scripting.
-- M250 emulation BiDi 1b (geolocation + navigator.geolocation nyata, mediaFeatures parsial 2/29, network offline per-tab + disconnect WebSocket, scripting per-tab; dispatch 62/69 dikenal, emulation 14/14: 7 nyata, 3 parsial, 4 unsupported) — builder selesai, verdict parent ditunggu.
-- M251 customElements autonomous Tier 1 (registry define/get/getName/whenDefined/upgrade per-realm, lifecycle connected/disconnected/attributeChanged/adopted, upgrade parser + innerHTML, :defined; customized built-ins/form-associated NotSupportedError eksplisit, ElementInternals absen, new X() langsung throw tercatat) — builder selesai, verdict parent ditunggu.
-- M252 :valid/:invalid + getComputedStyle completion (validity overlay veyra-dom + pseudo saudara, agregasi form/fieldset, sharing bit 64; computed 31→88 properti + custom props; pseudo arg SyntaxError) — builder selesai, verdict parent ditunggu.
+- M248 batch perbaikan kecil antrean audit #1 (select.remove, init* legacy, relList, view, charset/CDATA/PI/caretPosition, ctor Storage/TreeWalker, on* sisa, flush scroll window) — DONE, parent-verified. Audit round 1 sesudahnya 905/280/18.
+- M249 emulation BiDi 1a (store global/userContext/context; timezone/locale parsial berlabel, UA/touch/orientation/screenSettings nyata, 4 unsupported eksplisit; dispatch 58/69 dikenal) — DONE, parent-verified. 1b: geolocation/mediaFeatures/network/scripting.
+- M250 emulation BiDi 1b (geolocation + navigator.geolocation nyata, mediaFeatures parsial 2/29, network offline per-tab + disconnect WebSocket, scripting per-tab; dispatch 62/69 dikenal, emulation 14/14: 7 nyata, 3 parsial, 4 unsupported) — DONE, parent-verified.
+- M251 customElements autonomous Tier 1 (registry define/get/getName/whenDefined/upgrade per-realm, lifecycle connected/disconnected/attributeChanged/adopted, upgrade parser + innerHTML, :defined; customized built-ins/form-associated NotSupportedError eksplisit, ElementInternals absen, new X() langsung throw tercatat) — DONE, parent-verified.
+- M252 :valid/:invalid + getComputedStyle completion (validity overlay veyra-dom + pseudo saudara, agregasi form/fieldset, sharing bit 64; computed 31→88 properti + custom props; pseudo arg SyntaxError) — DONE, parent-verified.
 
 ## Current status (M268, 2026-12-30)
 
@@ -1854,6 +1854,5 @@ Battery 2190/0, regressions 482/482, CDP 122 arms/15 domains, BiDi 62/69, API pr
 maps tier 1, service worker tier 1. Big foundation decisions parked:
 WASM, WebGL, shell GUI.
  JIT programme runs in parallel on branch `veyra-jit`
-(Cranelift, Boa fork, feature off): Fase 1-2 committed, Fase 3
-GC integration + module refactor in verification; main stays
-interpreter-only until El decides merge.
+(Cranelift, Boa fork, feature off): Fase 1-3 committed, module refactor + security
+patches verified; main stays interpreter-only until El decides merge.
