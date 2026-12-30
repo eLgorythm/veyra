@@ -3671,6 +3671,14 @@ fn engine_thread_main(
                 // driven-clock contract of the runtime unit tests
                 // (which never go through this loop) is untouched.
                 engine.refresh_js_clocks();
+                // M268: queued page tasks (MessageChannel /
+                // scheduler work, due timers, popstate-driven
+                // React updates) run BEFORE the next automation
+                // command, like a browser task queue — without
+                // this they waited for the 10ms idle tick and a
+                // Playwright evaluate right after a click read
+                // pre-update DOM (React hash-filter bench).
+                let _ = engine.tick_js(Instant::now());
                 match cmd {
             EngineCommand::GetVersion { reply } => {
                 let _ = reply.send(VersionInfo {

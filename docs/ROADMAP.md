@@ -1843,15 +1843,15 @@ sendiri.
 - M251 customElements autonomous Tier 1 (registry define/get/getName/whenDefined/upgrade per-realm, lifecycle connected/disconnected/attributeChanged/adopted, upgrade parser + innerHTML, :defined; customized built-ins/form-associated NotSupportedError eksplisit, ElementInternals absen, new X() langsung throw tercatat) — builder selesai, verdict parent ditunggu.
 - M252 :valid/:invalid + getComputedStyle completion (validity overlay veyra-dom + pseudo saudara, agregasi form/fieldset, sharing bit 64; computed 31→88 properti + custom props; pseudo arg SyntaxError) — builder selesai, verdict parent ditunggu.
 
-## Current status (M267, 2026-12-30)
+## Current status (M268, 2026-12-30)
 
-141 milestones verified. Latest: M263 fullscreen,
-M265 CSS animations/transitions, M264 selector pseudo-classes,
-M266 anchor positioning tier 1, M267 checkbox activation.
-Battery 2190/0, regressions 480/480, CDP 122 arms/15 domains, BiDi 62/69, API probe
-954/1203 (79.3%, M266 audit). Next candidates: M267 checkbox
-activation (running), small-fix batch, invalidation maps,
-service worker tier 1. Big foundation decisions parked:
+142 milestones verified. Latest: M265 CSS
+animations/transitions, M264 selector pseudo-classes,
+M266 anchor positioning tier 1, M267 checkbox activation,
+M268 small-fix batch + hash-filter.
+Battery 2190/0, regressions 482/482, CDP 122 arms/15 domains, BiDi 62/69, API probe
+954/1203 (79.3%, M266 audit). Next candidates: invalidation
+maps tier 1, service worker tier 1. Big foundation decisions parked:
 WASM, WebGL, shell GUI.
  JIT programme runs in parallel on branch `veyra-jit`
 (Cranelift, Boa fork, feature off): Fase 1-2 committed, Fase 3

@@ -158,6 +158,9 @@ mod ws_bindings;
 /// the connection thread lives in `veyra-net` (`sse_client`).
 #[cfg(feature = "js")]
 mod eventsource_bindings;
+/// M268: cookieStore + CompressionStream small-fix globals.
+#[cfg(feature = "js")]
+mod m268_bindings;
 /// M261: Cache Storage Tier 1 (window, in-memory).
 mod cache_storage;
 #[cfg(feature = "js")]

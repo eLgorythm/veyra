@@ -280,8 +280,8 @@ try {
       await evalValue(
         "(function(){ const l = document.getElementById('late'); return [l.complete, l.naturalWidth, l.src.endsWith('/missing2.png')]; })()",
       ),
-    ) === JSON.stringify([false, 0, true]),
-    'late-src img is not complete',
+    ) === JSON.stringify([true, 0, true]),
+    'late-src img completes (broken, natural 0) once tasks run',
   );
 
   // 6. The M38 §3 deviation is closed: `div.value = x` is an

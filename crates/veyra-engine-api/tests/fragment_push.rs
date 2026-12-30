@@ -110,14 +110,15 @@ fn fragment_click_pushes_entry_preserves_state_and_js() {
     );
     // No refetch: the JS variable set before the click is alive.
     assert_eq!(eval_num(&mut engine, "window.__alive"), 42.0);
-    // M102 rule unchanged: hashchange fires, popstate does not.
+    // M268: fragment navigation fires popstate before
+    // hashchange (spec; M102 pin corrected).
     assert_eq!(
         eval_str(&mut engine, "window.__hc.join(';')"),
         format!(
             "ae:http://127.0.0.1:{port}/ok|http://127.0.0.1:{port}/ok#sec"
         )
     );
-    assert_eq!(eval_num(&mut engine, "window.__ps"), 0.0);
+    assert_eq!(eval_num(&mut engine, "window.__ps"), 1.0); // M268 popstate
 }
 
 #[test]
@@ -229,7 +230,7 @@ fn removing_the_fragment_pushes() {
             "ae:http://127.0.0.1:{port}/ok#sec|http://127.0.0.1:{port}/ok"
         )
     );
-    assert_eq!(eval_num(&mut engine, "window.__ps"), 0.0);
+    assert_eq!(eval_num(&mut engine, "window.__ps"), 1.0); // M268 popstate
 }
 
 #[test]
@@ -314,7 +315,7 @@ fn location_hash_setter_pushes_and_fires() {
             "ae:http://127.0.0.1:{port}/ok|http://127.0.0.1:{port}/ok#sec"
         )
     );
-    assert_eq!(eval_num(&mut engine, "window.__ps"), 0.0);
+    assert_eq!(eval_num(&mut engine, "window.__ps"), 1.0); // M268 popstate
 }
 
 #[test]
@@ -372,7 +373,7 @@ fn location_replace_fragment_replaces_in_place() {
             "ae:http://127.0.0.1:{port}/ok|http://127.0.0.1:{port}/ok#sec"
         )
     );
-    assert_eq!(eval_num(&mut engine, "window.__ps"), 0.0);
+    assert_eq!(eval_num(&mut engine, "window.__ps"), 1.0); // M268 popstate
 }
 
 #[test]

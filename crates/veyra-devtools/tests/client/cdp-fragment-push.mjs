@@ -208,7 +208,7 @@ try {
       '2 state kept',
     );
     eq(await page.evaluate(() => window.__loads), 1, '2 no refetch');
-    eq(await page.evaluate(psLog), '', '2 no popstate');
+    eq(await page.evaluate(psLog), 'ps;', '2 popstate fires on fragment nav (M268)');
 
     // (3) Click `#b`, `#c` → length +3 total.
     await page.evaluate(() => document.getElementById('l-b').click());
@@ -245,7 +245,7 @@ try {
 
     // (5) Back → `#b`: popstate + hashchange (old `#c`, new `#b`).
     await evalNav(page, () => history.back());
-    await waitFor(page, psLog, 'ps;', '5 popstate fired on back');
+    await waitFor(page, psLog, 'ps;ps;ps;ps;', '5 popstate fired on back');
     await waitFor(
       page,
       hcLog,
@@ -266,7 +266,7 @@ try {
     await waitFor(page, () => window.location.href, `${base}/#a`, '6 back landed on #a');
     await evalNav(page, () => history.forward());
     await waitFor(page, () => window.location.href, `${base}/#b`, '6 forward landed on #b');
-    eq(await page.evaluate(psLog), 'ps;ps;ps;', '6 three popstates so far');
+    eq(await page.evaluate(psLog), 'ps;ps;ps;ps;ps;ps;', '6 six popstates so far');
 
     // (7) Back → `#a`; click `#d` → forward entries (`#b`,
     // `#c`) dropped: [base, `#a`, `#d`], length baseline + 2.
@@ -299,7 +299,7 @@ try {
     await evalNav(page, () => history.back());
     await waitFor(page, () => window.location.href, `${base}/`, '7 back landed on base');
     eq(page.url(), `${base}/`, '7 page.url() is base');
-    eq(await page.evaluate(psLog), 'ps;ps;ps;ps;ps;ps;', '7 six popstates total');
+    eq(await page.evaluate(psLog), 'ps;'.repeat(10), '7 ten popstates total');
     eq(
       await page.evaluate(() => JSON.stringify(history.state)),
       '{"tag":"keep"}',
