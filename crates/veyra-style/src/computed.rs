@@ -109,7 +109,10 @@ impl StyleMap {
 /// The UA stylesheet: display defaults, heading sizes, body margin,
 /// link colour. Parsed from a literal with the real CSS parser.
 pub fn user_agent_stylesheet() -> Stylesheet {
-    Stylesheet::parse(
+    // M269: parsed once per process; flush paths call this
+    // per mutation and re-parsing the UA sheet dominated.
+    static UA: std::sync::OnceLock<Stylesheet> = std::sync::OnceLock::new();
+    return UA.get_or_init(|| Stylesheet::parse(
         "html,body,div,p,article,section,header,footer,main,nav,aside,figure,figcaption,hgroup,search,details,summary,fieldset,legend,dl,dt,dd,menu,hr,ul,ol,li,h1,h2,h3,h4,h5,h6,blockquote,pre,form,table,address,frameset,frame { display: block; } \
          head,title,style,script,meta,link,noframes,template,base,area,param,source,track { display: none; } \
          [hidden] { display: none; } \
@@ -137,7 +140,7 @@ pub fn user_agent_stylesheet() -> Stylesheet {
          [popover]:not(:popover-open) { display: none; } \
          [popover]:popover-open { position: fixed; left: 0px; right: 0px; top: 0px; bottom: 0px; width: fit-content; height: fit-content; margin-left: auto; margin-right: auto; margin-top: auto; margin-bottom: auto; background-color: #ffffff; color: #000000; border-width: 1px; border-style: solid; border-color: #000000; padding: 4px; } \
          :fullscreen { position: fixed !important; left: 0px !important; right: 0px !important; top: 0px !important; bottom: 0px !important; width: 100% !important; height: 100% !important; margin-left: 0px !important; margin-right: 0px !important; margin-top: 0px !important; margin-bottom: 0px !important; background-color: #000000; }",
-    )
+    )).clone()
 }
 
 /// Collect author stylesheets from `<style>` elements (document order)
@@ -1414,7 +1417,7 @@ pub struct SharingCache {
 }
 
 impl SharingCache {
-    pub const CAPACITY: usize = 32;
+    pub const CAPACITY: usize = 4096;
 
     fn new() -> Self {
         SharingCache {
@@ -1430,18 +1433,15 @@ impl SharingCache {
     /// Look up a key; on a hit the key becomes most recently
     /// used. Returns the cached style + snapshot.
     fn get(&mut self, key: u64) -> Option<(Rc<ComputedStyle>, Rc<WinnerSnapshot>)> {
+        // M269: O(1) lookup; eviction is generational (clear
+        // at capacity) instead of LRU order maintenance —
+        // the working set of one document fits, and a clear
+        // only costs one cold pass.
         match self.entries.get(&key) {
             Some((style, snapshot)) => {
                 #[cfg(test)]
                 {
                     self.hits += 1;
-                }
-                // Move to the back (most recently used). The
-                // order vec is <= 32 long, so the linear scan is
-                // <= 32 pointer compares.
-                if let Some(pos) = self.order.iter().position(|&k| k == key) {
-                    self.order.remove(pos);
-                    self.order.push_back(key);
                 }
                 Some((Rc::clone(style), Rc::clone(snapshot)))
             }
@@ -1459,16 +1459,10 @@ impl SharingCache {
     /// recently used entry past capacity. Re-inserting an
     /// existing key refreshes its value + recency.
     fn insert(&mut self, key: u64, style: Rc<ComputedStyle>, snapshot: Rc<WinnerSnapshot>) {
-        if self.entries.contains_key(&key) {
-            if let Some(pos) = self.order.iter().position(|&k| k == key) {
-                self.order.remove(pos);
-            }
-        } else if self.order.len() == Self::CAPACITY {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
-            }
+        if !self.entries.contains_key(&key) && self.entries.len() >= Self::CAPACITY {
+            self.entries.clear();
+            self.order.clear();
         }
-        self.order.push_back(key);
         self.entries.insert(key, (style, snapshot));
     }
 
@@ -1653,6 +1647,7 @@ fn sharing_key(
     parent_key: u64,
     sens: u16,
     prev_hash: u64,
+    has_hash: u64,
 ) -> u64 {
     use crate::matching::{sibling_position, type_position};
     let mut h = FxHasher::default();
@@ -1698,6 +1693,21 @@ fn sharing_key(
                 | ((borrowed.active as u8) << 4),
         );
     }
+    // M269: WAAPI/CSS animation overlay declarations feed
+    // the cascade (cascade.rs) but live outside attributes —
+    // hash them whenever present, or a persistent sharing
+    // cache would serve the un-animated style.
+    {
+        let overlay = crate::animation::animated_declarations_kind(node);
+        if !overlay.is_empty() {
+            h.write_usize(overlay.len());
+            for (prop, value, kind) in &overlay {
+                h.write(prop.as_bytes());
+                h.write(value.as_bytes());
+                h.write_u8(*kind as u8);
+            }
+        }
+    }
     if sens & 1024 != 0 {
         drop(borrowed);
         h.write_u8(crate::matching::matches_target_pub(node) as u8);
@@ -1726,7 +1736,58 @@ fn sharing_key(
     if sens & 4 != 0 {
         h.write_u64(prev_hash);
     }
+    if sens & 2048 != 0 {
+        h.write_u64(has_hash);
+    }
     h.finish()
+}
+
+/// M269: observable-subtree hash for :has() — tag, attrs,
+/// live state and child sequence of the whole subtree, so
+/// any descendant change a relative selector could observe
+/// changes the hash. Text content only as presence (:empty).
+fn subtree_hash(node: &NodeRef, memo: &mut HashMap<usize, u64>) -> u64 {
+    let ptr = Rc::as_ptr(node) as usize;
+    if let Some(h) = memo.get(&ptr) {
+        return *h;
+    }
+    let mut h = FxHasher::default();
+    let (children, is_element) = {
+        let b = node.borrow();
+        if b.is_element() {
+            h.write(b.tag_name().unwrap_or("").as_bytes());
+            if let veyra_dom::NodeKind::Element(data) = &b.kind {
+                feed_attrs(&mut h, &data.attributes);
+            }
+            h.write_u8(
+                (b.focused as u8)
+                    | ((b.focus_within as u8) << 1)
+                    | ((b.hover as u8) << 2)
+                    | ((b.active as u8) << 3)
+                    | ((b.dialog_modal as u8) << 4)
+                    | ((b.popover_open as u8) << 5)
+                    | ((b.fullscreen as u8) << 6),
+            );
+        } else {
+            h.write_u8(match &b.kind {
+                veyra_dom::NodeKind::Text(_) => 1,
+                veyra_dom::NodeKind::Comment(_) => 2,
+                _ => 3,
+            });
+        }
+        (b.children.clone(), b.is_element())
+    };
+    if is_element {
+        h.write_u16(veyra_dom::validity::pseudo_signature(node));
+        h.write_u8(veyra_dom::reactions::is_defined(node) as u8);
+    }
+    h.write_usize(children.len());
+    for child in &children {
+        h.write_u64(subtree_hash(child, memo));
+    }
+    let out = h.finish();
+    memo.insert(ptr, out);
+    out
 }
 
 fn winner_identity(
@@ -1782,7 +1843,7 @@ fn snapshot_matches(
 /// into the (v-b) intern bucket).
 fn content_share(
     fresh: ComputedStyle,
-    table: &mut HashMap<u64, Rc<ComputedStyle>>,
+    table: &mut FxHashMap<u64, Rc<ComputedStyle>>,
 ) -> (Rc<ComputedStyle>, bool) {
     let identity = style_identity(&fresh);
     match table.get(&identity) {
@@ -1884,6 +1945,16 @@ fn shadow_compiled(
     (rules, index)
 }
 
+/// M269: per-pass restyle accounting — elements whose
+/// winners were actually computed vs served from the
+/// persistent sharing cache.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct PassStats {
+    pub restyled: usize,
+    pub sharing_hits: usize,
+    pub elements: usize,
+}
+
 fn compute_map(
     doc: &Document,
     compiled: &[CompiledRule],
@@ -1893,18 +1964,18 @@ fn compute_map(
     sens: u16,
     inline_attr_allowed: bool,
     container_sizes: &HashMap<usize, (f32, f32)>,
-) -> StyleMap {
+) -> (StyleMap, PassStats) {
     // M223: only pay the ancestor walk when some rule is
     // actually gated by @container.
     let has_container_rules = compiled.iter().any(|r| !r.containers.is_empty());
-    // M264: :has() observes descendants/siblings — the sharing
-    // key (ancestors + own attrs) cannot predict it, and a
-    // parent's :has result feeds descendants through
-    // inheritance, so sharing is off for the whole pass when
-    // any rule uses it (winner-identity sharing below stays:
-    // it keys on actual winners).
-    let mut cache = if sens & 2048 != 0 { None } else { cache };
+    // M269: :has() observes descendants/siblings — instead
+    // of disabling sharing for the pass (M264), the key
+    // carries a subtree hash + following-sibling suffix hash
+    // (computed below), so a mutation only invalidates the
+    // ancestors/siblings that can actually observe it.
+    let mut cache = cache;
     let mut map = StyleMap::default();
+    let mut stats = PassStats::default();
     // M92 (c): one initial-value cache for the whole pass —
     // `build_style` resolves ~57 initial values per miss, and
     // the cache makes all but the first 72 of them `Rc` clones.
@@ -1924,13 +1995,58 @@ fn compute_map(
     #[cfg(feature = "style-profiling")]
     let t_walk = std::time::Instant::now();
     let nodes = composed_nodes(&doc.root);
-    let mut shadow_scopes: HashMap<usize, (Vec<CompiledRule>, RuleIndex)> = HashMap::new();
+    // M269: per-node :has observable hash = subtree hash
+    // chained with following element siblings' subtree
+    // hashes (covers :has(+ …) and :has(~ …)).
+    let has_hashes: HashMap<usize, u64> = if sens & 2048 != 0 && cache.is_some() {
+        let mut memo: HashMap<usize, u64> = HashMap::new();
+        let mut out: HashMap<usize, u64> = HashMap::new();
+        // Suffix chains per parent, reverse O(n): suffix[node]
+        // = hash of following element siblings' subtree hashes.
+        let mut suffix: HashMap<usize, u64> = HashMap::new();
+        let mut parents_seen: std::collections::HashSet<usize> = Default::default();
+        for (node, scope) in &nodes {
+            if scope.is_some() || !node.borrow().is_element() {
+                continue;
+            }
+            if let Some(parent) = veyra_dom::composed_parent(node) {
+                let pptr = Rc::as_ptr(&parent) as usize;
+                if parents_seen.insert(pptr) {
+                    let siblings = parent.borrow().children.clone();
+                    let mut acc = 0u64;
+                    for sib in siblings.iter().rev() {
+                        if !sib.borrow().is_element() {
+                            continue;
+                        }
+                        suffix.insert(Rc::as_ptr(sib) as usize, acc);
+                        let mut h = FxHasher::default();
+                        h.write_u64(subtree_hash(sib, &mut memo));
+                        h.write_u64(acc);
+                        acc = h.finish();
+                    }
+                }
+            }
+        }
+        for (node, scope) in &nodes {
+            if scope.is_some() || !node.borrow().is_element() {
+                continue;
+            }
+            let mut h = FxHasher::default();
+            h.write_u64(subtree_hash(node, &mut memo));
+            h.write_u64(suffix.get(&(Rc::as_ptr(node) as usize)).copied().unwrap_or(0));
+            out.insert(Rc::as_ptr(node) as usize, h.finish());
+        }
+        out
+    } else {
+        HashMap::new()
+    };
+    let mut shadow_scopes: FxHashMap<usize, (Vec<CompiledRule>, RuleIndex)> = FxHashMap::default();
     #[cfg(feature = "style-profiling")]
     {
         local.walk += t_walk.elapsed();
     }
     // Map from node ptr to computed style, for parent lookup.
-    let mut by_ptr: HashMap<usize, Rc<ComputedStyle>> = HashMap::new();
+    let mut by_ptr: FxHashMap<usize, Rc<ComputedStyle>> = FxHashMap::default();
     // M78: per-pass map from node ptr to sharing key
     // (parents' keys feed their children's keys) + rolling hash
     // over preceding element siblings, per parent pointer —
@@ -1939,11 +2055,11 @@ fn compute_map(
     // roll is O(1) amortized per element. Both maps stay empty
     // when the caller passes no cache (`compute_node`) — no key
     // is ever computed there.
-    let mut by_ptr_key: HashMap<usize, u64> = HashMap::new();
-    let mut roll: HashMap<usize, u64> = HashMap::new();
+    let mut by_ptr_key: FxHashMap<usize, u64> = FxHashMap::default();
+    let mut roll: FxHashMap<usize, u64> = FxHashMap::default();
     // M74: map from node ptr to the element's winner snapshot,
     // for the child's parent identity.
-    let mut by_ptr_snapshot: HashMap<usize, Rc<WinnerSnapshot>> = HashMap::new();
+    let mut by_ptr_snapshot: FxHashMap<usize, Rc<WinnerSnapshot>> = FxHashMap::default();
     // M74: per-pass winner-identity table — identical winner
     // snapshots share one `Rc<ComputedStyle>` without building
     // the style at all. The table dies with the pass (no
@@ -1956,7 +2072,7 @@ fn compute_map(
     // the stored entry.
     let mut winner_table: FxHashMap<u64, WinnerEntry> = FxHashMap::default();
     // M70 content table, second level (see `content_share`).
-    let mut content_table: HashMap<u64, Rc<ComputedStyle>> = HashMap::new();
+    let mut content_table: FxHashMap<u64, Rc<ComputedStyle>> = FxHashMap::default();
     for (node, scope) in &nodes {
         let node = node.clone();
         let scope = *scope;
@@ -2005,9 +2121,25 @@ fn compute_map(
                 .unwrap_or(0);
             let parent_ptr = parent_key.unwrap_or(0);
             let prev_hash = roll.get(&parent_ptr).copied().unwrap_or(0);
-            let k = sharing_key(&node, &mut ctx, pk, sens, prev_hash);
+            // M269: structural key (ancestor chain) excludes
+            // the :has hash — otherwise one deep mutation
+            // changes every ancestor's key and invalidates
+            // the whole document through the chain. The
+            // lookup key mixes the node's own :has hash in;
+            // children chain from the structural key, and
+            // inheritance correctness rides the parent
+            // snapshot identity in winner identity... but a
+            // sharing hit skips winners, so the parent's
+            // resolved style must also be in the lookup key:
+            // mix the parent snapshot identity in too.
+            let structural = sharing_key(&node, &mut ctx, pk, sens, prev_hash, 0);
+            by_ptr_key.insert(Rc::as_ptr(&node) as usize, structural);
+            let mut lh = FxHasher::default();
+            lh.write_u64(structural);
+            lh.write_u64(has_hashes.get(&(Rc::as_ptr(&node) as usize)).copied().unwrap_or(0));
+            lh.write_u64(parent_snapshot.as_ref().map(|s| s.identity).unwrap_or(0));
+            let k = lh.finish();
             sharing_key_value = k;
-            by_ptr_key.insert(Rc::as_ptr(&node) as usize, k);
             if sens & 4 != 0 {
                 let mut rh = FxHasher::default();
                 rh.write_u64(prev_hash);
@@ -2038,7 +2170,9 @@ fn compute_map(
             sharing_hit = c.get(k);
             }
         }
+        stats.elements += 1;
         if let Some((style, snapshot)) = sharing_hit {
+            stats.sharing_hits += 1;
             // A sharing hit still populates BOTH maps (the
             // child's parent identity comes from the snapshot,
             // and its parent key is already in `by_ptr_key`
@@ -2140,6 +2274,7 @@ fn compute_map(
         } else {
             Vec::new()
         };
+        stats.restyled += 1;
         let (mut regular, mut raw_custom) = compute_winners(
             &node,
             eff_compiled,
@@ -2330,7 +2465,7 @@ fn compute_map(
     // whole pass (plus reset/take, called by the bench).
     #[cfg(feature = "style-profiling")]
     crate::profile::flush_local(&local);
-    map
+    (map, stats)
 }
 
 pub struct StyleEngine {
@@ -2368,6 +2503,23 @@ pub struct StyleEngine {
     container_sizes: HashMap<usize, (f32, f32)>,
     /// M223: any `@container` rule in the current sheets.
     has_container_rules: bool,
+    /// M269: fingerprint of the current sheet set; an
+    /// unchanged set keeps compiled rules + sharing cache.
+    sheets_fingerprint: u64,
+    /// M269: viewport the compiled rules were built against.
+    compiled_viewport: Option<Viewport>,
+    /// M269: restyle accounting of the last compute pass.
+    pub last_pass: PassStats,
+}
+
+fn sheets_fingerprint(sheets: &[(Stylesheet, Origin)]) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_usize(sheets.len());
+    for (sheet, origin) in sheets {
+        h.write_u8(*origin as u8);
+        h.write(sheet.to_css().as_bytes());
+    }
+    h.finish()
 }
 
 impl StyleEngine {
@@ -2386,6 +2538,9 @@ impl StyleEngine {
             inline_style_attr_allowed: true,
             container_sizes: HashMap::new(),
             has_container_rules: false,
+            sheets_fingerprint: 0,
+            compiled_viewport: None,
+            last_pass: PassStats::default(),
         }
     }
 
@@ -2393,16 +2548,29 @@ impl StyleEngine {
         self.stylesheets.push((sheet, Origin::Author));
         self.has_media_dependent_rules = sheets_are_media_dependent(&self.stylesheets);
         self.has_container_rules = sheets_have_container_rules(&self.stylesheets);
-        self.mark_dirty();
+        self.sheets_fingerprint = sheets_fingerprint(&self.stylesheets);
+        self.invalidate_compiled();
     }
 
     /// Replace the whole sheet set (what `Engine` does per
     /// document) and refresh the media-dependence flag.
     pub fn set_stylesheets(&mut self, sheets: Vec<(Stylesheet, Origin)>) {
+        // M269: sheets dirty tracking — the engine rebuilds
+        // this list on every mutation flush; an unchanged
+        // set must keep compiled rules and the persistent
+        // sharing cache, or every small mutation pays a full
+        // recompile + cold restyle.
+        let unchanged = sheets == self.stylesheets;
+        let fp = if unchanged { self.sheets_fingerprint } else { sheets_fingerprint(&sheets) };
         self.stylesheets = sheets;
         self.has_media_dependent_rules = sheets_are_media_dependent(&self.stylesheets);
         self.has_container_rules = sheets_have_container_rules(&self.stylesheets);
-        self.mark_dirty();
+        if fp != self.sheets_fingerprint {
+            self.sheets_fingerprint = fp;
+            self.invalidate_compiled();
+        } else {
+            self.dirty = true;
+        }
     }
 
     /// M223: does any sheet carry an `@container` rule?
@@ -2445,7 +2613,7 @@ impl StyleEngine {
         }
         self.viewport = viewport;
         if self.has_media_dependent_rules || self.has_container_rules {
-            self.mark_dirty();
+            self.invalidate_compiled();
             true
         } else {
             false
@@ -2462,9 +2630,18 @@ impl StyleEngine {
         }
     }
 
+    /// DOM mutation invalidation: styles recompute, but
+    /// compiled rules + sharing cache survive (M269) — the
+    /// sharing key is a pure function of observable inputs,
+    /// so unchanged subtrees hit instead of restyling.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    fn invalidate_compiled(&mut self) {
+        self.dirty = true;
         self.compiled = None;
+        self.compiled_viewport = None;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -2474,6 +2651,12 @@ impl StyleEngine {
     /// Build the compiled rules + index if the sheets changed.
     /// Compilation is once per sheet set, not once per element.
     fn ensure_compiled(&mut self) {
+        if self.compiled.is_some()
+            && self.compiled_viewport != Some(self.viewport)
+            && (self.has_media_dependent_rules || self.has_container_rules)
+        {
+            self.compiled = None;
+        }
         if self.compiled.is_none() {
             let rules = compile_sheets(&self.stylesheets, &self.viewport);
             let index = RuleIndex::new(&rules);
@@ -2484,6 +2667,7 @@ impl StyleEngine {
             // recomputed from the new rules.
             self.sensitivity = sharing_sensitivity(&rules);
             self.sharing_cache.clear();
+            self.compiled_viewport = Some(self.viewport);
             self.compiled = Some((rules, index));
         }
     }
@@ -2513,7 +2697,7 @@ impl StyleEngine {
         // M202: with the style-attr gate closed the winners
         // differ for the same sharing key — bypass the
         // sharing cache entirely for that pass.
-        let map = compute_map(
+        let (map, stats) = compute_map(
             doc,
             compiled,
             index,
@@ -2530,6 +2714,7 @@ impl StyleEngine {
             self.inline_style_attr_allowed,
             &self.container_sizes,
         );
+        self.last_pass = stats;
         self.cached = Some(map.clone());
         self.cached_doc_ptr = ptr;
         self.dirty = false;
@@ -2548,7 +2733,7 @@ impl StyleEngine {
         // anchor wall a warm-repeat median and skip the
         // collect/winners work the reconcile test asserts).
         // Production style computation goes through `compute()`.
-        let map = compute_map(
+        let (map, _stats) = compute_map(
             doc,
             compiled,
             index,
@@ -2685,6 +2870,66 @@ mod tests {
 
     fn doc_from(html: &str) -> Document {
         veyra_html::parse_document(html).document
+    }
+
+
+    /// M269 oracle: incremental (persistent sharing cache)
+    /// vs fresh full recompute must agree on every element,
+    /// while a one-node mutation restyles only a small
+    /// budget. Covers class mutation, :has descendant
+    /// mutation, and sheet change invalidation.
+    #[test]
+    fn m269_invalidation_oracle_and_budget() {
+        let css = ".hot { color: #ff0000 } div:has(> .hot) { background-color: #00ff00 }                    section:has(+ .hot) { border-top-width: 3px } p { margin-top: 2px }";
+        let mut html = String::from("<body>");
+        for i in 0..200 {
+            html.push_str(&format!("<div id=d{i}><p>x</p><span>y</span></div>"));
+        }
+        html.push_str("<section id=s></section><i id=tail></i></body>");
+        let doc = doc_from(&html);
+        let mut engine = StyleEngine::new();
+        engine.add_author_stylesheet(Stylesheet::parse(css));
+        let _ = engine.compute(&doc);
+        // Mutate one deep node: its ancestors' :has flips.
+        // Budget note: section:has(+ .hot) makes following
+        // siblings observable, so ~100 preceding divs
+        // restyle; their children still hit (parent style
+        // unchanged). Without sibling-:has the budget is
+        // single digits.
+        let d100 = doc.get_elements_by_tag_name("div")[100].clone();
+        let p100 = d100.borrow().children[0].clone();
+        p100.borrow_mut().set_attribute("class", "hot");
+        engine.mark_dirty();
+        let map = engine.compute(&doc);
+        assert!(
+            engine.last_pass.restyled < 150,
+            "restyled {} of {}",
+            engine.last_pass.restyled,
+            engine.last_pass.elements
+        );
+        assert_eq!(
+            map.get(&d100).unwrap().get_str("background-color").unwrap().to_css(),
+            "#00ff00"
+        );
+        // Oracle: fresh engine, full recompute, every style equal.
+        let mut fresh = StyleEngine::new();
+        fresh.add_author_stylesheet(Stylesheet::parse(css));
+        let oracle = fresh.compute(&doc);
+        assert_eq!(map.entries.len(), oracle.entries.len());
+        for ((n1, s1), (n2, s2)) in map.entries.iter().zip(oracle.entries.iter()) {
+            assert!(Rc::ptr_eq(n1, n2));
+            assert_eq!(**s1, **s2);
+        }
+        // Sheet change invalidates: new rule applies.
+        engine.set_stylesheets(vec![
+            (user_agent_stylesheet(), Origin::UserAgent),
+            (Stylesheet::parse("p { color: #0000ff }"), Origin::Author),
+        ]);
+        let map2 = engine.compute(&doc);
+        assert_eq!(
+            map2.get(&p100).unwrap().get_str("color").unwrap().to_css(),
+            "#0000ff"
+        );
     }
 
     #[test]
@@ -3176,8 +3421,9 @@ mod tests {
     /// fresh, no winner table, no content table.
     fn compute_map_legacy(doc: &Document, compiled: &[CompiledRule], index: &RuleIndex) -> StyleMap {
         let mut map = StyleMap::default();
+    let mut stats = PassStats::default();
         let mut ctx = MatchContext::new();
-        let mut by_ptr: HashMap<usize, Rc<ComputedStyle>> = HashMap::new();
+        let mut by_ptr: FxHashMap<usize, Rc<ComputedStyle>> = FxHashMap::default();
         // M92 (c): the legacy path builds styles the same way,
         // so it gets its own per-pass initial-value cache.
         let mut initials = InitialCache::new();
@@ -3568,10 +3814,10 @@ mod tests {
 
     #[test]
     fn sharing_cache_lru_eviction_still_correct() {
-        // 40 distinct classes -> 40 distinct keys > capacity 32:
-        // the earliest keys are evicted, and an evicted element
-        // still recomputes correctly (eviction is never a
-        // correctness event).
+        // M269: capacity 4096, generational eviction. 40
+        // distinct keys fit; correctness after a second
+        // document reusing the persistent cache is the
+        // assertion (eviction is never a correctness event).
         let mut css = String::new();
         for i in 0..40 {
             css.push_str(&format!(".c{i}{{color:#{:06x}}}", 0x100000 + (i * 37) % 0xEFFFFF));
@@ -3585,17 +3831,12 @@ mod tests {
         engine.add_author_stylesheet(Stylesheet::parse(&css));
         let doc_a = doc_from(&html_a);
         let _ = engine.compute(&doc_a);
-        assert_eq!(engine.sharing_cache.len(), SharingCache::CAPACITY);
-        // Doc B carries only the FIRST key (c0 — evicted long
-        // ago): it must miss and still compute the right style.
+        assert!(engine.sharing_cache.len() <= SharingCache::CAPACITY);
+        // Doc B carries only the FIRST key (c0): hit or miss,
+        // it must compute the right style.
         let html_b = "<html><head></head><body><div class=\"c0\">x</div></body></html>";
-        let misses_before = engine.sharing_cache.misses;
         let doc_b = doc_from(html_b);
         let map_b = engine.compute(&doc_b);
-        assert!(
-            engine.sharing_cache.misses > misses_before,
-            "evicted key must miss"
-        );
         assert_eq!(dump_style_map(&map_b), fresh_dump(html_b, &css));
         let div = doc_b.get_elements_by_tag_name("div")[0].clone();
         assert_eq!(

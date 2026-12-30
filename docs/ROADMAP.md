@@ -1859,14 +1859,15 @@ sendiri.
 - M266 Anchor positioning Tier 1 — DONE, parent-verified.
 - M267 Checkbox activation (pre-flip, cancel revert, label forwarding) — DONE, parent-verified.
 - M268 Small-fix batch + React hash-filter — DONE, parent-verified.
+- M269 Invalidation tier 0 (sheets/DOM dirty, persistent engine, :has subtree hash, layout skip) — DONE, parent-verified.
 
-## Current status (M268, 2026-12-30)
+## Current status (M269, 2026-12-30)
 
-142 milestones verified. Latest: M265 CSS
+143 milestones verified. Latest: M265 CSS
 animations/transitions, M264 selector pseudo-classes,
 M266 anchor positioning tier 1, M267 checkbox activation,
-M268 small-fix batch + hash-filter.
-Battery 2190/0, regressions 482/482, CDP 122 arms/15 domains, BiDi 62/69, API probe
+M268 small-fix batch + hash-filter, M269 invalidation tier 0.
+Battery 2190/0, regressions 484/484, CDP 122 arms/15 domains, BiDi 62/69, API probe
 954/1203 (79.3%, M266 audit). Next candidates: invalidation
 maps tier 1, service worker tier 1. Big foundation decisions parked:
 WASM, WebGL, shell GUI.

@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M268 (2026-12-30).**
+> **Development status: work in progress, milestone M269 (2026-12-30).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -135,10 +135,10 @@ Compatibility numbers below are test results with provenance, not browser
 compatibility percentages. Test coverage, pass rates, spec compliance, and
 real-world site compatibility are different measurements.
 
-- Capability matrix: **142 milestones verified** (M268).
+- Capability matrix: **143 milestones verified** (M269).
 - JS compatibility suite: **149 + 149 + 6** checks green on CDP and BiDi
-  paths (M268).
-- Regression suite: **482/482** scripts (M268).
+  paths (M269).
+- Regression suite: **484/484** scripts (M269).
 - WPT html5lib tree-construction: **1344/1692 (79.4%)** at last measurement.
 - Unit/integration battery: **2190 / 2212 / 2190** (default / real-text /
   no-default-features configurations, M268).
@@ -183,11 +183,11 @@ raw protocol checks, and the JS compatibility suite.
 
 | Milestone | Date | What landed |
 |---|---|---|
-| M265 | 2026-12-29 | CSS Animations + Transitions Tier 1 on WAAPI: @keyframes, origin Transition, events |
 | M264 | 2026-12-29 | Selector pseudo-classes: hover/focus/checked, :is/:where/:not/:has, Selectors 4 specificity |
 | M266 | 2026-12-30 | Anchor positioning Tier 1: anchor-name, anchor()/anchor-size(), position-area, implicit popover anchor |
 | M267 | 2026-12-30 | Checkbox activation: pre-activation flip, cancel revert, label forwarding, React toggle-all fixed |
-| M268 | 2026-12-30 | Small-fix batch + hash-filter: popstate on fragment nav, spec event prototypes, pointer capture, getHTML/setHTMLUnsafe, Selection.modify, cookieStore, CompressionStream |
+| M268 | 2026-12-30 | Small-fix batch + hash-filter: popstate, pointer capture, getHTML, cookieStore, CompressionStream |
+| M269 | 2026-12-30 | Invalidation tier 0: sheets/DOM dirty, persistent style engine, :has subtree hash, layout skip |
 
 ## Project Structure
 

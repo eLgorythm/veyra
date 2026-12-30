@@ -554,6 +554,20 @@ pub(crate) struct LiveStyle {
             HashMap<usize, Rc<ComputedStyle>>,
         )>,
     >,
+    /// M269: persistent style engine for the live flush —
+    /// compiled rules + sharing cache survive across
+    /// mutations, so a small DOM change restyles only the
+    /// subtrees whose observable inputs changed.
+    engine: RefCell<StyleEngine>,
+    /// M269: last layout-flush fingerprint (DOM structure/
+    /// text/attrs/state + viewport) and style entries, to
+    /// skip a full layout when a mutation changed nothing
+    /// layout can observe (e.g. data-* attribute writes).
+    last_layout: RefCell<Option<(u64, Vec<(usize, Rc<ComputedStyle>)>)>>,
+    /// M269: sheet list from the last live flush, keyed by
+    /// the style-elements fingerprint — unchanged sheets
+    /// skip collect+parse per mutation.
+    last_sheets: RefCell<Option<(u64, Vec<(Stylesheet, veyra_style::Origin)>)>>,
 }
 
 impl LiveStyle {
@@ -569,6 +583,9 @@ impl LiveStyle {
             flushed_generation: Cell::new(0),
             quirks: Cell::new(false),
             cache: RefCell::new(None),
+            engine: RefCell::new(StyleEngine::new()),
+            last_layout: RefCell::new(None),
+            last_sheets: RefCell::new(None),
         })
     }
 }
@@ -606,6 +623,15 @@ fn style_elements_fingerprint(root: &NodeRef) -> u64 {
             borrowed.get_attribute("type").hash(&mut h);
             drop(borrowed);
             veyra_dom::text_content(&node).hash(&mut h);
+            // M269: CSSOM insertRule changes the sheet
+            // without changing text — hash materialization.
+            if let Some(state) = veyra_style::sheet_state_of(&node) {
+                if state.borrow().cssom_mutated {
+                    veyra_css::cssom::SheetState::materialize(&state)
+                        .to_css()
+                        .hash(&mut h);
+                }
+            }
         } else if tag == "link" {
             let rel = borrowed.get_attribute("rel").unwrap_or("");
             if rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet")) {
@@ -626,7 +652,28 @@ fn live_style_map(
     root: &NodeRef,
     doc_url: &str,
     policy: &veyra_core::DocumentPolicy,
+    sheets_fp: u64,
 ) -> StyleMap {
+    if let Some((fp, sheets)) = &*live.last_sheets.borrow() {
+        if *fp == sheets_fp {
+            let doc = veyra_dom::Document {
+                root: root.clone(),
+                quirks_mode: live.quirks.get(),
+                url: Some(doc_url.to_string()),
+            };
+            let mut engine = live.engine.borrow_mut();
+            engine.set_inline_style_attr_allowed(policy.allows_inline_style_attr());
+            let (w, h) = live.viewport.get();
+            let _ = engine.set_viewport(
+                Viewport::new(w, h)
+                    .with_color_scheme(live.scheme.get())
+                    .with_reduced_motion(live.motion.get()),
+            );
+            engine.set_stylesheets(sheets.clone());
+            engine.mark_dirty();
+            return engine.compute(&doc);
+        }
+    }
     let doc = veyra_dom::Document {
         root: root.clone(),
         quirks_mode: live.quirks.get(),
@@ -684,7 +731,9 @@ fn live_style_map(
             }
         }
     }
-    let mut engine = StyleEngine::new();
+    // M269: reuse the persistent engine (sheets fingerprint
+    // inside decides recompile vs sharing-cache hits).
+    let mut engine = live.engine.borrow_mut();
     engine.set_inline_style_attr_allowed(policy.allows_inline_style_attr());
     let (w, h) = live.viewport.get();
     let _ = engine.set_viewport(
@@ -692,8 +741,72 @@ fn live_style_map(
             .with_color_scheme(live.scheme.get())
             .with_reduced_motion(live.motion.get()),
     );
+    *live.last_sheets.borrow_mut() = Some((sheets_fp, sheets.clone()));
     engine.set_stylesheets(sheets);
+    engine.mark_dirty();
     engine.compute(&doc)
+}
+
+/// M269: layout-observable DOM fingerprint. data-* attrs
+/// are excluded (only observable via CSS, which the style
+/// comparison covers); everything else layout reads —
+/// structure, text, attrs, control state, shadow trees —
+/// is hashed.
+fn layout_dom_fingerprint(root: &NodeRef, viewport: (f32, f32)) -> u64 {
+    // Fx-style multiply-xor: SipHash (DefaultHasher) over
+    // every attr/text made the skip check itself a flush
+    // cost (M260 check 6 ratio).
+    #[inline]
+    fn mix(h: u64, v: u64) -> u64 {
+        (h.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95)
+    }
+    fn hash_str(h: u64, s: &str) -> u64 {
+        let mut h = mix(h, s.len() as u64);
+        for chunk in s.as_bytes().chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            h = mix(h, u64::from_le_bytes(buf));
+        }
+        h
+    }
+    fn walk(node: &NodeRef, mut h: u64) -> u64 {
+        let (n_children, shadow) = {
+            let b = node.borrow();
+            match &b.kind {
+                veyra_dom::NodeKind::Element(data) => {
+                    h = hash_str(h, &data.tag);
+                    for a in &data.attributes {
+                        if a.name.starts_with("data-") {
+                            continue;
+                        }
+                        h = hash_str(h, &a.name);
+                        h = hash_str(h, &a.value);
+                    }
+                    h = mix(h, veyra_dom::validity::pseudo_signature(node) as u64);
+                }
+                veyra_dom::NodeKind::Text(t) => {
+                    h = mix(h, 1);
+                    h = hash_str(h, t);
+                }
+                _ => {
+                    h = mix(h, 2);
+                }
+            }
+            (b.children.len(), b.shadow_root.clone())
+        };
+        h = mix(h, n_children as u64);
+        for i in 0..n_children {
+            let c = node.borrow().children[i].clone();
+            h = walk(&c, h);
+        }
+        if let Some(sr) = shadow {
+            h = mix(h, 3);
+            h = walk(&sr, h);
+        }
+        h
+    }
+    let h = mix(viewport.0.to_bits() as u64, viewport.1.to_bits() as u64);
+    walk(root, h)
 }
 
 /// M260: ensure the shared style cache holds the map for
@@ -718,8 +831,8 @@ fn ensure_style_cache(
     }
     // Generation moved: fingerprint walk happens here, once
     // per generation — never on a cache hit (M260).
-    let _fp = style_elements_fingerprint(root);
-    let map = live_style_map(live, root, doc_url, policy);
+    let fp = style_elements_fingerprint(root);
+    let map = live_style_map(live, root, doc_url, policy, fp);
     let by_ptr = map
         .entries
         .iter()
@@ -4242,6 +4355,45 @@ impl Engine {
             );
             let cache = flush_live.cache.borrow();
             let styles = &cache.as_ref().expect("cache ensured").1;
+            // M269: skip the full layout when nothing layout
+            // can observe changed since the last flush.
+            let (vw, vh) = flush_live.viewport.get();
+            let dom_fp = layout_dom_fingerprint(&flush_root, (vw, vh));
+            let entries: Vec<(usize, Rc<ComputedStyle>)> = styles
+                .entries
+                .iter()
+                .map(|(n, s)| (Rc::as_ptr(n) as usize, Rc::clone(s)))
+                .collect();
+            let unchanged = {
+                let last = flush_live.last_layout.borrow();
+                match &*last {
+                    Some((fp, prev)) => {
+                        *fp == dom_fp
+                            && prev.len() == entries.len()
+                            && prev.iter().zip(entries.iter()).all(|((p1, s1), (p2, s2))| {
+                                p1 == p2 && (Rc::ptr_eq(s1, s2) || **s1 == **s2)
+                            })
+                    }
+                    None => false,
+                }
+            };
+            if unchanged {
+                return layout_geometry_map
+                    .borrow()
+                    .get(&(Rc::as_ptr(node) as usize))
+                    .copied()
+                    .map(|rect| {
+                        let (ax, ay) = scroll_maps
+                            .adjust
+                            .borrow()
+                            .get(&(Rc::as_ptr(node) as usize))
+                            .copied()
+                            .unwrap_or((0.0, 0.0));
+                        let (dx, dy) = scroll_maps.doc_offset.get();
+                        (rect.x - ax - dx, rect.y - ay - dy, rect.width, rect.height)
+                    });
+            }
+            *flush_live.last_layout.borrow_mut() = Some((dom_fp, entries));
             let doc = veyra_dom::Document {
                 root: flush_root.clone(),
                 quirks_mode: flush_live.quirks.get(),
@@ -8126,6 +8278,9 @@ impl Engine {
                 // fresh engine pass (navigation) must not
                 // serve the previous document's cached map.
                 *live.cache.borrow_mut() = None;
+                *live.engine.borrow_mut() = StyleEngine::new();
+                *live.last_sheets.borrow_mut() = None;
+                *live.last_layout.borrow_mut() = None;
             }
             let style_snapshot = self.tab_js().style_snapshot.clone();
             *style_snapshot.borrow_mut() = map
