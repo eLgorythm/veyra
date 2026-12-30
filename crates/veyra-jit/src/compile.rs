@@ -29,11 +29,11 @@ pub(crate) fn reg(r: boa_engine::jit_internals::RegisterOperand) -> usize { usiz
 /// True (i8) iff v is a kind-nibble masked NaN (kind 1..=4).
 fn is_masked(b: &mut FunctionBuilder, v: Value) -> Value {
     let bits = b.ins().bitcast(types::I64, MachMemFlags::new(), v);
-    let hi = b.ins().band_imm(bits, 0xFFFF_FFF0_0000_0000u64 as i64);
+    let hi = b.ins().band_imm(bits, boa_engine::jit_internals::MASKED_NAN_BASE as i64);
     let base = b.ins().iconst(types::I64, boa_engine::jit_internals::MASKED_NAN_BASE as i64);
     let hi_ok = b.ins().icmp(IntCC::Equal, hi, base);
-    let kind = b.ins().ushr_imm(bits, 20);
-    let kind = b.ins().band_imm(kind, 0xF);
+    let kind = b.ins().ushr_imm(bits, 48);
+    let kind = b.ins().band_imm(kind, 0x7);
     let ge1 = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, kind, 1);
     let le4 = b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, kind, 4);
     let k_ok = b.ins().band(ge1, le4);
@@ -44,7 +44,7 @@ fn store_bool(b: &mut FunctionBuilder, slots: &[cranelift_codegen::ir::StackSlot
     let one = b.ins().iconst(types::I64, 1);
     let zero = b.ins().iconst(types::I64, 0);
     let payload = b.ins().select(c, one, zero);
-    let base = b.ins().iconst(types::I64, (boa_engine::jit_internals::MASKED_NAN_BASE | (4 << 20)) as i64);
+    let base = b.ins().iconst(types::I64, (boa_engine::jit_internals::MASKED_NAN_BASE | (4 << 48)) as i64);
     let bits = b.ins().bor(base, payload);
     let v = b.ins().bitcast(types::F64, MachMemFlags::new(), bits);
     b.ins().stack_store(types::I64, v, slots[dst], 0);
@@ -122,6 +122,10 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             b.ins().stack_store(types::I64, v, *s, 0);
         }
         { let z=b.ins().f64const(0.0); b.ins().stack_store(types::I64, z, slots[register_count+SAFEPOINT_SLOT], 0); }
+        // A4: deopt slot sentinel = plain NaN (no deopt). A deopt
+        // stores its pc (0 included); exit status reads the sentinel,
+        // never pc != 0, so deopt at pc 0 is not read as Completed.
+        { let n=b.ins().f64const(f64::NAN); b.ins().stack_store(types::I64, n, slots[register_count+DEOPT_SLOT], 0); }
         let mut blocks: HashMap<usize, cranelift_codegen::ir::Block> = HashMap::new();
         for (pc, _) in &instrs { blocks.insert(*pc, b.create_block()); }
         let exit = b.create_block();
@@ -227,8 +231,8 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     let nn=b.ins().fcmp(FCC::Equal,v,v);
                     let num_c=b.ins().band(nz,nn);
                     let bits=b.ins().bitcast(types::I64, MachMemFlags::new(), v);
-                    let kind=b.ins().ushr_imm(bits,20); let kind=b.ins().band_imm(kind,0xF);
-                    let payload=b.ins().band_imm(bits,0xF_FFFF);
+                    let kind=b.ins().ushr_imm(bits,48); let kind=b.ins().band_imm(kind,0x7);
+                    let payload=b.ins().band_imm(bits,boa_engine::jit_internals::MASKED_PAYLOAD_MASK as i64);
                     let is4=b.ins().icmp_imm(IntCC::Equal,kind,4);
                     let is3=b.ins().icmp_imm(IntCC::Equal,kind,3);
                     let pay_nz=b.ins().icmp_imm(IntCC::NotEqual,payload,0);
@@ -333,9 +337,21 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                         let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
                         b.ins().stack_store(types::I64, v, *sl, 0);
                     }
+                    // A4 overflow guard: index >= 2^48 (incl. -1
+                    // sentinel) deopts at this pc instead of
+                    // truncating into a colliding payload.
+                    let lim = b.ins().iconst(types::I64, boa_engine::jit_internals::MASKED_PAYLOAD_LIMIT as i64);
+                    let over = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, lim);
+                    let good = b.create_block(); let bad = b.create_block();
+                    b.ins().brif(over, bad, &[], good, &[]);
+                    b.switch_to_block(bad);
+                    let pcv = b.ins().f64const(*pc as f64);
+                    b.ins().stack_store(types::I64, pcv, slots[register_count+DEOPT_SLOT], 0);
+                    b.ins().jump(exit, &[]);
+                    b.switch_to_block(good);
                     // A1: fresh payload from unique append index.
-                    let idx = b.ins().band_imm(idx, 0xF_FFFF);
-                    let base = b.ins().iconst(types::I64, (boa_engine::jit_internals::MASKED_NAN_BASE | (1 << 20)) as i64);
+                    let idx = b.ins().band_imm(idx, boa_engine::jit_internals::MASKED_PAYLOAD_MASK as i64);
+                    let base = b.ins().iconst(types::I64, (boa_engine::jit_internals::MASKED_NAN_BASE | (1 << 48)) as i64);
                     let bits = b.ins().bor(base, idx);
                     let nan = b.ins().bitcast(types::F64, MachMemFlags::new(), bits);
                     b.ins().stack_store(types::I64, nan,slots[reg(*dst)],0);
@@ -398,13 +414,11 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             b.ins().store(MachMemFlags::new(), v, regs_ptr, (i * 8) as i32);
         }
         let dpc = b.ins().stack_load(types::I64, types::F64, slots[register_count+DEOPT_SLOT], 0);
-        let is_deopt = b.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::NotEqual, dpc, dpc);
-        let _ = is_deopt;
-        let zero = b.ins().f64const(0.0);
-        let nz = b.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::NotEqual, dpc, zero);
+        // A4: deopt iff slot is not the NaN sentinel (pc 0 counts).
+        let is_deopt = b.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, dpc, dpc);
         let one = b.ins().iconst(types::I32, 1);
         let z32 = b.ins().iconst(types::I32, 0);
-        let status = b.ins().select(nz, one, z32);
+        let status = b.ins().select(is_deopt, one, z32);
         b.ins().return_(&[status]);
         b.seal_all_blocks();
         b.finalize(frontend_config);

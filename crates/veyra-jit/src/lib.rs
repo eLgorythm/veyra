@@ -412,4 +412,97 @@ mod tests {
             println!("{name} compile_osr={:?} guarded0={:?}", TierUp::compile_osr(cb, 32).is_some(), TierUp::compile_osr_guarded(cb, 32, 0, 0).is_some());
         }
     }
+
+    #[test]
+    fn a4_cases() {
+        use std::sync::atomic::Ordering;
+        use boa_engine::jit_internals::{masked_kind, masked_nan, TierUpOutcome, MASKED_NAN_BASE, MASKED_PAYLOAD_LIMIT, MASKED_PAYLOAD_MASK};
+        register_hook();
+        // (2) Bit map: sign1 exp all-1 quiet1 kind50-48 payload47-0.
+        assert_eq!(MASKED_NAN_BASE, 0xFFF8_0000_0000_0000);
+        assert_eq!(MASKED_PAYLOAD_MASK, (1u64 << 48) - 1);
+        assert_eq!(MASKED_PAYLOAD_LIMIT, 1u64 << 48);
+        for kind in 1..=4u64 {
+            let v = masked_nan(kind, 0x1234_5678_9ABC);
+            assert!(v.is_nan());
+            assert_eq!(v.to_bits(), MASKED_NAN_BASE | (kind << 48) | 0x1234_5678_9ABC);
+            assert_eq!(masked_kind(v), Some(kind));
+        }
+        assert_eq!(masked_nan(1, (MASKED_PAYLOAD_LIMIT - 1) as usize).to_bits(),
+            MASKED_NAN_BASE | (1 << 48) | MASKED_PAYLOAD_MASK);
+        // Numeric NaNs are not masked: plain, negative, payload kind 0/5-7.
+        assert_eq!(masked_kind(f64::NAN), None);
+        assert_eq!(masked_kind(f64::from_bits(0xFFF8_0000_0000_0000)), None);
+        assert_eq!(masked_kind(f64::from_bits(MASKED_NAN_BASE | (5 << 48) | 7)), None);
+        assert_eq!(masked_kind(f64::from_bits(MASKED_NAN_BASE | (7 << 48) | 7)), None);
+        assert_eq!(masked_kind(1.5), None);
+        println!("a4 bitmap ok base={MASKED_NAN_BASE:#x}");
+        // (1) Deopt inside native (masked bool cmp) resumes exact, no rerun:
+        // side-effect-free sum would hide rerun, so count via result only
+        // plus compiles==1; direct outcome below pins deopt pc/sentinel.
+        for st in [&COMPILES, &HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
+        // Register fa4 bytecode for direct-outcome below (guard bails
+        // on masked cmp in JS path, so this eval itself is interp).
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes(
+            "function fa4(){ let s=0; for(let i=0;i<21000;i++){ s+=i; let b=s>0; let c=b>0; if(c){s+=1;} } return s; } fa4();",
+        )).unwrap();
+        // JS deopt: NaN written mid-loop -> back-edge deopt, resume exact.
+        COMPILES.store(0, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function na4(){ let s=0; for(let i=0;i<21000;i++){ s+=i; if(i===1500){ s=0/0; } } return s; } na4();",
+        )).unwrap().as_number().unwrap();
+        println!("a4 deopt-js result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        assert!(v.is_nan(), "a4 deopt resume exact NaN");
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a4 deopt compiles");
+        // Direct outcome: entry at GreaterThan pc, all regs masked bool
+        // -> Deopt(that pc); entry at Return, numeric -> Completed and
+        // deopt slot left as NaN sentinel (pc 0 would read the same way).
+        let handles = boa_engine::jit_internals::hot_code_block_handles();
+        let (cb, _, _) = handles.iter().find(|(_, n, _)| n == "fa4").unwrap();
+        let rc = cb.jit_register_count() as usize;
+        let mut cmp_pc = None; let mut ret_pc = None;
+        for (pc, _op, ins) in boa_engine::jit_internals::InstructionIterator::new(cb.jit_bytecode()) {
+            match ins {
+                boa_engine::jit_internals::Instruction::GreaterThan { .. } => { if cmp_pc.is_none() { cmp_pc = Some(pc); } }
+                boa_engine::jit_internals::Instruction::Return => { if ret_pc.is_none() { ret_pc = Some(pc); } }
+                _ => {}
+            }
+        }
+        let cmp_pc = cmp_pc.unwrap(); let ret_pc = ret_pc.unwrap();
+        let tier = TierUp::compile_osr(cb, cmp_pc as u32).unwrap();
+        let mut regs = vec![masked_nan(4, 1); register_file_len(rc)];
+        let out = tier.run_osr_outcome(&mut regs);
+        println!("a4 direct deopt cmp_pc={cmp_pc} outcome={out:?} slot={}", regs[rc + DEOPT_SLOT]);
+        assert!(matches!(out, TierUpOutcome::Deopt(p) if p as usize == cmp_pc), "deopt pc exact");
+        let tier = TierUp::compile_osr(cb, ret_pc as u32).unwrap();
+        let mut regs = vec![0.0f64; register_file_len(rc)];
+        regs[rc] = 41.0; regs[rc + DEOPT_SLOT] = 0.0; // stale zero must not fake deopt/completed
+        let out = tier.run_osr_outcome(&mut regs);
+        println!("a4 direct completed outcome={out:?} slot_is_nan={}", regs[rc + DEOPT_SLOT].is_nan());
+        assert!(matches!(out, TierUpOutcome::Completed(a) if a == 41.0), "completed exact");
+        assert!(regs[rc + DEOPT_SLOT].is_nan(), "deopt slot sentinel NaN");
+        // (3) Overflow guard: injected index 2^48 deopts, interp exact.
+        for st in [&COMPILES, &HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
+        crate::helper::INJECT_NEXT_INDEX.store(MASKED_PAYLOAD_LIMIT as i64, Ordering::SeqCst);
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function ga4(){ let a; let b; for(let i=0;i<20000;i++){ let o={}; if(i===1000){a=o;} if(i===19999){b=o;} } return (a!==b) ? 41 : 0; } ga4();",
+        )).unwrap().as_number().unwrap();
+        println!("a4 overflow-guard result={v} compiles={} helper={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 41.0, "overflow guard deopt exact");
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "overflow guard compiles");
+        // (4) Identity past old 20-bit boundary: a and b exactly
+        // 1_048_576 allocs apart must stay distinct.
+        for st in [&COMPILES, &HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
+        let mut ctx = Context::default();
+        let v = ctx.eval(Source::from_bytes(
+            "function ha4(){ let a; let b; for(let i=0;i<1050001;i++){ let o={}; if(i===1000){a=o;} if(i===1049576){b=o;} } return (a!==b) ? 41 : 0; } ha4();",
+        )).unwrap().as_number().unwrap();
+        println!("a4 identity48 result={v} compiles={} helper={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 41.0, "identity distinct past 1048576 allocs");
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "identity48 compiles");
+        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 1_048_576, "helper past old boundary");
+    }
 }
