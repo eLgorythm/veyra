@@ -1843,6 +1843,23 @@ sendiri.
 - M251 customElements autonomous Tier 1 (registry define/get/getName/whenDefined/upgrade per-realm, lifecycle connected/disconnected/attributeChanged/adopted, upgrade parser + innerHTML, :defined; customized built-ins/form-associated NotSupportedError eksplisit, ElementInternals absen, new X() langsung throw tercatat) — DONE, parent-verified.
 - M252 :valid/:invalid + getComputedStyle completion (validity overlay veyra-dom + pseudo saudara, agregasi form/fieldset, sharing bit 64; computed 31→88 properti + custom props; pseudo arg SyntaxError) — DONE, parent-verified.
 
+- M253 Streams Tier 1 — DONE, parent-verified.
+- M254 EventSource reconnect — DONE, parent-verified.
+- M255 Intl all locales (intl_bundled; Boa partials labelled) — DONE, parent-verified.
+- M256 Canvas 2D Tier 2 (shadow/filter/conic/Path2D/TextMetrics/OffscreenCanvas) — DONE, parent-verified.
+- M257 Media element surface, honest no decoder — DONE, parent-verified.
+- M258 WAAPI Tier 1 (Element.animate into cascade/layout/paint) — DONE, parent-verified.
+- M259 PerformanceObserver (mark/measure/navigation honest) — DONE, parent-verified.
+- M260 Flush hemat (same-value thrash 5420->25ms) — DONE, parent-verified.
+- M261 Cache Storage Tier 1 (in-memory per context+origin, no SW/disk) — DONE, parent-verified.
+- M262 Popover complete (top layer, :popover-open, invoker) — DONE, parent-verified.
+- M263 Fullscreen on top layer — DONE, parent-verified.
+- M265 CSS Animations + Transitions Tier 1 on WAAPI — DONE, parent-verified.
+- M264 Selector pseudo-classes (:is/:where/:not/:has, Selectors 4) — DONE, parent-verified.
+- M266 Anchor positioning Tier 1 — DONE, parent-verified.
+- M267 Checkbox activation (pre-flip, cancel revert, label forwarding) — DONE, parent-verified.
+- M268 Small-fix batch + React hash-filter — DONE, parent-verified.
+
 ## Current status (M268, 2026-12-30)
 
 142 milestones verified. Latest: M265 CSS
