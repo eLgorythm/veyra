@@ -51,6 +51,12 @@ unsafe impl Trace for CacheStorageObjectData {
     custom_trace!(this, _mark, {});
 }
 
+fn mark_sw_dirty(state: &Rc<RefCell<HostState>>) {
+    if let Some(store) = state.borrow().shared.borrow().sw_store.clone() {
+        store.borrow_mut().mark_caches_dirty();
+    }
+}
+
 fn current_storage(
     state: &Rc<RefCell<HostState>>,
 ) -> Result<Rc<RefCell<CacheStorageData>>, String> {
@@ -318,7 +324,7 @@ pub(crate) fn install_caches(
             Err(m) => return reject_type_error(ctx, &m),
         };
         match batch_put(&storage, &cache, vec![(req, resp)]) {
-            Ok(()) => promise_resolve(ctx, BoaValue::undefined()),
+            Ok(()) => { mark_sw_dirty(state); promise_resolve(ctx, BoaValue::undefined()) }
             Err(e) => reject_batch(ctx, e),
         }
     });
@@ -332,7 +338,10 @@ pub(crate) fn install_caches(
         let mut c = cache.borrow_mut();
         let before = c.entries.len();
         c.entries.retain(|e| !entry_matches(e, &query, opts));
-        promise_resolve(ctx, js_bool(c.entries.len() != before))
+        let changed = c.entries.len() != before;
+        drop(c);
+        if changed { mark_sw_dirty(state); }
+        promise_resolve(ctx, js_bool(changed))
     });
     set_method(&cache_proto, ctx, state, "keys", 0, |this, args, state, ctx| {
         let (_s, cache) = this_cache(this)?;
@@ -385,7 +394,7 @@ pub(crate) fn install_caches(
             pairs.push((req, resp));
         }
         match batch_put(&storage, &cache, pairs) {
-            Ok(()) => promise_resolve(ctx, BoaValue::undefined()),
+            Ok(()) => { mark_sw_dirty(state); promise_resolve(ctx, BoaValue::undefined()) }
             Err(e) => reject_batch(ctx, e),
         }
     });
@@ -438,6 +447,8 @@ pub(crate) fn install_caches(
         let mut s = storage.borrow_mut();
         let existed = s.caches.remove(&name).is_some();
         s.order.retain(|n| n != &name);
+        drop(s);
+        if existed { mark_sw_dirty(state); }
         promise_resolve(ctx, js_bool(existed))
     });
     set_method(&storage_proto, ctx, state, "keys", 0, |_this, _args, state, ctx| {

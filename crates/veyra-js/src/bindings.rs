@@ -9579,7 +9579,7 @@ fn make_headers(
 
 /// The `Response` prototype: `text()` / `json()`, each returning a
 /// `Promise`. Stored in `__veyra_refs` as `__response_proto`.
-fn build_response_proto(
+pub(crate) fn build_response_proto(
     ctx: &mut Context,
     state: &Rc<RefCell<HostState>>,
 ) -> Result<JsObject, JsError> {
@@ -10735,6 +10735,32 @@ pub(crate) fn poll_async_fetch(ctx: &mut Context, state: &Rc<RefCell<HostState>>
     }
 }
 
+/// M270: URL + URLSearchParams for worker/SW realms.
+pub(crate) fn install_url(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    let proto = build_url_proto(ctx, state)?;
+    store_in_refs(state, "__url_proto", BoaValue::from(proto), ctx);
+    crate::url_search_params::install_url_search_params(ctx, state)?;
+    let ctor = build_url_constructor(ctx, state)?;
+    ctx.global_object()
+        .set(js_string!("URL"), ctor, false, ctx)
+        .map_err(|e| boa_error_to_js(&e, None))?;
+    Ok(())
+}
+
+pub(crate) fn install_fetch(
+    ctx: &mut Context,
+    state: &Rc<RefCell<HostState>>,
+) -> Result<(), JsError> {
+    let global = ctx.global_object();
+    set_method(&global, ctx, state, "fetch", 1, |_this, args, state, ctx| {
+        fetch_binding(args, state, ctx)
+    });
+    Ok(())
+}
+
 fn fetch_binding(
     args: &[BoaValue],
     state: &Rc<RefCell<HostState>>,
@@ -11089,6 +11115,53 @@ fn fetch_binding(
                 .csp_reports
                 .push(("connect-src".to_string(), resolved.to_display()));
             return reject_type_error(ctx, "Failed to fetch: blocked by Content Security Policy");
+        }
+    }
+    // M270: service-worker fetch interception (page realm
+    // only; the SW realm's own fetch goes to the network).
+    {
+        let shared = state.borrow().shared.clone();
+        let (sw_store, sw_context, sw_client, sw_scope) = {
+            let s = shared.borrow();
+            (
+                s.sw_store.clone(),
+                s.sw_context.clone(),
+                s.sw_client_id.clone(),
+                s.sw_scope.clone(),
+            )
+        };
+        if sw_scope.is_empty() {
+            if let Some(store) = sw_store {
+                if let Some(result) = crate::service_worker::intercept_fetch(
+                    &store,
+                    &sw_context,
+                    &resolved.to_display(),
+                    &method,
+                    &headers,
+                    body.as_deref(),
+                    &mode,
+                    &sw_client,
+                ) {
+                    return match result {
+                        Ok(fr) => {
+                            let obj = build_response_object(
+                                Some(fr.body),
+                                fr.status,
+                                None,
+                                fr.final_url,
+                                "basic",
+                                fr.redirected,
+                                fr.headers,
+                                crate::headers::HeadersGuard::Immutable,
+                                ctx,
+                                state,
+                            )?;
+                            promise_resolve(ctx, BoaValue::from(obj))
+                        }
+                        Err(e) => reject_type_error(ctx, &e),
+                    };
+                }
+            }
         }
     }
     if state.borrow().shared.borrow().offline.get()

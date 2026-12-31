@@ -124,6 +124,95 @@ impl BoaRuntime {
         })
     }
 
+    /// M270: service-worker realm for one registration —
+    /// worker globals + fetch/Request/Response/caches +
+    /// clients/skipWaiting/registration/importScripts.
+    pub fn new_service_worker(
+        store: &Rc<RefCell<crate::sw_store::SwStore>>,
+        context_id: &str,
+        reg: &crate::sw_store::SwRegistration,
+    ) -> Result<Self, JsError> {
+        let shared = Rc::new(RefCell::new(SharedDocState {
+            document_url: Some(reg.script_url.clone()),
+            ..SharedDocState::default()
+        }));
+        {
+            let mut s = shared.borrow_mut();
+            s.sw_store = Some(store.clone());
+            s.sw_context = context_id.to_string();
+            s.sw_scope = reg.scope.clone();
+            s.fetch_hook = store.borrow().network.clone();
+            let store_c = store.clone();
+            let ctx_c = context_id.to_string();
+            s.cache_hook = Some(Rc::new(move |origin: &str| {
+                store_c.borrow_mut().cache_storage(&ctx_c, origin)
+            }));
+        }
+        let state = Rc::new(RefCell::new(HostState::new(shared)));
+        let module_loader = Rc::new(crate::loader::VeyraModuleLoader::new_worker(state.clone()));
+        let timezone = veyra_core::timezone::new_timezone_cell();
+        let mut context = Context::builder()
+            .module_loader(module_loader.clone())
+            .host_hooks(Rc::new(crate::timezone::VeyraHostHooks::new(
+                timezone.clone(),
+                state.borrow().rejection_tracker.clone(),
+            )))
+            .build()
+            .map_err(|e| boa_error_to_js(&e, None))?;
+        crate::worker_bindings::install_worker_globals(&mut context, &state)?;
+        // Response/Request protos in refs (cache bindings and
+        // build_*_object read them from there).
+        let response_proto = crate::bindings::build_response_proto(&mut context, &state)?;
+        crate::bindings::store_in_refs(
+            &state,
+            "__response_proto",
+            BoaValue::from(response_proto),
+            &mut context,
+        );
+        let request_proto = crate::request_bindings::build_request_proto(&mut context, &state)?;
+        crate::bindings::store_in_refs(
+            &state,
+            "__request_proto",
+            BoaValue::from(request_proto),
+            &mut context,
+        );
+        crate::bindings::install_response(&mut context, &state)?;
+        crate::request_bindings::install_request(&mut context, &state)?;
+        crate::cache_bindings::install_caches(&mut context, &state)?;
+        let headers_proto = crate::headers::build_headers_proto(&mut context, &state)?;
+        crate::bindings::store_in_refs(
+            &state,
+            "__headers_proto",
+            BoaValue::from(headers_proto),
+            &mut context,
+        );
+        crate::headers::install_headers(&mut context, &state)?;
+        crate::abort_bindings::install_abort_controller(&mut context, &state)?;
+        crate::blob_bindings::install_blob(&mut context, &state)?;
+        crate::bindings::install_url(&mut context, &state)?;
+        crate::bindings::install_fetch(&mut context, &state)?;
+        crate::service_worker::install_sw_globals(
+            &mut context,
+            &state,
+            &reg.scope,
+            &reg.script_url,
+        )?;
+        Ok(BoaRuntime {
+            context,
+            module_loader,
+            state,
+            timezone,
+            console_logs: Vec::new(),
+            script_errors: Vec::new(),
+        })
+    }
+
+    pub(crate) fn context_and_state(
+        &mut self,
+    ) -> (&mut Context, &Rc<RefCell<HostState>>) {
+        (&mut self.context, &self.state)
+    }
+
     /// The engine-assigned worker id of this runtime (M120):
     /// `Some(id)` only for worker runtimes, `None` otherwise.
     /// (The getter / setter live in the shared impl above, next

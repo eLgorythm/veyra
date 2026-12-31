@@ -604,6 +604,12 @@ pub struct SharedDocState {
     pub(crate) idb_hook: Option<crate::indexed_db::IdbHook>,
     /// M261: Cache Storage hook (context+origin partition).
     pub(crate) cache_hook: Option<crate::cache_storage::CacheHook>,
+    /// M270: service-worker store + this realm's context /
+    /// client identity / SW scope (empty scope = page realm).
+    pub(crate) sw_store: Option<Rc<RefCell<crate::sw_store::SwStore>>>,
+    pub(crate) sw_context: String,
+    pub(crate) sw_client_id: String,
+    pub(crate) sw_scope: String,
     /// Viewport in CSS px, set by `Engine` (M12 Fase B). Read by
     /// the `window.innerWidth` / `window.innerHeight` getters.
     /// `Cell` (not a plain field) so the getters can read it while
@@ -941,6 +947,10 @@ impl Default for SharedDocState {
             storage_hook: None,
             idb_hook: None,
             cache_hook: None,
+            sw_store: None,
+            sw_context: String::new(),
+            sw_client_id: String::new(),
+            sw_scope: String::new(),
             viewport: Cell::new((800.0, 600.0)),
             device_pixel_ratio: Cell::new(1.0),
             color_scheme: Cell::new(veyra_css::ColorScheme::Light),

@@ -59,7 +59,7 @@ pub use veyra_paint::{encode_png, TinySkiaRasterizer};
 pub use veyra_js::{
     collect_scripts, collect_scripts_with_sources, count_skipped_scripts, run_scripts,
     BoaRuntime, CallArgument, ConsoleEntry, ConsoleLevel, CredentialsMode, FetchHook, FetchResult,
-    CacheHook, CacheMaps, HitTestHook, HistoryAction, IdbHook, IdbMaps, IdbOrigin, IdbValue, ImageHook, ImageState,
+    CacheHook, CacheMaps, HitTestHook, SwStore, HistoryAction, IdbHook, IdbMaps, IdbOrigin, IdbValue, ImageHook, ImageState,
     JsError, JsObjectId, JsRuntime, JsValue, KeyEventKind, LayoutHook, ModuleFetchHook,
     MouseEventInit, ObjectProperty, ReadyState, SerializedValue, ScriptEntry, ScriptKind, ScriptRunOutcome,
     ScrollHook, SelectedFile, SkippedCounts, StorageHook, StorageKind, StorageMaps, StyleHook, TouchEventInit,
@@ -1597,6 +1597,9 @@ pub struct Engine {
     idb_maps: Rc<RefCell<IdbMaps>>,
     /// M261: Cache Storage partitions (context + origin).
     cache_maps: Rc<RefCell<CacheMaps>>,
+    /// M270: service-worker store (registrations + disk
+    /// caches when a profile dir is set).
+    sw_store: Rc<RefCell<SwStore>>,
     /// History state per tab (M57): tab id → one entry per
     /// history entry (`None` = no state, reads as `null`).
     /// Owned by the `Engine` (NOT a `HistoryEntry` field —
@@ -2153,6 +2156,16 @@ impl Engine {
     pub fn new(config: Config) -> Self {
         let http_client: Rc<RefCell<Box<dyn HttpClient>>> =
             Rc::new(RefCell::new(make_http_client()));
+        // M270: opt-in profile dir (automation default clean:
+        // no env, no disk).
+        let sw_store = Rc::new(RefCell::new(SwStore::new()));
+        if let Ok(dir) = std::env::var("VEYRA_PROFILE_DIR") {
+            if !dir.is_empty() {
+                sw_store
+                    .borrow_mut()
+                    .set_profile_dir(std::path::PathBuf::from(dir));
+            }
+        }
         Engine {
             browser: CoreBrowser::new(config),
             style_engine: StyleEngine::new(),
@@ -2180,6 +2193,7 @@ impl Engine {
             storage_maps: Rc::new(RefCell::new(StorageMaps::new())),
             idb_maps: Rc::new(RefCell::new(IdbMaps::new())),
             cache_maps: Rc::new(RefCell::new(CacheMaps::new())),
+            sw_store,
             history_states: HashMap::new(),
             history_states_dropped: HashMap::new(),
             loaded_resources: Vec::new(),
@@ -3887,6 +3901,9 @@ impl Engine {
                 }
             },
         );
+        // M270: SW script fetch/update + SW realm fetch use
+        // the same network path (bypassing interception).
+        self.sw_store.borrow_mut().network = Some(hook.clone());
         runtime.set_fetch_hook(hook);
         // M220 A200-M7: WebSocket handshake cookies from the
         // same context jar.
@@ -4482,7 +4499,7 @@ impl Engine {
     // external/expanded sheets from the last pass).
     let style_live = Rc::clone(style_live);
     let style_root = doc_root.clone();
-    let style_doc_url = hook_doc_url;
+    let style_doc_url = hook_doc_url.clone();
     let style_policy = policy.clone();
     // M232: any DOM mutation (class/style/attribute/tree)
     // also restyles synchronously on read — the cache key
@@ -4552,11 +4569,28 @@ impl Engine {
     });
     runtime.set_idb_hook(idb_hook);
     // M261: Cache Storage hook, same partition shape.
+    // M270: disk-enabled contexts use the SW store's
+    // persisted partitions; others stay in-memory clean.
     let cache_maps = self.cache_maps.clone();
+    let sw_store_c = self.sw_store.clone();
     let cache_hook: CacheHook = Rc::new(move |origin| {
-        cache_maps.borrow_mut().storage(&cache_ctx_id, origin)
+        if sw_store_c.borrow().disk_enabled(&cache_ctx_id) {
+            let eff = sw_store_c.borrow().effective_context(&cache_ctx_id);
+            sw_store_c.borrow_mut().cache_storage(&eff, origin)
+        } else {
+            cache_maps.borrow_mut().storage(&cache_ctx_id, origin)
+        }
     });
     runtime.set_cache_hook(cache_hook);
+    // M270: service-worker store + client identity.
+    {
+        let eff_ctx = self.sw_store.borrow().effective_context(&ctx_id);
+        let client_id = self
+            .sw_store
+            .borrow_mut()
+            .register_client(&eff_ctx, tab_id, &hook_doc_url);
+        runtime.set_sw_store(self.sw_store.clone(), &eff_ctx, &client_id);
+    }
     // M37: the `elementFromPoint()` / `elementsFromPoint()`
     // hit-test hook, backed by the geometry map (the
     // M35 map — hit-testing reuses the border boxes
@@ -5969,6 +6003,18 @@ impl Engine {
                 }
             }
             self.after_js_for(*id);
+        }
+        // M270: SW realms tick + page event delivery.
+        #[cfg(feature = "js")]
+        {
+            veyra_js::tick_service_workers(&self.sw_store);
+            for id in &ids {
+                if let Some(tab) = self.js_runtimes.get_mut(id) {
+                    if let Some(mut runtime) = tab.runtime_mut() {
+                        runtime.dispatch_sw_page_events();
+                    }
+                }
+            }
         }
         // M217: window operations queued during tick
         // message/timer dispatch.
@@ -8352,6 +8398,22 @@ impl Engine {
     /// The flag is read by `navigate_network` and
     /// `fetch_many_logged` on the active tab; it is NOT a
     /// per-context setting (two tabs in one context may differ).
+    /// M270: set the profile dir — enables SW + cache disk
+    /// persistence for the default context (automation
+    /// contexts stay clean unless explicitly enabled).
+    pub fn set_profile_dir(&mut self, dir: std::path::PathBuf) {
+        self.sw_store.borrow_mut().set_profile_dir(dir);
+    }
+
+    /// M270: per-context SW disk persistence toggle.
+    pub fn set_sw_disk_enabled(&mut self, context: &str, enabled: bool) {
+        self.sw_store.borrow_mut().set_disk_enabled(context, enabled);
+    }
+
+    pub fn sw_store(&self) -> Rc<RefCell<SwStore>> {
+        self.sw_store.clone()
+    }
+
     pub fn set_cache_disabled_for_tab(&mut self, target_id: u64, disabled: bool) {
         if disabled {
             self.cache_disabled_tabs.insert(target_id);
@@ -9039,7 +9101,28 @@ impl Engine {
         // reached the log through a disjoint FIELD access).
         // M72: document-fetch phase starts here.
         let fetch_t0 = Instant::now();
-        let resp = {
+        // M270: SW navigation interception (GET only, not
+        // when automation interception is armed).
+        let sw_resp = if method == "GET" && !intercepted {
+            let ctx = self
+                .sw_store
+                .borrow()
+                .effective_context(&self.active_context_id());
+            veyra_js::sw_intercept_fetch(&self.sw_store, &ctx, &display, "navigate")
+        } else {
+            None
+        };
+        let resp = if let Some(sw_result) = sw_resp {
+            match sw_result {
+                Ok(fr) => Ok(HttpResponse::synthetic(
+                    &fr.final_url,
+                    fr.status,
+                    fr.headers,
+                    fr.body,
+                )),
+                Err(e) => Err(NetError::Io(e)),
+            }
+        } else {
             // M42: the document fetch runs in the ACTIVE tab's
             // browser context (its jar + cache).
             let ctx = self.active_context_id();
@@ -9181,6 +9264,14 @@ impl Engine {
             } else {
                 let mut fr = FetchRequest::new(ctx.clone(), display.clone());
                 fr.method = method.to_string();
+                if method == "GET" {
+                    // M270 freshness (El: every website always
+                    // fresh): documents always revalidate.
+                    fr.headers = vec![(
+                        "cache-control".to_string(),
+                        "no-cache".to_string(),
+                    )];
+                }
                 if method != "GET" {
                     fr.headers = vec![(
                         "content-type".to_string(),

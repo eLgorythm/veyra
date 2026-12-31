@@ -944,6 +944,29 @@ impl BoaRuntime {
         self.state.borrow().shared.borrow_mut().cache_hook = Some(hook);
     }
 
+    /// M270: install the service-worker store + identity.
+    pub fn set_sw_store(
+        &mut self,
+        store: Rc<RefCell<crate::sw_store::SwStore>>,
+        context: &str,
+        client_id: &str,
+    ) {
+        let shared = self.state.borrow().shared.clone();
+        let mut s = shared.borrow_mut();
+        s.sw_store = Some(store);
+        s.sw_context = context.to_string();
+        s.sw_client_id = client_id.to_string();
+    }
+
+    /// M270: deliver queued SW page events/messages here.
+    pub fn dispatch_sw_page_events(&mut self) {
+        #[cfg(feature = "js")]
+        {
+            crate::service_worker::drain_page_events(&mut self.context, &self.state);
+            self.drain_staging();
+        }
+    }
+
     /// Install the host hook for `document.elementFromPoint()` /
     /// `document.elementsFromPoint()` (M37). `Engine` calls this
     /// after creating the runtime; the hook is backed by the

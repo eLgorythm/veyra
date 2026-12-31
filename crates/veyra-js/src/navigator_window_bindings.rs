@@ -3970,6 +3970,7 @@ pub(crate) fn install_navigator_window(
         .and_then(|v| v.as_object())
     {
         augment_navigator(&nav, ctx, state)?;
+        crate::service_worker::install_container(&nav, ctx, state)?;
     }
     if let Some(performance) = global
         .get(js_string!("performance"), ctx)

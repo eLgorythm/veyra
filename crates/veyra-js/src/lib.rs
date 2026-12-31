@@ -165,6 +165,11 @@ mod m268_bindings;
 mod cache_storage;
 #[cfg(feature = "js")]
 mod cache_bindings;
+/// M270: service-worker store (ungated, disk persistence).
+mod sw_store;
+/// M270: service worker tier 1 bindings + realms.
+#[cfg(feature = "js")]
+mod service_worker;
 /// Iframe Tier 1 (M179): WindowProxy + HTMLIFrameElement IDL.
 #[cfg(feature = "js")]
 mod frame_bindings;
@@ -389,6 +394,31 @@ pub use scroll::{
 };
 pub use indexed_db::{IdbHook, IdbMaps, IdbOrigin, IdbValue};
 pub use cache_storage::{CacheHook, CacheMaps};
+pub use sw_store::{SwRegistration, SwState, SwStore};
+/// M270: tick SW realms (timers/messages) + persist caches.
+pub fn tick_service_workers(store: &std::rc::Rc<std::cell::RefCell<SwStore>>) {
+    #[cfg(feature = "js")]
+    service_worker::tick_realms(store);
+    #[cfg(not(feature = "js"))]
+    store.borrow_mut().save_caches();
+}
+/// M270: SW fetch interception for document navigation.
+pub fn sw_intercept_fetch(
+    store: &std::rc::Rc<std::cell::RefCell<SwStore>>,
+    context: &str,
+    url: &str,
+    mode: &str,
+) -> Option<Result<runtime::FetchResult, String>> {
+    #[cfg(feature = "js")]
+    {
+        service_worker::intercept_fetch(store, context, url, "GET", &[], None, mode, "")
+    }
+    #[cfg(not(feature = "js"))]
+    {
+        let _ = (store, context, url, mode);
+        None
+    }
+}
 pub use inner_text::inner_text;
 pub use storage::{origin_of, StorageHook, StorageKind, StorageMaps, Store, MAX_STORAGE_BYTES_PER_ORIGIN};
 
