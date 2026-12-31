@@ -753,4 +753,30 @@ mod tests {
         assert_eq!(hot_compiles, 1); assert_eq!(alloc_compiles, 1);
         assert!(helper > 190000);
     }
+
+    #[test]
+    fn jit21_alloc_prune_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        // Keep: object allocated in native, copied to p, then 200k
+        // more allocs across 19 safepoints; prune must keep p's root.
+        COMPILES.store(0, Ordering::SeqCst); HELPER_CALLS.store(0, Ordering::SeqCst);
+        let v = eval("function f(n){let o,p;for(let i=0;i<n;i++){o={};if(i===2000){p=o;}}return p;} let r=f(200000); r.x=41; r.x;");
+        println!("jit21 keep result={v} compiles={} helper={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 41.0, "kept alloc survives prune+escape");
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
+        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 190000);
+        // Escape identity + roots cleared after run.
+        COMPILES.store(0, Ordering::SeqCst);
+        let v = eval("function f(n){let o;for(let i=0;i<n;i++){o={};}return o;} let r=f(200000); r.x=41; r.x;");
+        assert_eq!(v, 41.0);
+        assert_eq!(boa_engine::jit_internals::helper_roots_live(), 0, "roots cleared after run");
+        // Two allocs per iter stay distinct across prunes.
+        let v = eval("function f(n){let a,b,s=0;for(let i=0;i<n;i++){a={};b={};if(a!==b)s++;}return s;} f(200000);");
+        assert_eq!(v, 200000.0, "two-distinct across prune");
+        // Cold compiles 0.
+        COMPILES.store(0, Ordering::SeqCst);
+        assert_eq!(eval("function f(n){let o;for(let i=0;i<n;i++){o={};}return n;} f(10);"), 10.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 0, "cold compiles");
+    }
 }

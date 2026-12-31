@@ -83,6 +83,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
     let mut flag_builder = settings::builder();
     flag_builder.set("use_colocated_libcalls", "false").ok()?;
     flag_builder.set("is_pic", "false").ok()?;
+    flag_builder.set("opt_level", "speed").ok()?;
     let isa_builder = cranelift_native::builder().ok()?;
     let isa = isa_builder.finish(settings::Flags::new(flag_builder)).ok()?;
     let frontend_config = isa.frontend_config();
@@ -91,8 +92,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
     builder.symbol("veyra_jit_alloc", jit_alloc as *const u8);
     let mut module = JITModule::new(builder);
     let mut sp_sig = module.make_signature();
-    sp_sig.params.push(AbiParam::new(types::I64));
-    sp_sig.params.push(AbiParam::new(types::I64));
+    for _ in 0..4 { sp_sig.params.push(AbiParam::new(types::I64)); }
     sp_sig.returns.push(AbiParam::new(types::I64));
     let sp_id = module.declare_function("veyra_jit_safepoint", Linkage::Import, &sp_sig).ok()?;
     let mut al_sig = module.make_signature();
@@ -336,10 +336,12 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                 SetAccumulator{src} => { let v=load(&mut b,&slots,reg(*src)); b.ins().stack_store(types::I64, v,slots[register_count],0); b.ins().jump(next,&[]); }
                 SetRegisterFromAccumulator{dst} => { let v=load(&mut b,&slots,register_count); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 StoreEmptyObject{dst} => {
-                    for i in (0..=register_count).chain(register_count+65..total) { let sl = &slots[i]; // A7: operand area excluded
-                        let v = b.ins().stack_load(types::I64, types::F64, *sl, 0);
-                        b.ins().store(MachMemFlags::new(), v, regs_ptr, (i * 8) as i32);
-                    }
+                    // JIT-21: no spill/reload around alloc. regs[] is
+                    // never scanned by GC (masked payloads only; roots
+                    // live in HELPER_ROOTS/ENTRY_ROOTS + frame
+                    // originals) and the helper reads no slot, so the
+                    // stack slots stay authoritative until exit/deopt
+                    // spill. This was ~2*(rc+36) memory ops per alloc.
                     let d = b.ins().iconst(types::I64, reg(*dst) as i64);
                     // Adjacent copy: root the same object under the
                     // copy destination too (two-dst alloc).
@@ -350,10 +352,6 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     let d2 = b.ins().iconst(types::I64, d2);
                     let call = b.ins().call(al_ref, &[d, d2]);
                     let idx = b.inst_results(call)[0];
-                    for i in (0..=register_count).chain(register_count+65..total) { let sl = &slots[i]; // A7: operand area excluded
-                        let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
-                        b.ins().stack_store(types::I64, v, *sl, 0);
-                    }
                     // A4 overflow guard: index >= 2^48 (incl. -1
                     // sentinel) deopts at this pc instead of
                     // truncating into a colliding payload.
@@ -420,18 +418,19 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                         b.ins().brif(due, sp, &[], next, &[]);
                         b.switch_to_block(sp);
                         { let z=b.ins().f64const(0.0); b.ins().stack_store(types::I64, z, slots[register_count+SAFEPOINT_SLOT], 0); }
-                        // Spill all slots, call helper (force GC), reload.
-                        for i in (0..=register_count).chain(register_count+65..total) { let sl = &slots[i]; // A7: operand area excluded
+                        // JIT-21: spill only regs+acc+sp (live kind-1
+                        // payload scan set; operand stack already in
+                        // regs memory, args cannot hold helper
+                        // payloads). Helper prunes dead roots, forces
+                        // GC, modifies no slot: no reload needed.
+                        for i in (0..=register_count).chain([register_count+65]) { let sl = &slots[i];
                             let v = b.ins().stack_load(types::I64, types::F64, *sl, 0);
                             b.ins().store(MachMemFlags::new(), v, regs_ptr, (i * 8) as i32);
                         }
                         let mr = b.ins().iconst(types::I64, mask_regs as i64);
                         let ma = b.ins().iconst(types::I64, i64::from(mask_args));
-                        b.ins().call(sp_ref, &[mr, ma]);
-                        for i in (0..=register_count).chain(register_count+65..total) { let sl = &slots[i]; // A7: operand area excluded
-                            let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
-                            b.ins().stack_store(types::I64, v, *sl, 0);
-                        }
+                        let rcv = b.ins().iconst(types::I64, register_count as i64);
+                        b.ins().call(sp_ref, &[mr, ma, regs_ptr, rcv]);
                         b.ins().jump(next, &[]);
                     }
                     b.switch_to_block(deopt);

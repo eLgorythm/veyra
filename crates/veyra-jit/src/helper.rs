@@ -6,7 +6,8 @@ pub(crate) static INJECT_NEXT_INDEX: std::sync::atomic::AtomicI64 = std::sync::a
 /// Alloc helper: one object rooted under dst and, when dst2 >= 0,
 /// also under dst2 (same identity). Negative dst = no allocation.
 pub(crate) extern "C" fn jit_alloc(dst: i64, dst2: i64) -> i64 {
-    HELPER_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Statistics counter only: Relaxed, no SeqCst per alloc.
+    HELPER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
     {
         let inj = INJECT_NEXT_INDEX.swap(-1, std::sync::atomic::Ordering::SeqCst);
