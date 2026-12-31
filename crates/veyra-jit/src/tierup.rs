@@ -138,7 +138,7 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
     // clone names only when the bytecode actually reads a property
     // by name; re-entry pays entry cost per call.
     let has_property = boa_engine::jit_internals::InstructionIterator::new(cb.jit_bytecode())
-        .any(|(_, _, ins)| matches!(ins, boa_engine::jit_internals::Instruction::GetPropertyByName { .. }));
+        .any(|(_, _, ins)| matches!(ins, boa_engine::jit_internals::Instruction::GetPropertyByName { .. } | boa_engine::jit_internals::Instruction::SetPropertyByName { .. }));
     let names: Vec<_> = if has_property {
         cb.jit_inline_caches().iter().map(|ic| ic.jit_name()).collect()
     } else { Vec::new() };

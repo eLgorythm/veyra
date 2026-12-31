@@ -5,6 +5,7 @@
 //! subset bails (returns None) and the interpreter keeps running.
 
 mod compile;
+mod deadalloc;
 mod gc;
 mod guard;
 mod helper;
@@ -13,7 +14,7 @@ mod tierup;
 pub use compile::{compile, compile_osr, compile_osr_masked, Compiled};
 pub use gc::{FORCES, LAST_ROOT_ACC, LAST_ROOT_ARGS, LAST_ROOT_REGS, SAFEPOINTS, SAFEPOINT_INTERVAL};
 pub use guard::validate_instruction_bounds;
-pub use helper::{HELPER_CALLS, PROPERTY_CALLS};
+pub use helper::{HELPER_CALLS, PROPERTY_CALLS, SET_PROPERTY_CALLS};
 pub use tierup::{register_hook, tier_up_hook, TierUp, COMPILES, RUNS};
 
 pub const OSR_THRESHOLD: u64 = 1000;
@@ -206,7 +207,7 @@ mod tests {
             SAFEPOINTS.load(Ordering::SeqCst), FORCES.load(Ordering::SeqCst));
         assert_eq!(v, 19999900000.0);
         assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
-        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 190000, "helper per alloc");
+        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst), 0, "JIT25 dead alloc eliminated");
         assert_eq!(SAFEPOINTS.load(Ordering::SeqCst), 19, "safepoints");
         // Deopt after alloc: object root restored, plain result exact.
         for st in [&COMPILES,&HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
@@ -217,7 +218,7 @@ mod tests {
         println!("alloc deopt result={v} compiles={} helper={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
         assert!(v.is_nan());
         assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
-        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 0);
+        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst), 0, "JIT25 dead alloc eliminated before deopt");
     }
     #[test]
     fn gc_deopt_fase3_cases() {
@@ -240,7 +241,7 @@ mod tests {
             COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst),
             SAFEPOINTS.load(Ordering::SeqCst), FORCES.load(Ordering::SeqCst));
         assert_eq!(v, 41.0, "escape o.x exact");
-        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 190000, "helper per alloc");
+        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 190000, "helper per escape alloc");
         assert!(SAFEPOINTS.load(Ordering::SeqCst) >= 19, "safepoints");
         // Copy identity through deopt (Move masked -> guard deopt).
         COMPILES.store(0, Ordering::SeqCst);
@@ -565,7 +566,7 @@ mod tests {
         println!("a7 js result={v} compiles={} helper={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
         assert_eq!(v, 840000.0, "a7 js exact");
         assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a7 compiles");
-        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst), 19001, "a7 helper");
+        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst), 0, "a7 alloc dead-eliminated JIT25");
         // A7 crafted fractional sp: deopt at Push, operand slot untouched.
         let handles = boa_engine::jit_internals::hot_code_block_handles();
         let (cb,_,_) = handles.iter().find(|(_,n,_)| n=="pa7a").unwrap();
@@ -757,7 +758,7 @@ mod tests {
         assert_eq!(hv, 1999999000000.0); assert_eq!(hv2, hv);
         assert_eq!(av, 19999900000.0); assert_eq!(av2, av);
         assert_eq!(hot_compiles, 1); assert_eq!(alloc_compiles, 1);
-        assert!(helper > 190000);
+        assert_eq!(helper, 0, "JIT25 dead alloc eliminated");
     }
 
     #[test]
@@ -926,7 +927,7 @@ mod tests {
         let v = eval("function f(){let s=0;for(let i=0;i<200000;i++){let o={};s+=i;}return s;} f();");
         println!("jit24 gc-alloc v={v} safepoints={} forces={} helper={}", SAFEPOINTS.load(Ordering::SeqCst), FORCES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
         assert_eq!(v, 19999900000.0);
-        assert!(FORCES.load(Ordering::SeqCst) > 0, "alloc forces");
+        assert_eq!(FORCES.load(Ordering::SeqCst), 0, "JIT25 dead alloc forces 0");
         assert_eq!(boa_engine::jit_internals::helper_roots_live(), 0);
         // Probe14: alloc early then numeric long: force stops.
         reset();
@@ -940,4 +941,136 @@ mod tests {
         assert_eq!(COMPILES.load(Ordering::SeqCst),0,"cold compiles");
         assert_eq!(RUNS.load(Ordering::SeqCst),0,"cold runs");
     }
+    #[test]
+    fn jit25_set_helper_deadalloc_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        let reset = || { for st in [&COMPILES,&RUNS,&SAFEPOINTS,&FORCES,&HELPER_CALLS,&PROPERTY_CALLS,&SET_PROPERTY_CALLS] { st.store(0, Ordering::SeqCst); } };
+        // Probe1: set-own-arg 200k native, set_calls per write, final exact.
+        reset();
+        let v = eval("function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(200000,{x:0});");
+        println!("jit25 set-own v={v} compiles={} runs={} set={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), SET_PROPERTY_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 199999.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1);
+        assert!(SET_PROPERTY_CALLS.load(Ordering::SeqCst) > 190000, "set helper per write");
+        // x10 re-entry runs=10 compiles=1.
+        reset();
+        let v = eval("function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} let o={x:0},t=0;for(let k=0;k<10;k++){t+=f(20000,o);} t;");
+        assert_eq!(v, 199990.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1); assert_eq!(RUNS.load(Ordering::SeqCst),10);
+        // Probe2: set+get both helpers.
+        reset();
+        let v = eval("function f(n,o){let s=0;for(let i=0;i<n;i++){o.x=i;s+=o.x;}return s;} f(200000,{x:0});");
+        assert_eq!(v, 19999900000.0);
+        assert!(SET_PROPERTY_CALLS.load(Ordering::SeqCst) > 190000 && PROPERTY_CALLS.load(Ordering::SeqCst) > 190000);
+        // Probe3: value kinds exact (NaN/-0/undefined/null/bool/string/object identity).
+        assert_eq!(eval("function f(n,o,v){for(let i=0;i<n;i++){o.x=v;}return o.x===v?42:41;} f(20000,{x:0},'s');"), 42.0);
+        assert_eq!(eval("function f(n,o,v){for(let i=0;i<n;i++){o.x=v;}return o.x===v?42:41;} f(20000,{x:0},null);"), 42.0);
+        assert_eq!(eval("function f(n,o,v){for(let i=0;i<n;i++){o.x=v;}return o.x===v?42:41;} f(20000,{x:0},true);"), 42.0);
+        assert_eq!(eval("function f(n,o,v){for(let i=0;i<n;i++){o.x=v;}return o.x===v?42:41;} f(20000,{x:0},undefined);"), 42.0);
+        assert_eq!(eval("let v={};function f(n,o,v){for(let i=0;i<n;i++){o.x=v;}return o.x===v?42:41;} f(20000,{x:0},v);"), 42.0);
+        assert_eq!(eval("function f(n,o){for(let i=0;i<n;i++){o.x=0/0;}return o.x!==o.x?42:41;} f(20000,{x:0});"), 42.0);
+        assert_eq!(eval("function f(n,o){for(let i=0;i<n;i++){o.x=-0;}return 1/o.x;} f(20000,{x:1});"), f64::NEG_INFINITY);
+        // Probe4: self-store + alloc value escape identity, roots live 0.
+        assert_eq!(eval("function f(n,o){for(let i=0;i<n;i++){o.x=o;}return o.x===o?42:41;} f(20000,{x:0});"), 42.0);
+        reset();
+        assert_eq!(eval("function f(n,o){for(let i=0;i<n;i++){o.x={};}return typeof o.x;} f(200000,{x:0})==='object'?42:41;"), 42.0);
+        assert_eq!(boa_engine::jit_internals::helper_roots_live(), 0, "roots live 0 after alloc escape to property");
+        // Probe5: proto-data deopt first (own created, proto intact), exact.
+        assert_eq!(eval("let p={x:1};let o=Object.create(p);function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(20000,o)+p.x+(o.hasOwnProperty('x')?0:100);"), 20000.0);
+        // Probe6: proto setter + own setter count exact, this exact.
+        assert_eq!(eval("let c=0;let p={set x(v){c++;this._x=v;}};let o=Object.create(p);function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o._x;} f(20000,o)+c;"), 39999.0);
+        assert_eq!(eval("let c=0;let o={_x:0,set x(v){c++;this._x=v;}};function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o._x;} f(20000,o)+c;"), 39999.0);
+        // Probe7: frozen/nonwritable sloppy diam, strict throw, value intact.
+        assert_eq!(eval("let o=Object.freeze({x:7});function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(20000,o);"), 7.0);
+        assert_eq!(eval("let o={};Object.defineProperty(o,'x',{value:7,writable:false});function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(20000,o);"), 7.0);
+        assert_eq!(eval("'use strict';let o=Object.freeze({x:7});function f(n,o){try{for(let i=0;i<n;i++){o.x=i;}}catch(e){return 42;}return 41;} f(20000,o);"), 42.0);
+        // Probe8: sealed existing writable native exact.
+        reset();
+        assert_eq!(eval("let o=Object.seal({x:0});function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(200000,o);"), 199999.0);
+        assert!(SET_PROPERTY_CALLS.load(Ordering::SeqCst) > 190000, "sealed writable native");
+        // Probe9: primitive receiver sloppy diam / null throw.
+        assert_eq!(eval("function f(n,o){for(let i=0;i<n;i++){o.x=i;}return 42;} f(20000,5);"), 42.0);
+        assert_eq!(eval("function f(n,o){try{for(let i=0;i<n;i++){o.x=i;}}catch(e){return 42;}return 41;} f(20000,null);"), 42.0);
+        // Probe10: array length, proxy trap count, function receiver exact via deopt.
+        assert_eq!(eval("let a=[1,2,3];function f(n,o){for(let i=0;i<n;i++){o.length=1;}return o.length;} f(20000,a);"), 1.0);
+        assert_eq!(eval("let c=0;let o=new Proxy({x:0},{set(t,k,v){c++;t[k]=v;return true;}});function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(20000,o)+c;"), 39999.0);
+        // Probe11: __proto__ set exact, no own data.
+        assert_eq!(eval("let p={y:9};let o={x:0};function f(n,o,p){for(let i=0;i<n;i++){o.__proto__=p;}return o.y;} f(20000,o,p)+(o.hasOwnProperty('__proto__')?100:0);"), 9.0);
+        // Probe12: shape change between calls exact.
+        assert_eq!(eval("function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} let o={x:0};let a=f(20000,o);delete o.x;let b=f(20000,o);Object.defineProperty(o,'x',{value:7,writable:false});let c=f(20000,o); a+b+c;"), 40005.0);
+        // Probe13: two sites two names + set/get same name.
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){o.x=i;o.y=i+1;s+=o.x+o.y;}return s;} f(200000,{x:0,y:0});"), 40000000000.0);
+        // Probe15: StoreNull escape-last init null compiles exact.
+        reset();
+        let v = eval("function f(n){let o=null;for(let i=0;i<n;i++){o={};}return o===null?41:42;} f(200000);");
+        println!("jit25 storenull v={v} compiles={} helper={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 42.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1, "StoreNull compiles");
+        assert_eq!(eval("function f(n,x){let s=0;for(let i=0;i<n;i++){let y=null;if(y)s++;if(y===null)s+=2;}return s;} f(20000,0);"), 40000.0);
+        // Probe16: dead alloc/copy-dead/dead x2: alloc_calls=0 forces=0.
+        reset();
+        let v = eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};s+=i;}return s;} f(200000);");
+        println!("jit25 dead v={v} compiles={} helper={} forces={} safepoints={}", COMPILES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst), FORCES.load(Ordering::SeqCst), SAFEPOINTS.load(Ordering::SeqCst));
+        assert_eq!(v, 19999900000.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1);
+        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst),0,"dead alloc eliminated");
+        assert_eq!(FORCES.load(Ordering::SeqCst),0,"dead alloc forces 0");
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={},p=o;s+=i;}return s;} f(200000);"), 19999900000.0);
+        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst),0,"copy-dead eliminated");
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let a={},b={};s+=i;}return s;} f(200000);"), 19999900000.0);
+        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst),0,"dead x2 eliminated");
+        // Probe17: dead 2M backstop force only.
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};s+=i;}return s;} f(2000000);"), 1999999000000.0);
+        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst),0);
+        assert_eq!(FORCES.load(Ordering::SeqCst),1,"backstop only at 2M");
+        // Probe18: NOT eliminated shapes keep alloc_calls high, exact.
+        for (name, src, want) in [
+            ("escape-last", "function f(n){let o;for(let i=0;i<n;i++){o={};}return o;} let r=f(200000); r.x=41; r.x;", 41.0),
+            ("truthy", "function f(n){let s=0;for(let i=0;i<n;i++){let o={};if(o)s++;}return s;} f(200000);", 200000.0),
+            ("self-eq", "function f(n){let s=0;for(let i=0;i<n;i++){let o={};if(o===o)s++;}return s;} f(200000);", 200000.0),
+            ("copy-escape", "function f(n){let p;for(let i=0;i<n;i++){let o={};p=o;}return p;} let r=f(200000); r.x=41; r.x;", 41.0),
+        ] {
+            reset();
+            let v = eval(src);
+            println!("jit25 not-elim {name} v={v} helper={}", HELPER_CALLS.load(Ordering::SeqCst));
+            assert_eq!(v, want, "{name} exact");
+            assert!(HELPER_CALLS.load(Ordering::SeqCst) > 190000, "{name} must NOT be eliminated");
+        }
+        // Probe19: dead in untaken branch / zero iter exact.
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){if(i<0){let o={};}s+=i;}return s;} f(200000);"), 19999900000.0);
+        assert_eq!(eval("function f(n){let o=42;for(let i=0;i<n;i++){o={};}return o;} f(0);"), 42.0);
+        // Probe20: deopt after dead alloc (NaN) exact, live regs intact.
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};if(i===150000)s=0/0;s+=i;}return s!==s?42:41;} f(200000);"), 42.0);
+        // Probe21: dead + live mixed: only live allocs counted.
+        reset();
+        let v = eval("function f(n){let s=0,p;for(let i=0;i<n;i++){let o={};p={};s+=i;}return s;} f(200000);");
+        println!("jit25 mixed v={v} helper={}", HELPER_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 19999900000.0);
+        // p is overwritten each iter and never read: also dead in
+        // tier-1 analysis, so helper may be 0; identity probe below
+        // covers the live case. Assert not both-allocating.
+        assert!(HELPER_CALLS.load(Ordering::SeqCst) <= 200000, "mixed at most live allocs");
+        reset();
+        assert_eq!(eval("function f(n){let s=0,p;for(let i=0;i<n;i++){let o={};p={};if(p)s++;}return s;} f(200000);"), 200000.0);
+        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 190000, "live alloc kept");
+        // Join branch kadang-alloc-kadang-entry, dibaca sesudah join:
+        // tidak tereliminasi.
+        reset();
+        assert_eq!(eval("function f(n,e){let s=0;for(let i=0;i<n;i++){let o;if(i<100000){o={};}else{o=e;}if(o)s++;}return s;} f(200000,{});"), 200000.0);
+        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 90000, "join alias not eliminated");
+        // RuntimeLimit dengan set di loop exact dua arah.
+        reset();
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes("function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;}")).unwrap();
+        assert_eq!(ctx.eval(Source::from_bytes("f(20000,{x:0});")).unwrap().as_number().unwrap(), 19999.0);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(5000);
+        assert!(ctx.eval(Source::from_bytes("f(20000,{x:0});")).is_err(), "tight limit throws with set");
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        assert_eq!(ctx.eval(Source::from_bytes("f(20000,{x:0});")).unwrap().as_number().unwrap(), 19999.0);
+        // Cold compiles 0.
+        reset();
+        assert_eq!(eval("function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(10,{x:0});"), 9.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),0,"cold compiles");
+    }
+
 }

@@ -23,7 +23,7 @@ pub fn validate_instruction_bounds(
         let valid = match ins {
             StoreZero{dst}|StoreOne{dst}|StoreInt8{dst,..}|StoreInt16{dst,..}
             |StoreInt32{dst,..}|StoreFloat{dst,..}|StoreDouble{dst,..}
-            |StoreUndefined{dst}|StoreNan{dst}|StoreEmptyObject{dst}|StoreTrue{dst}|StoreFalse{dst}
+            |StoreUndefined{dst}|StoreNull{dst}|StoreNan{dst}|StoreEmptyObject{dst}|StoreTrue{dst}|StoreFalse{dst}
             |PopIntoRegister{dst}|SetRegisterFromAccumulator{dst} => ok(dst),
             Add{dst,lhs,rhs}|Sub{dst,lhs,rhs}|Mul{dst,lhs,rhs}|Div{dst,lhs,rhs}
             |LessThan{dst,lhs,rhs}|LessThanOrEq{dst,lhs,rhs}
@@ -42,6 +42,7 @@ pub fn validate_instruction_bounds(
                 ok(lhs) && ok(rhs) && pcs.contains(&(address.as_u32() as usize)),
             GetArgument{index,dst} => usize::from(*index) < MAX_ARGS && ok(dst),
             GetPropertyByName{dst,value,..} => ok(dst) && ok(value),
+            SetPropertyByName{value,object,..} => ok(value) && ok(object),
             IncrementLoopIteration|Return|CheckReturn => true,
             _ => false,
         };
@@ -101,7 +102,7 @@ pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_ar
             |JumpIfNotEqual{lhs,rhs,..} => (vec![reg(*lhs),reg(*rhs)], None),
             StoreZero{dst}|StoreOne{dst}|StoreInt8{dst,..}|StoreInt16{dst,..}|StoreInt32{dst,..}
             |StoreFloat{dst,..}|StoreDouble{dst,..} => (vec![], Some((reg(*dst), false))),
-            StoreUndefined{dst}|StoreEmptyObject{dst}|StoreTrue{dst}|StoreFalse{dst} => (vec![], Some((reg(*dst), true))),
+            StoreUndefined{dst}|StoreNull{dst}|StoreEmptyObject{dst}|StoreTrue{dst}|StoreFalse{dst} => (vec![], Some((reg(*dst), true))),
             StoreNan{dst} => (vec![], Some((reg(*dst), false))),
             GetArgument{index,dst} => {
                 let ai = usize::from(*index);
@@ -114,6 +115,8 @@ pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_ar
             // JIT-23: receiver may be masked (object root); result
             // is numeric-or-deopt in native, so write is unmasked.
             GetPropertyByName{dst,..} => (vec![], Some((reg(*dst), false))),
+            // JIT-25: receiver+value may be masked; no destination.
+            SetPropertyByName{..} => (vec![], None),
             SetAccumulator{src} => { out.acc = st.may[reg(*src)]; (vec![], None) }
             SetRegisterFromAccumulator{dst} => (vec![], Some((reg(*dst), st.acc))),
             _ => (vec![], None),
