@@ -35,6 +35,14 @@ impl TierUp {
     /// Run guarded OSR; writes regs back, returns outcome.
     pub fn run_osr_outcome(&self, regs_in: &mut [f64]) -> boa_engine::jit_internals::TierUpOutcome {
         use boa_engine::jit_internals::TierUpOutcome;
+        // JIT22: run in place when the caller already gave a full
+        // register file (the VM hook always does); the vec copy
+        // pair was per-run overhead on every tier-up.
+        if regs_in.len() >= register_file_len(self.register_count) {
+            let status = unsafe { self.compiled.run(regs_in) };
+            return if status == 0 { TierUpOutcome::Completed(regs_in[self.register_count]) }
+            else { TierUpOutcome::Deopt(regs_in[self.register_count + DEOPT_SLOT] as u32) };
+        }
         let mut regs = vec![0.0f64; register_file_len(self.register_count)];
         let n = regs_in.len().min(register_file_len(self.register_count));
         regs[..n].copy_from_slice(&regs_in[..n]);
@@ -86,13 +94,24 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
     thread_local! {
         static CACHE: std::cell::RefCell<std::collections::HashMap<(u64,u32,u64,u32,bool,u64), std::rc::Rc<TierUp>>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
+        // JIT22 negative cache: a bail (subset/guard) is
+        // deterministic for (codeblock, pc, masks) and independent
+        // of budget, yet the fork retries every 1000 hot and each
+        // retry re-scanned guard dataflow over the whole bytecode.
+        // Bail-heavy shapes (calls/property) paid that forever.
+        // Different masks still retry (A11 masked-arg recovery).
+        static BAILS: std::cell::RefCell<std::collections::HashSet<(u64,u32,u64,u32,bool)>> =
+            std::cell::RefCell::new(std::collections::HashSet::new());
     }
+    let bail_key = (cb.jit_debug_id(), pc, mask_regs, mask_args, mask_acc);
+    if BAILS.with(|b| b.borrow().contains(&bail_key)) { return TierUpOutcome::Bail; }
     let key = (cb.jit_debug_id(), pc, mask_regs, mask_args, mask_acc, budget);
     let tier = CACHE.with(|c| c.borrow().get(&key).cloned());
     let tier = match tier {
         Some(t) => t,
         None => {
             let Some(t) = TierUp::compile_osr_guarded_budget(cb, pc, mask_regs, mask_args, mask_acc, budget) else {
+                BAILS.with(|b| { b.borrow_mut().insert(bail_key); });
                 return TierUpOutcome::Bail;
             };
             COMPILES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -101,8 +120,10 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
             t
         }
     };
+    // JIT22: operand area only (slots below argc are argument
+    // mirrors/stale, never operand roots at the tier-up door).
     let mut mask_stack = 0u64;
-    for k in 0..64 { if regs.get(rc + 1 + k).is_some_and(|v| boa_engine::jit_internals::masked_kind(*v).is_some()) { mask_stack |= 1 << k; } }
+    for k in argc.min(64)..64 { if regs.get(rc + 1 + k).is_some_and(|v| boa_engine::jit_internals::masked_kind(*v).is_some()) { mask_stack |= 1 << k; } }
     // A8: preserve any outer run's root map; nested tier-up must not
     // clobber it to None on exit.
     let prev_root_map = boa_engine::jit_internals::current_root_map();

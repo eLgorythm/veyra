@@ -28,16 +28,15 @@ pub(crate) fn reg(r: boa_engine::jit_internals::RegisterOperand) -> usize { usiz
 
 /// True (i8) iff v is a kind-nibble masked NaN (kind 1..=4).
 fn is_masked(b: &mut FunctionBuilder, v: Value) -> Value {
+    // JIT22: masked kinds 1..=4 are exactly top-16 0xFFF9..=0xFFFC
+    // (sign+exponent+quiet 0xFFF8 | kind). Range check: 3 ops
+    // instead of mask+compare+kind extract (was ~9 per operand,
+    // paid twice per comparison/strict-eq).
     let bits = b.ins().bitcast(types::I64, MachMemFlags::new(), v);
-    let hi = b.ins().band_imm(bits, boa_engine::jit_internals::MASKED_NAN_BASE as i64);
-    let base = b.ins().iconst(types::I64, boa_engine::jit_internals::MASKED_NAN_BASE as i64);
-    let hi_ok = b.ins().icmp(IntCC::Equal, hi, base);
-    let kind = b.ins().ushr_imm(bits, 48);
-    let kind = b.ins().band_imm(kind, 0x7);
-    let ge1 = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, kind, 1);
-    let le4 = b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, kind, 4);
-    let k_ok = b.ins().band(ge1, le4);
-    b.ins().band(hi_ok, k_ok)
+    let top = b.ins().ushr_imm(bits, 48);
+    let ge = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, top, 0xFFF9);
+    let le = b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, top, 0xFFFC);
+    b.ins().band(ge, le)
 }
 /// Store boolean c as kind-4 masked NaN (payload 0/1) into slot.
 fn store_bool(b: &mut FunctionBuilder, slots: &[cranelift_codegen::ir::StackSlot], dst: usize, c: Value) {
@@ -118,14 +117,21 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
         let slots: Vec<_> = (0..=total).map(|_| {
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0))
         }).collect();
-        for (i, s) in slots[..total].iter().enumerate() {
+        // JIT22: entry loads only regs+acc+sp+args. Operand stack
+        // lives in regs memory (Push/Pop address it directly) and
+        // deopt/safepoint slots are overwritten below, so loading
+        // all rc+100 slots was ~65 dead loads per native run.
+        for i in (0..=register_count).chain([register_count+65]).chain(register_count+66..register_count+98) {
             let v = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, (i * 8) as i32);
-            b.ins().stack_store(types::I64, v, *s, 0);
+            b.ins().stack_store(types::I64, v, slots[i], 0);
         }
-        { let z=b.ins().f64const(0.0); b.ins().stack_store(types::I64, z, slots[register_count+SAFEPOINT_SLOT], 0); }
-        // A5 budget: exact integer f64 up to 2^53; larger = infinity.
-        { let bv = if budget <= (1u64 << 53) { budget as f64 } else { f64::INFINITY };
-          let v=b.ins().f64const(bv); b.ins().stack_store(types::I64, v, slots[total], 0); }
+        { let z=b.ins().iconst(types::I64, 0); b.ins().stack_store(types::I64, z, slots[register_count+SAFEPOINT_SLOT], 0); }
+        // A5 budget as i64 (JIT22: integer back-edge, no f64 ops).
+        // Budget > 2^53 caps at i64::MAX; exit writeback is then
+        // +inf, which the fork already treats as uncounted (same
+        // as the old f64 infinity budget).
+        { let bv = if budget <= (1u64 << 53) { budget as i64 } else { i64::MAX };
+          let v=b.ins().iconst(types::I64, bv); b.ins().stack_store(types::I64, v, slots[total], 0); }
         // A4: deopt slot sentinel = plain NaN (no deopt). A deopt
         // stores its pc (0 included); exit status reads the sentinel,
         // never pc != 0, so deopt at pc 0 is not read as Completed.
@@ -394,9 +400,8 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                         // exhausted -> deopt at this pc, interpreter throws
                         // RuntimeLimit exactly (prev = max+1). NaN deopt
                         // above does not consume, interpreter counts it.
-                        let bud = load(&mut b,&slots,total);
-                        let z = b.ins().f64const(0.0);
-                        let exhausted = b.ins().fcmp(FCC::LessThanOrEqual, bud, z);
+                        let bud = b.ins().stack_load(types::I64, types::I64, slots[total], 0);
+                        let exhausted = b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, bud, 0);
                         let bdeopt = b.create_block();
                         let bok = b.create_block();
                         b.ins().brif(exhausted, bdeopt, &[], bok, &[]);
@@ -405,19 +410,16 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                         b.ins().stack_store(types::I64, pcv, slots[register_count+DEOPT_SLOT], 0);
                         b.ins().jump(exit, &[]);
                         b.switch_to_block(bok);
-                        let one_b = b.ins().f64const(1.0);
-                        let bud = b.ins().fsub(bud, one_b);
+                        let bud = b.ins().iadd_imm(bud, -1);
                         b.ins().stack_store(types::I64, bud, slots[total], 0);
-                        let cnt = load(&mut b,&slots,register_count+SAFEPOINT_SLOT);
-                        let one = b.ins().f64const(1.0);
-                        let cnt = b.ins().fadd(cnt, one);
+                        let cnt = b.ins().stack_load(types::I64, types::I64, slots[register_count+SAFEPOINT_SLOT], 0);
+                        let cnt = b.ins().iadd_imm(cnt, 1);
                         b.ins().stack_store(types::I64, cnt, slots[register_count+SAFEPOINT_SLOT], 0);
-                        let interval = b.ins().f64const(SAFEPOINT_INTERVAL as f64);
-                        let due = b.ins().fcmp(FCC::GreaterThanOrEqual, cnt, interval);
+                        let due = b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, cnt, SAFEPOINT_INTERVAL as i64);
                         let sp = b.create_block();
                         b.ins().brif(due, sp, &[], next, &[]);
                         b.switch_to_block(sp);
-                        { let z=b.ins().f64const(0.0); b.ins().stack_store(types::I64, z, slots[register_count+SAFEPOINT_SLOT], 0); }
+                        { let z=b.ins().iconst(types::I64, 0); b.ins().stack_store(types::I64, z, slots[register_count+SAFEPOINT_SLOT], 0); }
                         // JIT-21: spill only regs+acc+sp (live kind-1
                         // payload scan set; operand stack already in
                         // regs memory, args cannot hold helper
@@ -443,14 +445,17 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             }
         }
         b.switch_to_block(exit);
-        for i in (0..=register_count).chain(register_count+65..total) { let s = &slots[i]; // A7: operand area excluded
+        // JIT22: exit stores regs+acc+sp+deopt only; argument area
+        // is entry-only (fork restores regs/acc/operand, never args).
+        for i in (0..=register_count).chain([register_count+65, register_count+DEOPT_SLOT]) { let s = &slots[i]; // A7: operand area excluded
             let v = b.ins().stack_load(types::I64, types::F64, *s, 0);
             b.ins().store(MachMemFlags::new(), v, regs_ptr, (i * 8) as i32);
         }
         // A5: budget remaining writeback (safepoint slot, exit only)
         // so the fork can advance frame loop count by consumed budget.
-        { let bud=b.ins().stack_load(types::I64, types::F64, slots[total], 0);
-          b.ins().store(MachMemFlags::new(), bud, regs_ptr, ((register_count+SAFEPOINT_SLOT)*8) as i32); }
+        { let bud=b.ins().stack_load(types::I64, types::I64, slots[total], 0);
+          let budf = if budget <= (1u64 << 53) { b.ins().fcvt_from_sint(types::F64, bud) } else { b.ins().f64const(f64::INFINITY) };
+          b.ins().store(MachMemFlags::new(), budf, regs_ptr, ((register_count+SAFEPOINT_SLOT)*8) as i32); }
         let dpc = b.ins().stack_load(types::I64, types::F64, slots[register_count+DEOPT_SLOT], 0);
         // A4: deopt iff slot is not the NaN sentinel (pc 0 counts).
         let is_deopt = b.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, dpc, dpc);

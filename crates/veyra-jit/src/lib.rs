@@ -779,4 +779,27 @@ mod tests {
         assert_eq!(eval("function f(n){let o;for(let i=0;i<n;i++){o={};}return n;} f(10);"), 10.0);
         assert_eq!(COMPILES.load(Ordering::SeqCst), 0, "cold compiles");
     }
+    #[test]
+    fn jit22_slow_path_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        // Bail shape (property) stays exact and never compiles,
+        // across many retry points (negative cache).
+        COMPILES.store(0, Ordering::SeqCst);
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(200000,{x:3});"), 600000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 0, "property bail compiles");
+        // Comparison/strict/truthy masked paths exact after
+        // is_masked range trim.
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){if(i<100000)s++;}return s;} f(200000);"), 100000.0);
+        assert_eq!(eval("function f(n,x,y){let s=0;for(let i=0;i<n;i++){if(x===y)s++;}return s;} f(200000,{},{});"), 0.0);
+        assert_eq!(eval("function f(n,x){let s=0;for(let i=0;i<n;i++){if(x)s++;}return s;} f(200000,null);"), 0.0);
+        assert_eq!(eval("function f(n,x){let s=0;for(let i=0;i<n;i++){if(x)s++;}return s;} f(200000,'a');"), 200000.0);
+        // Hot loop + cold exact after entry/exit trim + i64 budget.
+        COMPILES.store(0, Ordering::SeqCst);
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=i;}return s;} f(2000000);"), 1999999000000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
+        COMPILES.store(0, Ordering::SeqCst);
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=i;}return s;} f(10);"), 45.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 0, "cold compiles");
+    }
 }
