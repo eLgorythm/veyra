@@ -718,4 +718,39 @@ mod tests {
             println!("jit19 {name} result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
         }
     }
+
+    #[test]
+    fn jit17r_parent_probe() {
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+        fn median_ms(src: &str, reps: usize) -> (f64, f64) {
+            let mut ts = Vec::new(); let mut v = 0.0;
+            for _ in 0..reps { let t = Instant::now(); v = eval(src); ts.push(t.elapsed().as_secs_f64()*1e3); }
+            ts.sort_by(|a,b| a.partial_cmp(b).unwrap());
+            (ts[ts.len()/2], v)
+        }
+        let hot = "function f(){ let s=0; for(let i=0;i<2000000;i++){ s+=i; } return s; } f();";
+        let alloc = "function f(){ let s=0; for(let i=0;i<200000;i++){ let o={}; s+=i; } return s; } f();";
+        // Interpreter phase first: hook not registered yet in this process
+        // (probe run alone); in full battery this phase may already JIT.
+        let _ = eval(hot); let _ = eval(alloc);
+        let (hot_i, hv) = median_ms(hot, 7);
+        let (alloc_i, av) = median_ms(alloc, 7);
+        register_hook();
+        COMPILES.store(0, Ordering::SeqCst);
+        let _ = eval(hot);
+        let hot_compiles = COMPILES.load(Ordering::SeqCst);
+        let (hot_j, hv2) = median_ms(hot, 7);
+        COMPILES.store(0, Ordering::SeqCst); HELPER_CALLS.store(0, Ordering::SeqCst);
+        let _ = eval(alloc);
+        let alloc_compiles = COMPILES.load(Ordering::SeqCst);
+        let helper = HELPER_CALLS.load(Ordering::SeqCst);
+        let (alloc_j, av2) = median_ms(alloc, 7);
+        println!("jit17r hot interp_ms={hot_i:.2} jit_ms={hot_j:.2} ratio={:.2} result={hv}/{hv2} compiles={hot_compiles}", hot_i/hot_j);
+        println!("jit17r alloc interp_ms={alloc_i:.2} jit_ms={alloc_j:.2} ratio={:.2} result={av}/{av2} compiles={alloc_compiles} helper={helper}", alloc_i/alloc_j);
+        assert_eq!(hv, 1999999000000.0); assert_eq!(hv2, hv);
+        assert_eq!(av, 19999900000.0); assert_eq!(av2, av);
+        assert_eq!(hot_compiles, 1); assert_eq!(alloc_compiles, 1);
+        assert!(helper > 190000);
+    }
 }
