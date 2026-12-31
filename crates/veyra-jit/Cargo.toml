@@ -6,7 +6,7 @@ license.workspace = true
 description = "JIT-1 arithmetic-only Cranelift tier for Veyra (feature-gated)"
 
 [dependencies]
-boa_engine = { git = "https://github.com/eLgorythm/boa", rev = "21b2e2cb24c1b5ee398a048935b0e0ba8467bd1e", features = ["jit-internals"] }
+boa_engine = { git = "https://github.com/eLgorythm/boa", rev = "20122f11491c7a8fc21fd8a9a03a18e21d2f1885", features = ["jit-internals"] }
 cranelift-codegen = "0.139"
 cranelift-frontend = "0.139"
 cranelift-jit = "0.139"

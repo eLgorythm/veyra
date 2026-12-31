@@ -228,8 +228,10 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                 StrictNotEq{dst,lhs,rhs} => strict_cmp!(dst,lhs,rhs,true),
                 Jump{address} => { b.ins().jump(blocks[&(address.as_u32() as usize)],&[]); }
                 JumpIfTrue{address,value}|JumpIfFalse{address,value} => {
-                    // Masked truthiness: kind3 undefined=false, kind4
-                    // payload, kind1/2 object=true. Numeric: nz && !NaN.
+                    // Masked truthiness (A16): kind3 undefined=false,
+                    // kind4 payload, kind1 helper object=true, kind2
+                    // entry = ENTRY_TRUTHY_BIT (null/false/""/0n are
+                    // falsy entry roots, not objects). Numeric: nz && !NaN.
                     let v=load(&mut b,&slots,reg(*value)); let z=b.ins().f64const(0.0);
                     let nz=b.ins().fcmp(FCC::NotEqual,v,z);
                     let nn=b.ins().fcmp(FCC::Equal,v,v);
@@ -239,9 +241,13 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     let payload=b.ins().band_imm(bits,boa_engine::jit_internals::MASKED_PAYLOAD_MASK as i64);
                     let is4=b.ins().icmp_imm(IntCC::Equal,kind,4);
                     let is3=b.ins().icmp_imm(IntCC::Equal,kind,3);
+                    let is2=b.ins().icmp_imm(IntCC::Equal,kind,2);
                     let pay_nz=b.ins().icmp_imm(IntCC::NotEqual,payload,0);
+                    let entry_truthy=b.ins().ushr_imm(payload,47);
+                    let entry_truthy=b.ins().icmp_imm(IntCC::NotEqual,entry_truthy,0);
                     let one8=b.ins().iconst(types::I8,1); let zero8=b.ins().iconst(types::I8,0);
                     let masked_c=b.ins().select(is3,zero8,one8);
+                    let masked_c=b.ins().select(is2,entry_truthy,masked_c);
                     let masked_c=b.ins().select(is4,pay_nz,masked_c);
                     let m=is_masked(&mut b,v);
                     let truthy=b.ins().select(m,masked_c,num_c);

@@ -645,4 +645,58 @@ mod tests {
         println!("a14 registry rows={} unique={}", hot.len(), ids.len());
         assert_eq!(hot.len(), ids.len(), "a14 dedup");
     }
+
+    #[test]
+    fn a16_truthiness_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        // A16: entry falsy non-numeric (kind-2 root) must stay falsy
+        // in native JumpIfTrue/False; before the fix null/false/""/0n
+        // counted 19001 (native treated kind 2 as object=true).
+        for (name, val, want) in [
+            ("null", "null", 0.0), ("false", "false", 0.0),
+            ("empty-str", "''", 0.0), ("zero-bigint", "0n", 0.0),
+            ("undefined", "undefined", 0.0), ("true", "true", 20000.0),
+            ("str", "'a'", 20000.0), ("object", "{}", 20000.0),
+            ("symbol", "Symbol()", 20000.0), ("bigint", "1n", 20000.0),
+        ] {
+            COMPILES.store(0, Ordering::SeqCst);
+            let v = eval(&format!(
+                "function pa16(x){{ let s=0; for(let i=0;i<20000;i++){{ if(x) s++; }} return s; }} pa16({val});"));
+            println!("a16 {name} result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+            assert_eq!(v, want, "a16 truthiness {name}");
+            assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a16 compiles {name}");
+        }
+        // JumpIfFalse / ternary paths.
+        COMPILES.store(0, Ordering::SeqCst);
+        let v = eval("function pa16b(x){ let s=0; for(let i=0;i<20000;i++){ if(x){}else{s++;} } return s; } pa16b(null);");
+        assert_eq!(v, 20000.0, "a16 else null"); assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
+        COMPILES.store(0, Ordering::SeqCst);
+        let v = eval("function pa16c(x){ let s=0; for(let i=0;i<20000;i++){ s+=x?1:2; } return s; } pa16c(false);");
+        assert_eq!(v, 40000.0, "a16 ternary false"); assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
+        // Entry flag layout: kind 2, truthy bit 47, index preserved.
+        let f = boa_engine::jit_internals::masked_entry_nan(5, false);
+        let t = boa_engine::jit_internals::masked_entry_nan(5, true);
+        assert_eq!(boa_engine::jit_internals::masked_kind(f), Some(2));
+        assert_eq!(f.to_bits() & boa_engine::jit_internals::ENTRY_TRUTHY_BIT, 0);
+        assert_ne!(t.to_bits() & boa_engine::jit_internals::ENTRY_TRUTHY_BIT, 0);
+        assert_eq!(t.to_bits() & 0x7fff_ffff_ffff, 5);
+    }
+
+    #[test]
+    fn a16_parent_probe() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        for (name, val) in [("null","null"),("false","false"),("empty","''"),("0n","0n"),("undef","undefined"),("true","true"),("str","'a'"),("obj","{}")] {
+            COMPILES.store(0, Ordering::SeqCst);
+            let v = eval(&format!("function pp16(x){{ let s=0; for(let i=0;i<20000;i++){{ if(x) s++; }} return s; }} pp16({val});"));
+            println!("probe {name} result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        }
+        COMPILES.store(0, Ordering::SeqCst);
+        let v = eval("function pp16b(x){ let s=0; for(let i=0;i<20000;i++){ if(x){}else{s++;} } return s; } pp16b(null);");
+        println!("probe else-null result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        COMPILES.store(0, Ordering::SeqCst);
+        let v = eval("function pp16c(x){ let s=0; for(let i=0;i<20000;i++){ s+=x?1:2; } return s; } pp16c(false);");
+        println!("probe ternary-false result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+    }
 }
