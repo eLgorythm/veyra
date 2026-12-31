@@ -699,4 +699,23 @@ mod tests {
         let v = eval("function pp16c(x){ let s=0; for(let i=0;i<20000;i++){ s+=x?1:2; } return s; } pp16c(false);");
         println!("probe ternary-false result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
     }
+    #[test]
+    fn jit19_parent_probe() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        for (name, src) in [
+            ("same-obj", "function q(a,b){let s=0;for(let i=0;i<20000;i++){if(a===b)s++;}return s;} let o={}; q(o,o);"),
+            ("distinct-obj", "function q(a,b){let s=0;for(let i=0;i<20000;i++){if(a===b)s++;}return s;} q({},{});"),
+            ("same-str", "function q(a,b){let s=0;for(let i=0;i<20000;i++){if(a===b)s++;}return s;} q('x','x');"),
+            ("diff-str", "function q(a,b){let s=0;for(let i=0;i<20000;i++){if(a===b)s++;}return s;} q('x','y');"),
+            ("same-bigint", "function q(a,b){let s=0;for(let i=0;i<20000;i++){if(a===b)s++;}return s;} q(10n,10n);"),
+            ("cold", "function q(a,b){let s=0;for(let i=0;i<10;i++){if(a===b)s++;}return s;} let o={}; q(o,o);"),
+            ("escape", "function q(a,b){let s=0;for(let i=0;i<20000;i++){if(a===b)s++;}return a===b?s:41;} let o={}; q(o,o);"),
+            ("noteq", "function q(a,b){let s=0;for(let i=0;i<20000;i++){if(a!==b)s++;}return s;} let o={}; q(o,o);"),
+        ] {
+            COMPILES.store(0, Ordering::SeqCst);
+            let v = eval(src);
+            println!("jit19 {name} result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
+        }
+    }
 }

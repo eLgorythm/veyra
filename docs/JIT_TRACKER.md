@@ -93,7 +93,9 @@ tidak disentuh tahap JIT mana pun.
 
 | 31 Des 2026 | Tambal A11–A15 | `21b2e2c` | (commit ini) | A15 missing-arg undefined kind-3, result 199990042 persis; A11 retry hook tiap 1000 hot + cache tier, compiles 0→1; A12 wiring `register_jit_hook` di `BoaRuntime::new` cfg `jit` (sebelumnya mati); A14 registry HashMap O(1); A13 roots 0 sesudah alloc run. Audit Machi JIT-16 conditional pass battery 17/17 veyra-js 758/0; parent lulus bersyarat suite serial 17/17 nol regresi. Sapuan A1–A15 tuntas. Progress tetap ±45% — performa belum tercapai. |
 
-| 31 Des 2026 | Tambal A16 truthiness | `20122f1` | (commit ini) | Entry falsy non-numeric (null/false/""/0n) ter-encode kind-2 dan dibaca native sebagai object=true: if(x) 20000 loop menghitung 19001, seharusnya 0. Fix: ENTRY_TRUTHY_BIT payload kind-2 dari ToBoolean, bool kind-4, null kind-3/1, compile JumpIfTrue/False baca flag; harness falsy 0 / truthy 20000 persis compiles=1, audit Machi JIT-18 conditional pass 18/18 js 758/0; parent lulus bersyarat suite serial 19/19. Fase 4 stop sampai A16 terverifikasi parent/Machi. Progress tetap ±45%. |
+| 31 Des 2026 | Tambal A16 truthiness | `20122f1` | `9624a6b` | Entry falsy non-numeric (null/false/""/0n) ter-encode kind-2 dan dibaca native sebagai object=true: if(x) 20000 loop menghitung 19001, seharusnya 0. Fix: ENTRY_TRUTHY_BIT payload kind-2 dari ToBoolean, bool kind-4, null kind-3/1, compile JumpIfTrue/False baca flag; harness falsy 0 / truthy 20000 persis compiles=1, suite serial 18/18. Audit Machi conditional pass battery 18/18 js 758/0; parent lulus bersyarat suite serial 19/19. Progress tetap ±45%. |
+
+| 31 Des 2026 | JIT19 StrictEq dua slot | `55294f3` | (commit ini) | Nilai sama di dua entry slot punya bits masked beda sehingga native `===` false: same-obj/str/bigint 999, seharusnya 20000. Fix: `canon()` entry root memakai index root pertama yang strict_equals; accumulator numerik tidak di-mask. Audit Machi conditional pass battery 20/20 js 758/0; parent lulus bersyarat suite serial 20/20 nol regresi. Progress tetap ±45%. |
 
 
 HEAD sebelum batch A11–A15: `main` `015f467` (M269), branch
