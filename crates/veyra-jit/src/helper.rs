@@ -34,3 +34,14 @@ mod tests {
         assert!(super::HELPER_CALLS.load(std::sync::atomic::Ordering::SeqCst) >= before + 2);
     }
 }
+
+pub static PROPERTY_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// JIT-23 property helper: numeric data-property read by IC name.
+/// Returns a plain f64 slot, or the fork deopt sentinel (kind-5 /
+/// masked) for getter/proxy/exotic/primitive/non-numeric, which
+/// native code turns into a deopt at the instruction pc.
+pub(crate) extern "C" fn jit_get_property(receiver_slot: f64, ic_index: i64) -> f64 {
+    PROPERTY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if ic_index < 0 { return boa_engine::jit_internals::PROPERTY_DEOPT; }
+    boa_engine::jit_internals::jit_get_property_by_name(receiver_slot, ic_index as usize)
+}

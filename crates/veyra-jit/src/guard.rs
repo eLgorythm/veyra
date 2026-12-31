@@ -41,6 +41,7 @@ pub fn validate_instruction_bounds(
             |JumpIfNotEqual{address,lhs,rhs} =>
                 ok(lhs) && ok(rhs) && pcs.contains(&(address.as_u32() as usize)),
             GetArgument{index,dst} => usize::from(*index) < MAX_ARGS && ok(dst),
+            GetPropertyByName{dst,value,..} => ok(dst) && ok(value),
             IncrementLoopIteration|Return|CheckReturn => true,
             _ => false,
         };
@@ -110,6 +111,9 @@ pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_ar
             }
             PushFromRegister{src} => { if out.stack.len() >= STACK_SLOTS { return false; } out.stack.push(st.may[reg(*src)]); (vec![], None) }
             PopIntoRegister{dst} => { let m = out.stack.pop().unwrap_or(true); (vec![], Some((reg(*dst), m))) }
+            // JIT-23: receiver may be masked (object root); result
+            // is numeric-or-deopt in native, so write is unmasked.
+            GetPropertyByName{dst,..} => (vec![], Some((reg(*dst), false))),
             SetAccumulator{src} => { out.acc = st.may[reg(*src)]; (vec![], None) }
             SetRegisterFromAccumulator{dst} => (vec![], Some((reg(*dst), st.acc))),
             _ => (vec![], None),

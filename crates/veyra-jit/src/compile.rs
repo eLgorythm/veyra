@@ -7,7 +7,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use std::collections::HashMap;
 use crate::gc::{jit_safepoint, SAFEPOINT_INTERVAL};
-use crate::helper::jit_alloc;
+use crate::helper::{jit_alloc, jit_get_property};
 use crate::guard::validate_instruction_bounds;
 use crate::{register_file_len, DEOPT_SLOT, MAX_ARGS, MAX_BYTECODE_BYTES, MAX_REGISTERS, SAFEPOINT_SLOT, STACK_SLOTS};
 
@@ -75,7 +75,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             |Jump{..}|JumpIfTrue{..}|JumpIfFalse{..}
             |JumpIfNotLessThan{..}|JumpIfNotLessThanOrEqual{..}
             |JumpIfNotGreaterThan{..}|JumpIfNotGreaterThanOrEqual{..}|JumpIfNotEqual{..}
-            |IncrementLoopIteration|Return|StoreEmptyObject{..}|StoreUndefined{..}|StoreNan{..}|StoreTrue{..}|StoreFalse{..}|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
+            |IncrementLoopIteration|Return|GetPropertyByName{..}|StoreEmptyObject{..}|StoreUndefined{..}|StoreNan{..}|StoreTrue{..}|StoreFalse{..}|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
             _ => return None,
         }
     }
@@ -89,6 +89,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     builder.symbol("veyra_jit_safepoint", jit_safepoint as *const u8);
     builder.symbol("veyra_jit_alloc", jit_alloc as *const u8);
+    builder.symbol("veyra_jit_get_property", jit_get_property as *const u8);
     let mut module = JITModule::new(builder);
     let mut sp_sig = module.make_signature();
     for _ in 0..4 { sp_sig.params.push(AbiParam::new(types::I64)); }
@@ -99,6 +100,11 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
     al_sig.params.push(AbiParam::new(types::I64));
     al_sig.returns.push(AbiParam::new(types::I64));
     let al_id = module.declare_function("veyra_jit_alloc", Linkage::Import, &al_sig).ok()?;
+    let mut gp_sig = module.make_signature();
+    gp_sig.params.push(AbiParam::new(types::F64));
+    gp_sig.params.push(AbiParam::new(types::I64));
+    gp_sig.returns.push(AbiParam::new(types::F64));
+    let gp_id = module.declare_function("veyra_jit_get_property", Linkage::Import, &gp_sig).ok()?;
     let mut ctx = module.make_context();
     ctx.func.signature.params.push(AbiParam::new(types::I64));
     ctx.func.signature.returns.push(AbiParam::new(types::I32));
@@ -111,6 +117,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
         let regs_ptr = b.block_params(entry)[0];
         let sp_ref = module.declare_func_in_func(sp_id, b.func);
         let al_ref = module.declare_func_in_func(al_id, b.func);
+        let gp_ref = module.declare_func_in_func(gp_id, b.func);
         // Spill-all: one stack slot per register, loaded from / stored to regs[].
         let total = register_file_len(register_count);
         // A5: one native-only budget slot past the register file.
@@ -341,6 +348,30 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                 }
                 SetAccumulator{src} => { let v=load(&mut b,&slots,reg(*src)); b.ins().stack_store(types::I64, v,slots[register_count],0); b.ins().jump(next,&[]); }
                 SetRegisterFromAccumulator{dst} => { let v=load(&mut b,&slots,register_count); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
+                GetPropertyByName{dst,value,ic_index} => {
+                    // JIT-23: helper reads numeric data property or
+                    // returns masked/kind-5 sentinel; anything masked
+                    // deopts at this pc (interpreter re-executes with
+                    // full [[Get]]; the helper ran no user code).
+                    let recv = load(&mut b,&slots,reg(*value));
+                    let ic = b.ins().iconst(types::I64, usize::from(*ic_index) as i64);
+                    let call = b.ins().call(gp_ref, &[recv, ic]);
+                    let v = b.inst_results(call)[0];
+                    let bits = b.ins().bitcast(types::I64, MachMemFlags::new(), v);
+                    let top = b.ins().ushr_imm(bits, 48);
+                    let ge = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, top, 0xFFF9);
+                    let le = b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, top, 0xFFFD);
+                    let bad_flag = b.ins().band(ge, le);
+                    let good = b.create_block(); let bad = b.create_block();
+                    b.ins().brif(bad_flag, bad, &[], good, &[]);
+                    b.switch_to_block(bad);
+                    let pcv = b.ins().f64const(*pc as f64);
+                    b.ins().stack_store(types::I64, pcv, slots[register_count+DEOPT_SLOT], 0);
+                    b.ins().jump(exit, &[]);
+                    b.switch_to_block(good);
+                    b.ins().stack_store(types::I64, v, slots[reg(*dst)], 0);
+                    b.ins().jump(next, &[]);
+                }
                 StoreEmptyObject{dst} => {
                     // JIT-21: no spill/reload around alloc. regs[] is
                     // never scanned by GC (masked payloads only; roots

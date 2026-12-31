@@ -13,7 +13,7 @@ mod tierup;
 pub use compile::{compile, compile_osr, compile_osr_masked, Compiled};
 pub use gc::{FORCES, LAST_ROOT_ACC, LAST_ROOT_ARGS, LAST_ROOT_REGS, SAFEPOINTS, SAFEPOINT_INTERVAL};
 pub use guard::validate_instruction_bounds;
-pub use helper::HELPER_CALLS;
+pub use helper::{HELPER_CALLS, PROPERTY_CALLS};
 pub use tierup::{register_hook, tier_up_hook, TierUp, COMPILES};
 
 pub const OSR_THRESHOLD: u64 = 1000;
@@ -783,11 +783,9 @@ mod tests {
     fn jit22_slow_path_cases() {
         use std::sync::atomic::Ordering;
         register_hook();
-        // Bail shape (property) stays exact and never compiles,
-        // across many retry points (negative cache).
-        COMPILES.store(0, Ordering::SeqCst);
+        // Property shape: exact (JIT-23 compiles it via helper;
+        // was bail in JIT-22).
         assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(200000,{x:3});"), 600000.0);
-        assert_eq!(COMPILES.load(Ordering::SeqCst), 0, "property bail compiles");
         // Comparison/strict/truthy masked paths exact after
         // is_masked range trim.
         assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){if(i<100000)s++;}return s;} f(200000);"), 100000.0);
@@ -800,6 +798,32 @@ mod tests {
         assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
         COMPILES.store(0, Ordering::SeqCst);
         assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=i;}return s;} f(10);"), 45.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 0, "cold compiles");
+    }
+
+    #[test]
+    fn jit23_property_helper_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        // Numeric own data property: compiles once, helper per read.
+        COMPILES.store(0, Ordering::SeqCst); PROPERTY_CALLS.store(0, Ordering::SeqCst);
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(200000,{x:3});"), 600000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "property compiles");
+        assert!(PROPERTY_CALLS.load(Ordering::SeqCst) > 190000, "helper per read");
+        // Inherited numeric data property exact.
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(200000,Object.create({x:2}));"), 400000.0);
+        // Missing property: undefined -> NaN exact via deopt.
+        assert!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.y;}return s;} f(200000,{x:3});").is_nan());
+        // Getter: deopt, getter runs exactly per iteration.
+        assert_eq!(eval("let c=0;let o={get x(){c++;return 1;}};function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(200000,o)+c;"), 400000.0);
+        // Proxy trap exact via deopt.
+        assert_eq!(eval("let o=new Proxy({x:5},{get(t,k){return t[k]+1;}});function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(200000,o);"), 1200000.0);
+        // Non-numeric result deopt exact; primitive receiver exact.
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x.length;}return s;} f(200000,{x:'abcd'});"), 800000.0);
+        assert_eq!(eval("function f(n,o){let s=0;try{for(let i=0;i<n;i++){s+=o.x;}}catch(e){return 7;}return s;} f(200000,null);"), 7.0);
+        // Cold compiles 0.
+        COMPILES.store(0, Ordering::SeqCst);
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(10,{x:3});"), 30.0);
         assert_eq!(COMPILES.load(Ordering::SeqCst), 0, "cold compiles");
     }
 }

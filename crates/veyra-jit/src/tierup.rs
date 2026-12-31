@@ -130,7 +130,12 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
     boa_engine::jit_internals::set_current_root_map(Some(boa_engine::jit_internals::RootMap {
         regs: mask_regs, args: mask_args, stack: mask_stack, acc: mask_acc,
     }));
+    // JIT-23: IC name table for the property helper, restored after
+    // (nested runs swap their own table in/out).
+    let names: Vec<_> = cb.jit_inline_caches().iter().map(|ic| ic.jit_name()).collect();
+    let prev_names = boa_engine::jit_internals::set_property_names(names);
     let out = tier.run_osr_outcome(regs);
+    boa_engine::jit_internals::set_property_names(prev_names);
     boa_engine::jit_internals::set_current_root_map(prev_root_map);
     out
 }
