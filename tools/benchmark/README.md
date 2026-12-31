@@ -23,3 +23,19 @@ power condition in `--note` (charger vs battery changes medians on
 laptops — measured 1.59x on function calls) and never mix series
 across conditions. Run alone — never beside a milestone builder;
 CPU contention corrupts medians.
+
+## One command for everything
+
+```sh
+python3 tools/benchmark/all.py --note "fedora charger balanced"
+python3 tools/benchmark/all.py --only suite,protocol
+python3 tools/benchmark/all.py --skip soak,standards
+python3 tools/benchmark/all.py --jit-binary PATH --interp-binary PATH
+```
+
+`all.py` orchestrates the existing harnesses sequentially (suite
+`run.py`, `protocol.py`, `react-bench.mjs`, `jit.py`, `soak.mjs`,
+`security.mjs`, `standards.py`), checks CPU cleanliness before each
+phase, reports blocked phases as skipped with a reason, and writes a
+combined JSON summary plus per-phase logs. See
+`docs/BENCHMARK_PLAN.md` for the 16-category map.
