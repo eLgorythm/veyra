@@ -419,6 +419,8 @@ pub fn sw_intercept_fetch(
         None
     }
 }
+#[cfg(feature = "jit")]
+pub fn register_jit_hook() { veyra_jit::register_hook(); }
 pub use inner_text::inner_text;
 pub use storage::{origin_of, StorageHook, StorageKind, StorageMaps, Store, MAX_STORAGE_BYTES_PER_ORIGIN};
 

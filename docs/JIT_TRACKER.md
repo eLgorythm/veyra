@@ -97,6 +97,7 @@ tidak disentuh tahap JIT mana pun.
 
 | 31 Des 2026 | JIT19 StrictEq dua slot | `55294f3` | (commit ini) | Nilai sama di dua entry slot punya bits masked beda sehingga native `===` false: same-obj/str/bigint 999, seharusnya 20000. Fix: `canon()` entry root memakai index root pertama yang strict_equals; accumulator numerik tidak di-mask. Audit Machi conditional pass battery 20/20 js 758/0; parent lulus bersyarat suite serial 20/20 nol regresi. Progress tetap ±45%. |
 | 31 Des 2026 | JIT17r optimasi hot loop (rebase ke basis A16+JIT19) | `55294f3` (tanpa ubah fork) | (commit ini) | Kandidat optimasi Guin diaudit Machi conditional pass battery 20/20 js 758/0 hot 3,74x; parent lulus bersyarat di basis fork `55294f3`/veyra-jit `981d277`: hot 2jt iterasi ~3,84x interpreter (median 3 sesi, preliminary bukan benchmark resmi), battery serial 21/0 nol regresi. Sisa jujur: alloc+helper masih 0,24-0,64x (bottleneck berikutnya), benchmark resmi ditahan El, Android W^X belum. Progress tetap ±45%. |
+| 31 Des 2026 | JIT20 rebase boa.rs (runtime split main M270 + wiring JIT) | `55294f3` (tanpa ubah fork) | (commit ini) | Sync `90d6cb9` menimpa lib.rs sehingga `register_jit_hook` hilang dan runtime/boa.rs ditahan; dipulihkan: register_jit_hook di lib.rs + hook di BoaRuntime::new (eval.rs), runtime.rs lama diganti modul runtime/. Parent lulus bersyarat: battery veyra-jit serial 21/0, veyra-js --features jit exit 0, SW new_service_worker utuh. Progress tetap ±45%. |
 
 
 HEAD sebelum batch A11–A15: `main` `015f467` (M269), branch
