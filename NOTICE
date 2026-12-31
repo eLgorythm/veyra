@@ -1,0 +1,15 @@
+Veyra — a lighter way to explore the web
+Copyright (C) 2026-2027 Elfan Dwi Saputra (0xFND Labs)
+
+Veyra is licensed under the GNU Affero General Public License,
+version 3 only (see LICENSE).
+
+Veyra depends on third-party open source components, including the Boa
+JavaScript engine (Unlicense OR MIT) and Cranelift (Apache-2.0 WITH
+LLVM-exception). Those components remain under their own licenses; see
+Cargo.lock for the full dependency list and each crate's manifest for
+its license.
+
+"Veyra" and "0xFND Labs" are names of the project and its author. The
+licenses above do not grant rights to use these names or logos to endorse
+or promote derivative works.

@@ -4,7 +4,7 @@
 
 ![Status](https://img.shields.io/badge/status-work%20in%20progress-orange)
 ![Rust](https://img.shields.io/badge/Rust-2021%20edition-dea584)
-![License](https://img.shields.io/badge/license-MIT-blue)
+![License](https://img.shields.io/badge/license-AGPL--3.0--only-blue)
 
 Veyra is an experimental, independent browser engine written in Rust. It is
 not a Chromium wrapper and does not embed Blink, WebKit, Gecko, Servo, CEF,
@@ -201,8 +201,8 @@ tests/
   smoke/
   test262/
   wpt/           WPT html5lib-tests (git submodule)
-Cargo.toml       Workspace manifest (edition 2021, MIT)
-LICENSE          MIT
+Cargo.toml       Workspace manifest (edition 2021, AGPL-3.0-only)
+LICENSE          AGPL-3.0-only
 ```
 
 ## Installation and Development
@@ -263,4 +263,6 @@ If Veyra is useful to you, you can support its development:
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE). Copyright (c) 2026 0xFND Labs.
+**GNU Affero General Public License, version 3 only (AGPL-3.0-only)** —
+see [`LICENSE`](LICENSE). Copyright (C) 2026–2027 Elfan Dwi Saputra
+(0xFND Labs).
