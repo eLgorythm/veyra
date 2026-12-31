@@ -182,8 +182,8 @@ fn print_help() {
     println!("                                  Fuzz random HTML + stub HTTP responses into the resource loader");
     println!("  veyra image-fuzz [--iterations N] [--seed S]");
     println!("                                  Fuzz random bytes into the image decoder");
-    println!("  veyra devtools [--port 9222]    Start the DevTools (CDP) server on 127.0.0.1 (loopback only, opt-in); one blank page; Ctrl-C or Browser.close stops it");
-    println!("  veyra bidi [--port 9223]        Start the WebDriver BiDi server on 127.0.0.1 (loopback only, opt-in); one blank page; Ctrl-C or browser.close stops it");
+    println!("  veyra devtools [--port 9222] [--profile-dir DIR]    Start the DevTools (CDP) server on 127.0.0.1 (loopback only, opt-in); one blank page; Ctrl-C or Browser.close stops it");
+    println!("  veyra bidi [--port 9223] [--profile-dir DIR]        Start the WebDriver BiDi server on 127.0.0.1 (loopback only, opt-in); one blank page; Ctrl-C or browser.close stops it");
     println!("  veyra both [--cdp-port 9222] [--bidi-port 9223]");
     println!("                                  Start ONE engine serving BOTH protocols on 127.0.0.1 (loopback only, opt-in); one blank page shared by both; Ctrl-C or Browser.close / browser.close stops the whole process");
 }
@@ -1244,9 +1244,17 @@ fn main() -> ExitCode {
                         };
                         i += 2;
                     }
+                    "--profile-dir" => {
+                        let Some(value) = args.get(i + 1) else {
+                            eprintln!("veyra devtools: --profile-dir needs a value");
+                            return ExitCode::FAILURE;
+                        };
+                        std::env::set_var("VEYRA_PROFILE_DIR", value);
+                        i += 2;
+                    }
                     other => {
                         eprintln!(
-                            "veyra devtools: unknown argument `{other}` (only --port is supported)"
+                            "veyra devtools: unknown argument `{other}` (only --port/--profile-dir are supported)"
                         );
                         return ExitCode::FAILURE;
                     }
@@ -1292,9 +1300,17 @@ fn main() -> ExitCode {
                         };
                         i += 2;
                     }
+                    "--profile-dir" => {
+                        let Some(value) = args.get(i + 1) else {
+                            eprintln!("veyra bidi: --profile-dir needs a value");
+                            return ExitCode::FAILURE;
+                        };
+                        std::env::set_var("VEYRA_PROFILE_DIR", value);
+                        i += 2;
+                    }
                     other => {
                         eprintln!(
-                            "veyra bidi: unknown argument `{other}` (only --port is supported)"
+                            "veyra bidi: unknown argument `{other}` (only --port/--profile-dir are supported)"
                         );
                         return ExitCode::FAILURE;
                     }
@@ -1355,9 +1371,17 @@ fn main() -> ExitCode {
                         };
                         i += 2;
                     }
+                    "--profile-dir" => {
+                        let Some(value) = args.get(i + 1) else {
+                            eprintln!("veyra both: --profile-dir needs a value");
+                            return ExitCode::FAILURE;
+                        };
+                        std::env::set_var("VEYRA_PROFILE_DIR", value);
+                        i += 2;
+                    }
                     other => {
                         eprintln!(
-                            "veyra both: unknown argument `{other}` (only --cdp-port and --bidi-port are supported)"
+                            "veyra both: unknown argument `{other}` (only --cdp-port/--bidi-port/--profile-dir are supported)"
                         );
                         return ExitCode::FAILURE;
                     }

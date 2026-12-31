@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M269 (2026-12-30).**
+> **Development status: work in progress, milestone M270 (2026-12-31).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -183,11 +183,11 @@ raw protocol checks, and the JS compatibility suite.
 
 | Milestone | Date | What landed |
 |---|---|---|
-| M264 | 2026-12-29 | Selector pseudo-classes: hover/focus/checked, :is/:where/:not/:has, Selectors 4 specificity |
 | M266 | 2026-12-30 | Anchor positioning Tier 1: anchor-name, anchor()/anchor-size(), position-area, implicit popover anchor |
 | M267 | 2026-12-30 | Checkbox activation: pre-activation flip, cancel revert, label forwarding, React toggle-all fixed |
 | M268 | 2026-12-30 | Small-fix batch + hash-filter: popstate, pointer capture, getHTML, cookieStore, CompressionStream |
 | M269 | 2026-12-30 | Invalidation tier 0: sheets/DOM dirty, persistent style engine, :has subtree hash, layout skip |
+| M270 | 2026-12-31 | Service worker disk tier 1: register/lifecycle/fetch/message, caches on disk, documents always revalidate |
 
 ## Project Structure
 

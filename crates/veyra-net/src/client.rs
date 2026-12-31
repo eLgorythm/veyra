@@ -2064,10 +2064,17 @@ mod net {
                 }
                 v
             };
+            // M270 freshness: a request `Cache-Control:
+            // no-cache` always revalidates (never a fresh
+            // hit), but the stored entry still answers 304s.
+            let request_no_cache = extra_headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("cache-control")
+                    && v.to_ascii_lowercase().contains("no-cache")
+            });
             // Fresh cache hit: no network at all. The cache is
             // the CONTEXT's cache (M42) — a body cached under
             // another context is never served here.
-            if use_cache {
+            if use_cache && !request_no_cache {
                 if let Some(cached) = self.with_cache(context, |c| c.get(&current.to_display(), &selecting_headers))
                 {
                     return Ok(HttpResponse {
