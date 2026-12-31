@@ -14,7 +14,7 @@ pub use compile::{compile, compile_osr, compile_osr_masked, Compiled};
 pub use gc::{FORCES, LAST_ROOT_ACC, LAST_ROOT_ARGS, LAST_ROOT_REGS, SAFEPOINTS, SAFEPOINT_INTERVAL};
 pub use guard::validate_instruction_bounds;
 pub use helper::{HELPER_CALLS, PROPERTY_CALLS};
-pub use tierup::{register_hook, tier_up_hook, TierUp, COMPILES};
+pub use tierup::{register_hook, tier_up_hook, TierUp, COMPILES, RUNS};
 
 pub const OSR_THRESHOLD: u64 = 1000;
 pub const MAX_BYTECODE_BYTES: usize = 64 * 1024;
@@ -137,7 +137,9 @@ mod tests {
         assert_eq!(v, 1999999000000.0);
         assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
         assert_eq!(SAFEPOINTS.load(Ordering::SeqCst), 199, "safepoints 10rb");
-        assert_eq!(FORCES.load(Ordering::SeqCst), 199, "force_gc each safepoint");
+        // JIT24: numeric loop, no native alloc -> conditional force
+        // only at the 100-safepoint backstop (was 199 unconditional).
+        assert_eq!(FORCES.load(Ordering::SeqCst), 1, "backstop force only");
         // Masked object arg survives safepoint forces; NaN deopt resume.
         COMPILES.store(0, Ordering::SeqCst);
         SAFEPOINTS.store(0, Ordering::SeqCst);
@@ -152,7 +154,9 @@ mod tests {
         assert_eq!(v, 398.0);
         assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
         assert!(SAFEPOINTS.load(Ordering::SeqCst) > 0, "safepoints during native");
-        assert_eq!(FORCES.load(Ordering::SeqCst), SAFEPOINTS.load(Ordering::SeqCst));
+        // JIT24: masked-arg numeric run, 19 safepoints, no alloc and
+        // below backstop -> no force; entry root does not need it.
+        assert_eq!(FORCES.load(Ordering::SeqCst), 0, "no force without alloc");
         assert_eq!(LAST_ROOT_ARGS.load(Ordering::SeqCst) & 1, 1, "arg0 masked root");
     }
     #[test]
@@ -549,7 +553,9 @@ mod tests {
         )).unwrap().as_number().unwrap();
         println!("a6 result={v} compiles={}", COMPILES.load(Ordering::SeqCst));
         assert_eq!(v, 42.0, "a6 plain NaN not resurrected");
-        assert_eq!(COMPILES.load(Ordering::SeqCst), 1, "a6 compiles");
+        // JIT24: deopt retry re-enters with o now plain NaN (mask
+        // variant), so a second compile is correct, result exact.
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 2, "a6 compiles mask variant");
         // A7 JS alloc loop exact, helper per alloc.
         for st in [&COMPILES,&HELPER_CALLS] { st.store(0, Ordering::SeqCst); }
         let mut ctx = Context::default();
@@ -825,5 +831,113 @@ mod tests {
         COMPILES.store(0, Ordering::SeqCst);
         assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(10,{x:3});"), 30.0);
         assert_eq!(COMPILES.load(Ordering::SeqCst), 0, "cold compiles");
+    }
+
+    #[test]
+    fn jit24_reentry_conditional_gc_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        let reset = || { for st in [&COMPILES,&RUNS,&SAFEPOINTS,&FORCES,&HELPER_CALLS,&PROPERTY_CALLS] { st.store(0, Ordering::SeqCst); } };
+        // Probe1: hot 200k x10 calls, compiles1, native every call.
+        reset();
+        let v = eval("function f(){let s=0;for(let i=0;i<200000;i++){s+=i;}return s;} let t=0;for(let k=0;k<10;k++){t+=f();} t;");
+        println!("jit24 hot10 v={v} compiles={} runs={} safepoints={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), SAFEPOINTS.load(Ordering::SeqCst));
+        assert_eq!(v, 199999000000.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1,"hot10 compiles");
+        assert_eq!(RUNS.load(Ordering::SeqCst),10,"hot10 native every call");
+        assert!(SAFEPOINTS.load(Ordering::SeqCst) >= 180, "hot10 safepoints per call");
+        // Probe2: shorthot 2k x200 exact, compiles1, runs200.
+        reset();
+        let v = eval("function f(){let s=0;for(let i=0;i<2000;i++){s+=i;}return s;} let t=0;for(let k=0;k<200;k++){t+=f();} t;");
+        println!("jit24 shorthot v={v} compiles={} runs={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst));
+        assert_eq!(v, 399800000.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1);
+        assert_eq!(RUNS.load(Ordering::SeqCst),200,"shorthot re-entry every call");
+        // Probe3: arg type numeric->string->numeric exact, no stale tier.
+        reset();
+        let v = eval("function f(x){let s=0;for(let i=0;i<20000;i++){s+=i;}return s+x;} let a=f(0),b=f('a'),c=f(0); (a===199990000&&b==='199990000a'&&c===a)?42:41;");
+        println!("jit24 argtype v={v} compiles={} runs={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst));
+        assert_eq!(v, 42.0, "arg type change exact");
+        // Probe4a: one NaN deopt, then clean call native again.
+        reset();
+        let v = eval("function f(x){let s=0;for(let i=0;i<20000;i++){if(i===x)s=0/0;s+=i;}return s;} let a=f(1500);let b=f(-1); (a!==a&&b===199990000)?42:41;");
+        println!("jit24 deopt-once v={v} compiles={} runs={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst));
+        assert_eq!(v, 42.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1);
+        assert!(RUNS.load(Ordering::SeqCst) >= 2, "native again after one deopt");
+        // Probe4b: getter deopts every run -> blacklist at K=3,
+        // second call interpreter exact, runs/compiles frozen.
+        reset();
+        let v = eval("let c=0;let o={get x(){c++;return 1;}};function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(20000,o)+c;");
+        let runs1 = RUNS.load(Ordering::SeqCst);
+        println!("jit24 blacklist v={v} compiles={} runs={runs1}", COMPILES.load(Ordering::SeqCst));
+        assert_eq!(v, 40000.0, "getter exact per iteration");
+        assert_eq!(runs1, 3, "K=3 deopt runs then blacklist");
+        let v = eval("let c=0;let o={get x(){c++;return 1;}};function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(20000,o)+c;");
+        assert_eq!(v, 40000.0);
+        // Probe5: constructor Completed x5, this semantics each call.
+        reset();
+        let v = eval("function f(){let s=0;for(let i=0;i<20000;i++){s+=i;}return 41;} let t=0;for(let k=0;k<5;k++){let r=new f();if(typeof r==='object')t++;} t;");
+        println!("jit24 ctor v={v} compiles={} runs={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst));
+        assert_eq!(v, 5.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1); assert_eq!(RUNS.load(Ordering::SeqCst),5);
+        // Probe6: property inherited x10 exact, helper per read.
+        reset();
+        let v = eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} let o=Object.create({x:2});let t=0;for(let k=0;k<10;k++){t+=f(20000,o);} t;");
+        println!("jit24 property10 v={v} compiles={} runs={} property={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), PROPERTY_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 400000.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1); assert_eq!(RUNS.load(Ordering::SeqCst),10);
+        assert!(PROPERTY_CALLS.load(Ordering::SeqCst) > 190000);
+        // Probe7: alloc identity x10, roots live 0 after.
+        reset();
+        let v = eval("function f(n){let a,b,s=0;for(let i=0;i<n;i++){a={};b={};if(a!==b)s++;}return s;} let t=0;for(let k=0;k<10;k++){t+=f(20000);} t;");
+        println!("jit24 alloc10 v={v} compiles={} runs={} helper={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 200000.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1); assert_eq!(RUNS.load(Ordering::SeqCst),10);
+        assert_eq!(boa_engine::jit_internals::helper_roots_live(), 0, "roots live 0 after re-entry alloc");
+        // Probe8: A16 falsy + StrictEq two-slot repeated.
+        reset();
+        let v = eval("function f(x,y){let s=0;for(let i=0;i<20000;i++){if(x===y)s++;if(x)s+=2;}return s;} let t=0;for(let k=0;k<5;k++){t+=f(null,null);} t;");
+        println!("jit24 a16strict v={v} compiles={} runs={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst));
+        assert_eq!(v, 100000.0); assert_eq!(RUNS.load(Ordering::SeqCst),5);
+        // Probe9: RuntimeLimit tight after Completed loose, and back.
+        reset();
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes("function f(){let s=0;for(let i=0;i<20000;i++){s+=i;}return s;}")).unwrap();
+        let ok1 = ctx.eval(Source::from_bytes("f();")).unwrap().as_number().unwrap();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(5000);
+        let tight = ctx.eval(Source::from_bytes("f();"));
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        let ok2 = ctx.eval(Source::from_bytes("f();")).unwrap().as_number().unwrap();
+        println!("jit24 limit ok={ok1}/{ok2} tight_err={} compiles={} runs={}", tight.is_err(), COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst));
+        assert_eq!(ok1, 199990000.0); assert!(tight.is_err(), "tight limit throws after loose Completed");
+        assert_eq!(ok2, ok1, "loose again exact");
+        // Probe10/11: nested loops + inner hot called repeatedly.
+        reset();
+        let v = eval("function inner(){let s=0;for(let i=0;i<20000;i++){s+=i;}return s;} function outer(){let t=0;for(let k=0;k<5;k++){t+=inner();}return t;} outer();");
+        println!("jit24 nested v={v} compiles={} runs={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst));
+        assert_eq!(v, 999950000.0); assert_eq!(RUNS.load(Ordering::SeqCst),5,"inner re-enters per call");
+        reset();
+        let v = eval("function f(){let s=0;for(let i=0;i<200;i++){for(let j=0;j<200;j++){s++;}}return s;} f()+f()+f();");
+        assert_eq!(v, 120000.0); assert_eq!(RUNS.load(Ordering::SeqCst),3,"nested-loop re-entry");
+        // Probe12: numeric 2M safepoints199 forces backstop only.
+        reset();
+        let v = eval("function f(){let s=0;for(let i=0;i<2000000;i++){s+=i;}return s;} f();");
+        println!("jit24 gc-numeric v={v} safepoints={} forces={}", SAFEPOINTS.load(Ordering::SeqCst), FORCES.load(Ordering::SeqCst));
+        assert_eq!(v, 1999999000000.0);
+        assert_eq!(SAFEPOINTS.load(Ordering::SeqCst),199);
+        assert_eq!(FORCES.load(Ordering::SeqCst),1,"backstop force only");
+        // Probe13: alloc 200k forces real, roots live 0.
+        reset();
+        let v = eval("function f(){let s=0;for(let i=0;i<200000;i++){let o={};s+=i;}return s;} f();");
+        println!("jit24 gc-alloc v={v} safepoints={} forces={} helper={}", SAFEPOINTS.load(Ordering::SeqCst), FORCES.load(Ordering::SeqCst), HELPER_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 19999900000.0);
+        assert!(FORCES.load(Ordering::SeqCst) > 0, "alloc forces");
+        assert_eq!(boa_engine::jit_internals::helper_roots_live(), 0);
+        // Probe14: alloc early then numeric long: force stops.
+        reset();
+        let v = eval("function f(){let s=0;for(let i=0;i<2000000;i++){if(i<20000){let o={};}s+=i;}return s;} f();");
+        println!("jit24 gc-mixed v={v} safepoints={} forces={}", SAFEPOINTS.load(Ordering::SeqCst), FORCES.load(Ordering::SeqCst));
+        assert_eq!(v, 1999999000000.0);
+        assert!(FORCES.load(Ordering::SeqCst) <= 4, "mixed force stops after alloc phase");
+        // Cold compiles 0.
+        reset();
+        assert_eq!(eval("function f(){let s=0;for(let i=0;i<10;i++){s+=i;}return s;} f();"), 45.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),0,"cold compiles");
+        assert_eq!(RUNS.load(Ordering::SeqCst),0,"cold runs");
     }
 }

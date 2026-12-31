@@ -68,6 +68,9 @@ impl TierUp {
 }
 
 pub static COMPILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// JIT24: native runs actually entered (cache hits included);
+/// re-entry proof is RUNS rising per call while COMPILES stays 1.
+pub static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// VM tier-up hook: compile OSR at entry_pc and run; None = interpreter.
 pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &mut [f64], budget: u64) -> boa_engine::jit_internals::TierUpOutcome {
     use boa_engine::jit_internals::TierUpOutcome;
@@ -131,9 +134,16 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
         regs: mask_regs, args: mask_args, stack: mask_stack, acc: mask_acc,
     }));
     // JIT-23: IC name table for the property helper, restored after
-    // (nested runs swap their own table in/out).
-    let names: Vec<_> = cb.jit_inline_caches().iter().map(|ic| ic.jit_name()).collect();
+    // (nested runs swap their own table in/out). JIT24 entry trim:
+    // clone names only when the bytecode actually reads a property
+    // by name; re-entry pays entry cost per call.
+    let has_property = boa_engine::jit_internals::InstructionIterator::new(cb.jit_bytecode())
+        .any(|(_, _, ins)| matches!(ins, boa_engine::jit_internals::Instruction::GetPropertyByName { .. }));
+    let names: Vec<_> = if has_property {
+        cb.jit_inline_caches().iter().map(|ic| ic.jit_name()).collect()
+    } else { Vec::new() };
     let prev_names = boa_engine::jit_internals::set_property_names(names);
+    RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let out = tier.run_osr_outcome(regs);
     boa_engine::jit_internals::set_property_names(prev_names);
     boa_engine::jit_internals::set_current_root_map(prev_root_map);

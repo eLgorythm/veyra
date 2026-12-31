@@ -8,9 +8,12 @@ pub const SAFEPOINT_INTERVAL: u64 = 10_000;
 /// `regs` (operand stack already lives in regs memory); argument
 /// slots cannot hold helper payloads (entry-written only), so live
 /// kind-1 payloads are exactly in regs[0..=rc] plus the operand
-/// stack regs[rc+1..rc+1+sp]. Prune dead helper roots first, then
-/// force GC: without prune every force marks all objects allocated
-/// so far in the run (JIT-21: alloc 1m was ~11x interpreter).
+/// stack regs[rc+1..rc+1+sp]. Prune dead helper roots first
+/// (without prune every force marks all objects allocated so far
+/// in the run; JIT-21: alloc 1m was ~11x interpreter), then
+/// JIT24 conditional force: only when native allocs since the
+/// last force / live-root pressure / 100-safepoint backstop say
+/// so. FORCES counts real forces only.
 /// Counters are statistics only: Relaxed, no SeqCst per safepoint.
 ///
 /// # Safety
@@ -43,7 +46,8 @@ pub(crate) extern "C" fn jit_safepoint(mask_regs: i64, mask_args: i64, regs: *co
     live.sort_unstable();
     live.dedup();
     boa_engine::jit_internals::prune_helper_roots(&live);
-    boa_engine::jit_internals::jit_force_gc();
-    FORCES.fetch_add(1, Ordering::Relaxed);
+    if boa_engine::jit_internals::jit_maybe_force_gc(live.len()) {
+        FORCES.fetch_add(1, Ordering::Relaxed);
+    }
     mask_regs
 }
