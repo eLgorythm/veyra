@@ -20,7 +20,7 @@ Before each phase the CPU is checked (load1 < 0.6, no cargo/rustc);
 a dirty phase waits, and a blocked phase is reported as skipped
 with its reason instead of crashing the whole run. Combined JSON
 summary + a compact table at the end."""
-import argparse, datetime, json, os, pathlib, subprocess, sys, time
+import argparse, datetime, json, os, pathlib, signal, subprocess, sys, time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HERE = ROOT / "tools/benchmark"
 PHASES = ["suite", "protocol", "react", "jit", "soak", "security", "standards"]
@@ -41,8 +41,28 @@ def wait_clean(max_wait=1800):
         time.sleep(30); waited += 30
 
 def run_cmd(cmd, timeout=3600):
-    r = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, timeout=timeout)
-    return r
+    """Run one phase in its own process group; ALWAYS kill the whole
+    group afterwards (SIGTERM, then SIGKILL) so no veyra/node child
+    survives a finished, failed, timed-out, or interrupted phase."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, cwd=ROOT, start_new_session=True)
+    try:
+        deadline = time.time() + timeout
+        while p.poll() is None:
+            if time.time() > deadline:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            time.sleep(0.2)
+    finally:
+        try: os.killpg(p.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError): pass
+        try: p.wait(timeout=5)
+        except subprocess.TimeoutExpired: pass
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError): pass
+        try: p.wait(timeout=5)
+        except subprocess.TimeoutExpired: pass
+    out, err = p.communicate()
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
 def phase_cmd(name, a, outdir):
     py = sys.executable
