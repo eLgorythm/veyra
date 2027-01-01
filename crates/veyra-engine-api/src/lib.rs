@@ -1794,6 +1794,9 @@ pub struct Engine {
     cache_disabled_tabs: HashSet<u64>,
     /// M218: tab ids with offline emulation on.
     offline_tabs: HashSet<u64>,
+    /// M271: tab ids with BiDi setBypassCSP on (per-tab,
+    /// dies with the tab; CSP only, other policy stays).
+    bypass_csp_tabs: HashSet<u64>,
     /// Returned by `layout()` when no document is loaded.
     fallback_tree: LayoutTree,
     /// `false` = scripts are parsed but never executed.
@@ -2243,6 +2246,7 @@ impl Engine {
             download_behaviors: HashMap::new(),
             cache_disabled_tabs: HashSet::new(),
             offline_tabs: HashSet::new(),
+            bypass_csp_tabs: HashSet::new(),
             fallback_tree: LayoutTree { root: None, viewport: LayoutSize::zero() },
             scripts_enabled: true,
             max_script_bytes: DEFAULT_MAX_SCRIPT_BYTES,
@@ -2386,6 +2390,7 @@ impl Engine {
         // M50: the tab's cache-disabled flag dies with it.
         self.cache_disabled_tabs.remove(&tab_id);
         self.offline_tabs.remove(&tab_id);
+        self.bypass_csp_tabs.remove(&tab_id);
         self.emulation.borrow_mut().prune_tab(tab_id);
     }
 
@@ -3538,6 +3543,11 @@ impl Engine {
         }
         let mut policy = header_policy.unwrap_or_default();
         merge_meta_policy(&doc_root, &mut policy);
+        // M271: BiDi setBypassCSP — drop CSP for this tab
+        // only (permissions/referrer/frame options stay).
+        if self.bypass_csp_tabs.contains(&tab_id) {
+            policy.csp.clear();
+        }
         let document_referrer =
             self.pending_document_referrer.take().unwrap_or_default();
         let mut tab = TabJs {
@@ -8432,6 +8442,18 @@ impl Engine {
     /// `network.setCacheBehavior` Gate 0 test asserts the flag
     /// flips; there was no read path before — this adds one,
     /// no behaviour change).
+    /// M271: BiDi browsingContext.setBypassCSP per tab.
+    pub fn set_bypass_csp_for_tab(&mut self, target_id: u64, bypass: bool) {
+        if bypass {
+            self.bypass_csp_tabs.insert(target_id);
+        } else {
+            self.bypass_csp_tabs.remove(&target_id);
+        }
+    }
+    pub fn is_bypass_csp_for_tab(&self, target_id: u64) -> bool {
+        self.bypass_csp_tabs.contains(&target_id)
+    }
+
     pub fn is_cache_disabled_for_tab(&self, target_id: u64) -> bool {
         self.cache_disabled_tabs.contains(&target_id)
     }
@@ -10251,6 +10273,18 @@ impl Engine {
         if self.active_tab_cache_disabled() {
             return;
         }
+        // M271: when a service worker controls this URL, do
+        // NOT preload — preload fetches bypass the SW fetch
+        // handler (the subresource must reach it first).
+        {
+            let ctx = self
+                .sw_store
+                .borrow()
+                .effective_context(&self.active_context_id());
+            if self.sw_store.borrow().controlling(&ctx, url).is_some() {
+                return;
+            }
+        }
         use veyra_net::{FetchRequest, RequestContext, RequestKind};
         // Any previous handle is dropped first — its `Drop` joins
         // the thread, so a stale preload can never overlap a new
@@ -10663,7 +10697,10 @@ impl Engine {
             {
                 return true;
             }
-            !policy.allows_url(csp_directive(r.kind), &document_url, &eff)
+            !self
+                .bypass_csp_tabs
+                .contains(&self.browser.active_tab().id)
+                && !policy.allows_url(csp_directive(r.kind), &document_url, &eff)
         };
         // SRI integrity metadata by resolved URL (first wins,
         // matching collect_resources dedup).
@@ -10708,12 +10745,95 @@ impl Engine {
                 r
             })
             .collect();
-        let allowed_results = {
+        // M271: SW subresource interception. Each allowed
+        // non-data GET first goes to a controlling service
+        // worker (destination image/script/style); only
+        // requests the SW does not respondWith reach the
+        // loader. Automation interception armed = SW skipped
+        // (same rule as document navigation, M270).
+        let sw_ctx = self
+            .sw_store
+            .borrow()
+            .effective_context(&self.active_context_id());
+        let mut sw_results: Vec<Option<Result<LoadedResource, ResourceError>>> =
+            Vec::with_capacity(allowed.len());
+        let mut net_allowed: Vec<ResourceRequest> = Vec::new();
+        for r in allowed.iter() {
+            let dest = match r.kind {
+                ResourceKind::Image => "image",
+                ResourceKind::Script => "script",
+                ResourceKind::Stylesheet => "style",
+            };
+            let hit = if intercepted || r.url.starts_with("data:") {
+                None
+            } else {
+                veyra_js::sw_intercept_subresource(
+                    &self.sw_store, &sw_ctx, &r.url, dest, &r.headers,
+                )
+            };
+            match hit {
+                Some(Ok(fr)) => {
+                    let mut content_type = fr
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                        .map(|(_, v)| {
+                            v.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+                        })
+                        .unwrap_or_default();
+                    // SW-synthesized responses may carry no
+                    // content-type; sniff image magic so the
+                    // decoder still gets a real format.
+                    if content_type.is_empty() && r.kind == ResourceKind::Image {
+                        content_type = if fr.body.starts_with(b"\x89PNG") {
+                            "image/png".into()
+                        } else if fr.body.starts_with(b"\xff\xd8") {
+                            "image/jpeg".into()
+                        } else if fr.body.starts_with(b"GIF8") {
+                            "image/gif".into()
+                        } else if fr.body.len() > 12
+                            && &fr.body[..4] == b"RIFF"
+                            && &fr.body[8..12] == b"WEBP"
+                        {
+                            "image/webp".into()
+                        } else {
+                            String::new()
+                        };
+                    }
+                    sw_results.push(Some(Ok(LoadedResource {
+                        url: r.url.clone(),
+                        kind: r.kind,
+                        bytes: fr.body.len(),
+                        status: fr.status,
+                        from_cache: false,
+                        body: fr.body,
+                        content_type,
+                        headers: fr.headers,
+                        redirects: Vec::new(),
+                        version: String::new(),
+                        final_url: fr.final_url.clone(),
+                        request_id: r.request_id.clone(),
+                    })));
+                }
+                Some(Err(e)) => {
+                    sw_results.push(Some(Err(ResourceError::new(
+                        &r.url,
+                        r.kind,
+                        format!("ServiceWorker: {e}"),
+                    ))));
+                }
+                None => {
+                    sw_results.push(None);
+                    net_allowed.push(r.clone());
+                }
+            }
+        }
+        let net_results = {
             let loader_rc = self.active_loader();
             let mut loader = loader_rc.borrow_mut();
             if intercepted {
                 loader.fetch_many_with_hook(
-                    &allowed,
+                    &net_allowed,
                     self.interception_hook.as_mut(),
                     cache_disabled,
                 )
@@ -10730,9 +10850,19 @@ impl Engine {
                 // with the flag clear it is literally the same
                 // call `fetch_many` makes, so default behaviour
                 // is unchanged.
-                loader.fetch_many_with_hook(&allowed, None, cache_disabled)
+                loader.fetch_many_with_hook(&net_allowed, None, cache_disabled)
             }
         };
+        let mut net_iter = net_results.into_iter();
+        let allowed_results: Vec<Result<LoadedResource, ResourceError>> = sw_results
+            .into_iter()
+            .map(|r| match r {
+                Some(r) => r,
+                None => net_iter
+                    .next()
+                    .expect("net results align with non-SW requests"),
+            })
+            .collect();
         let mut allowed_iter = allowed_results.into_iter();
         let mut csp_reports: Vec<(String, String)> = Vec::new();
         let results: Vec<Result<LoadedResource, ResourceError>> = reqs
@@ -12816,6 +12946,112 @@ impl Engine {
         None
     }
 
+    /// M271: BiDi browsingContext.print — one-page PDF
+    /// embedding the composited viewport raster as an RGB
+    /// image XObject (stored-deflate zlib, hand-rolled, no
+    /// new dependency). Page size/margins in cm (BiDi
+    /// units); the raster fits inside the margins.
+    /// `None` without the `skia` feature (never a fake PDF).
+    #[cfg(feature = "skia")]
+    pub fn print_pdf(
+        &mut self,
+        page_w_cm: f64,
+        page_h_cm: f64,
+        margin_cm: f64,
+        scale: f64,
+    ) -> Option<Vec<u8>> {
+        let vp = self.viewport();
+        let _ = self.layout(vp.width, vp.height);
+        let out = self.composite_now();
+        let pix = &out.pixmap;
+        if pix.width == 0 || pix.height == 0 {
+            return None;
+        }
+        // RGB rows, alpha composited over white.
+        let mut rgb = Vec::with_capacity((pix.width * pix.height * 3) as usize);
+        for px in pix.rgba.chunks_exact(4) {
+            let a = px[3] as u32;
+            for c in &px[..3] {
+                rgb.push(((*c as u32 * a + 255 * (255 - a)) / 255) as u8);
+            }
+        }
+        let stream = zlib_stored(&rgb);
+        let cm_pt = 72.0 / 2.54;
+        let page_w = page_w_cm * cm_pt;
+        let page_h = page_h_cm * cm_pt;
+        let margin = margin_cm * cm_pt;
+        let avail_w = (page_w - 2.0 * margin).max(1.0);
+        let avail_h = (page_h - 2.0 * margin).max(1.0);
+        let fit = (avail_w / pix.width as f64)
+            .min(avail_h / pix.height as f64)
+            * scale;
+        let img_w = pix.width as f64 * fit;
+        let img_h = pix.height as f64 * fit;
+        let x = margin + (avail_w - img_w) / 2.0;
+        let y = page_h - margin - img_h;
+        let content = format!(
+            "q {img_w:.2} 0 0 {img_h:.2} {x:.2} {y:.2} cm /Im0 Do Q\n"
+        );
+        let mut pdf: Vec<u8> = Vec::new();
+        let mut offsets: Vec<usize> = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut obj = |pdf: &mut Vec<u8>, body: &[u8]| {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", offsets.len()).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        };
+        obj(&mut pdf, b"<< /Type /Catalog /Pages 2 0 R >>");
+        obj(&mut pdf, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        obj(
+            &mut pdf,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.2} {page_h:.2}]                  /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>"
+            )
+            .as_bytes(),
+        );
+        let mut c = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        c.extend_from_slice(content.as_bytes());
+        c.extend_from_slice(b"endstream");
+        obj(&mut pdf, &c);
+        let mut im = format!(
+            "<< /Type /XObject /Subtype /Image /Width {} /Height {}              /ColorSpace /DeviceRGB /BitsPerComponent 8              /Filter /FlateDecode /Length {} >>\nstream\n",
+            pix.width,
+            pix.height,
+            stream.len()
+        )
+        .into_bytes();
+        im.extend_from_slice(&stream);
+        im.extend_from_slice(b"\nendstream");
+        obj(&mut pdf, &im);
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+        );
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len() + 1
+            )
+            .as_bytes(),
+        );
+        Some(pdf)
+    }
+
+    #[cfg(not(feature = "skia"))]
+    pub fn print_pdf(
+        &mut self,
+        _page_w_cm: f64,
+        _page_h_cm: f64,
+        _margin_cm: f64,
+        _scale: f64,
+    ) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Composite a frame and return PNG bytes of the `clip` region
     /// only (M26). The clip is intersected with the viewport
     /// BEFORE rasterizing: a clip entirely outside the viewport
@@ -13267,4 +13503,31 @@ fn sync_document_fragment(root: &NodeRef, url: &str) -> bool {
     } else {
         false
     }
+}
+
+
+/// M271: zlib stream of stored (uncompressed) deflate
+/// blocks + Adler-32 — enough for a valid FlateDecode PDF
+/// image stream without a compression dependency.
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut chunks = data.chunks(65535).peekable();
+    if data.is_empty() {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(chunk) = chunks.next() {
+        let last = chunks.peek().is_none();
+        out.push(if last { 1 } else { 0 });
+        let len = chunk.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in data {
+        a = (a + *byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
 }

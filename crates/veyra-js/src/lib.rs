@@ -411,11 +411,33 @@ pub fn sw_intercept_fetch(
 ) -> Option<Result<runtime::FetchResult, String>> {
     #[cfg(feature = "js")]
     {
-        service_worker::intercept_fetch(store, context, url, "GET", &[], None, mode, "")
+        service_worker::intercept_fetch(store, context, url, "GET", &[], None, mode, "", "")
     }
     #[cfg(not(feature = "js"))]
     {
         let _ = (store, context, url, mode);
+        None
+    }
+}
+/// M271: SW fetch interception for subresource loads
+/// (img/script/link/css). `destination` is the fetch
+/// destination ("image"/"script"/"style").
+pub fn sw_intercept_subresource(
+    store: &std::rc::Rc<std::cell::RefCell<SwStore>>,
+    context: &str,
+    url: &str,
+    destination: &str,
+    headers: &[(String, String)],
+) -> Option<Result<runtime::FetchResult, String>> {
+    #[cfg(feature = "js")]
+    {
+        service_worker::intercept_fetch(
+            store, context, url, "GET", headers, None, "no-cors", "", destination,
+        )
+    }
+    #[cfg(not(feature = "js"))]
+    {
+        let _ = (store, context, url, destination, headers);
         None
     }
 }

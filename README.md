@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M270 (2026-12-31).**
+> **Development status: work in progress, milestone M271 (2027-01-01).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -135,15 +135,15 @@ Compatibility numbers below are test results with provenance, not browser
 compatibility percentages. Test coverage, pass rates, spec compliance, and
 real-world site compatibility are different measurements.
 
-- Capability matrix: **143 milestones verified** (M269).
+- Capability matrix: **144 milestones verified** (M270).
 - JS compatibility suite: **149 + 149 + 6** checks green on CDP and BiDi
-  paths (M269).
-- Regression suite: **484/484** scripts (M269).
+  paths (M270).
+- Regression suite: **482/482** scripts (M270, non-external).
 - WPT html5lib tree-construction: **1344/1692 (79.4%)** at last measurement.
-- Unit/integration battery: **2190 / 2212 / 2190** (default / real-text /
-  no-default-features configurations, M268).
+- Unit/integration battery: **2193 / 2215 / 2193** (default / real-text /
+  no-default-features configurations, M270).
 
-Known major gaps: WebGL, WebAssembly, service workers, `document.write`,
+Known major gaps: WebGL, WebAssembly, `document.write`,
 GPU rendering, disk persistence, HTTP/3, brotli. See
 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for the full matrix.
 
@@ -183,11 +183,11 @@ raw protocol checks, and the JS compatibility suite.
 
 | Milestone | Date | What landed |
 |---|---|---|
-| M266 | 2026-12-30 | Anchor positioning Tier 1: anchor-name, anchor()/anchor-size(), position-area, implicit popover anchor |
 | M267 | 2026-12-30 | Checkbox activation: pre-activation flip, cancel revert, label forwarding, React toggle-all fixed |
 | M268 | 2026-12-30 | Small-fix batch + hash-filter: popstate, pointer capture, getHTML, cookieStore, CompressionStream |
 | M269 | 2026-12-30 | Invalidation tier 0: sheets/DOM dirty, persistent style engine, :has subtree hash, layout skip |
 | M270 | 2026-12-31 | Service worker disk tier 1: register/lifecycle/fetch/message, caches on disk, documents always revalidate |
+| M271 | 2027-01-01 | Automation: SW subresource interception (img/script/link), BiDi print (PDF) + setBypassCSP (64/69) |
 
 ## Project Structure
 

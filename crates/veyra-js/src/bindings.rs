@@ -11141,6 +11141,7 @@ fn fetch_binding(
                     body.as_deref(),
                     &mode,
                     &sw_client,
+                    "",
                 ) {
                     return match result {
                         Ok(fr) => {

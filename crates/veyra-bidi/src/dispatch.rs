@@ -176,6 +176,13 @@ pub async fn dispatch(
         "browsingContext.captureScreenshot" => {
             (browsing_context_capture_screenshot(state, params).await, Vec::new())
         }
+        // M271: print + setBypassCSP (62 -> 64/69 known).
+        "browsingContext.print" => {
+            (browsing_context_print(state, params).await, Vec::new())
+        }
+        "browsingContext.setBypassCSP" => {
+            (browsing_context_set_bypass_csp(state, params).await, Vec::new())
+        }
         "browsingContext.reload" => {
             browsing_context_reload(state, session, params).await
         }
@@ -3187,6 +3194,106 @@ async fn browsing_context_capture_screenshot(
             crate::protocol::error_code::NO_SUCH_BROWSING_CONTEXT,
             message,
         )),
+        None => Err(BidiError::new(
+            crate::protocol::error_code::UNKNOWN_ERROR,
+            "engine thread is gone",
+        )),
+    }
+}
+
+/// `browsingContext.print` (M271): one-page PDF of the
+/// composited viewport raster. Page/margin in cm, scale
+/// 0.1..=2 (spec range); orientation swaps page dims.
+/// Returns base64 PDF (`"data"`). Background/shrinkToFit
+/// accepted: the raster always includes background and
+/// always fits the page (recorded remainder: no text-layer
+/// PDF, no multi-page flow).
+async fn browsing_context_print(
+    state: &Arc<ServerState>,
+    params: &Value,
+) -> Result<Value, BidiError> {
+    let target_id = parse_context(params)?;
+    let num = |v: Option<&Value>, what: &str| -> Result<Option<f64>, BidiError> {
+        match v {
+            None => Ok(None),
+            Some(v) => v.as_f64().map(Some).ok_or_else(|| {
+                BidiError::invalid_argument(format!("print {what} must be a number"))
+            }),
+        }
+    };
+    let scale = num(params.get("scale"), "scale")?.unwrap_or(1.0);
+    if !(0.1..=2.0).contains(&scale) {
+        return Err(BidiError::invalid_argument(
+            "print scale must be between 0.1 and 2",
+        ));
+    }
+    let page = params.get("page");
+    let mut page_w = num(page.and_then(|p| p.get("width")), "page.width")?.unwrap_or(21.59);
+    let mut page_h = num(page.and_then(|p| p.get("height")), "page.height")?.unwrap_or(27.94);
+    if page_w <= 0.0 || page_h <= 0.0 {
+        return Err(BidiError::invalid_argument(
+            "print page width/height must be positive",
+        ));
+    }
+    match params.get("orientation").and_then(|o| o.as_str()) {
+        None | Some("portrait") => {}
+        Some("landscape") => std::mem::swap(&mut page_w, &mut page_h),
+        Some(other) => {
+            return Err(BidiError::invalid_argument(format!(
+                "print orientation must be portrait or landscape, got {other:?}"
+            )))
+        }
+    }
+    let margin = params.get("margin");
+    let m = |k: &str| num(margin.and_then(|p| p.get(k)), "margin");
+    let margins = [m("top")?, m("bottom")?, m("left")?, m("right")?];
+    if margins.iter().flatten().any(|v| *v < 0.0) {
+        return Err(BidiError::invalid_argument(
+            "print margins must not be negative",
+        ));
+    }
+    let margin_cm = margins.iter().flatten().copied().fold(1.0f64, f64::max);
+    match state
+        .actor
+        .print_pdf(target_id, page_w, page_h, margin_cm, scale)
+        .await
+    {
+        Some(Ok(Some(pdf))) => Ok(json!({ "data": encode_base64(&pdf) })),
+        Some(Ok(None)) => Err(BidiError::new(
+            crate::protocol::error_code::UNSUPPORTED_OPERATION,
+            "print rasterization is unavailable in this build",
+        )),
+        Some(Err(message)) => Err(BidiError::new(
+            crate::protocol::error_code::NO_SUCH_BROWSING_CONTEXT,
+            message,
+        )),
+        None => Err(BidiError::new(
+            crate::protocol::error_code::UNKNOWN_ERROR,
+            "engine thread is gone",
+        )),
+    }
+}
+
+/// `browsingContext.setBypassCSP` (M271): `{context, bypass}`
+/// — bypass is a bool or null (null = default/off). Per-tab;
+/// applies to the next document load and to subresource
+/// checks immediately; dies with the tab.
+async fn browsing_context_set_bypass_csp(
+    state: &Arc<ServerState>,
+    params: &Value,
+) -> Result<Value, BidiError> {
+    let target_id = parse_context(params)?;
+    let bypass = match params.get("bypass") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(BidiError::invalid_argument(
+                "setBypassCSP bypass must be a boolean or null",
+            ))
+        }
+    };
+    match state.actor.set_bypass_csp(target_id, bypass).await {
+        Some(()) => Ok(json!({})),
         None => Err(BidiError::new(
             crate::protocol::error_code::UNKNOWN_ERROR,
             "engine thread is gone",
@@ -8879,6 +8986,52 @@ mod tests {
         assert!(!data.is_empty());
         // PNG magic, base64: iVBORw0KGgo.
         assert!(data.starts_with("iVBORw0KGgo"));
+    }
+
+    #[tokio::test]
+    async fn print_and_bypass_csp_m271() {
+        let state = test_state();
+        let ctx1 = blank_ctx(&state).await;
+        let mut session = new_session(&state).await;
+        let (resp, _) = dispatch(
+            &state,
+            &mut session,
+            json!(2),
+            "browsingContext.print",
+            &json!({"context": ctx1.clone()}),
+        )
+        .await;
+        assert_eq!(resp["type"], "success", "{resp}");
+        let data = resp["result"]["data"].as_str().unwrap();
+        // %PDF- magic, base64: JVBERi0.
+        assert!(data.starts_with("JVBERi0"), "{data:.40}");
+        let (resp, _) = dispatch(
+            &state,
+            &mut session,
+            json!(3),
+            "browsingContext.print",
+            &json!({"context": ctx1.clone(), "scale": 5}),
+        )
+        .await;
+        assert_eq!(resp["error"], "invalid argument");
+        let (resp, _) = dispatch(
+            &state,
+            &mut session,
+            json!(4),
+            "browsingContext.setBypassCSP",
+            &json!({"context": ctx1.clone(), "bypass": true}),
+        )
+        .await;
+        assert_eq!(resp["type"], "success", "{resp}");
+        let (resp, _) = dispatch(
+            &state,
+            &mut session,
+            json!(5),
+            "browsingContext.setBypassCSP",
+            &json!({"context": ctx1.clone(), "bypass": "yes"}),
+        )
+        .await;
+        assert_eq!(resp["error"], "invalid argument");
     }
 
     #[tokio::test]
