@@ -57,8 +57,15 @@ pub fn compile(bytecode: &Bytecode, bytecode_len: usize, register_count: usize) 
 /// OSR compile: entry jumps to `entry_pc` block instead of first pc.
 /// Register layout total register_file_len(rc)=rc+100: regs, acc@rc,
 /// 64 stack, sp@rc+65, args@rc+66..rc+98, deopt@rc+98, safepoint@rc+99.
-pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>) -> Option<Compiled> { compile_osr_masked(bytecode, bytecode_len, register_count, entry_pc, 0, 0, u64::MAX) }
-pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>, mask_regs: u64, mask_args: u32, budget: u64) -> Option<Compiled> {
+pub fn compile_osr(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>) -> Option<Compiled> { compile_osr_masked(bytecode, bytecode_len, register_count, entry_pc, 0, 0) }
+/// JIT27b: budget is a runtime slot, not a codegen constant.
+/// The caller writes it as f64 into `regs[rc + SAFEPOINT_SLOT]`
+/// before the run (+inf = uncounted; finite values are exact up
+/// to 2^53, the fork's A5 accounting domain) and native exit
+/// writes the remaining budget back into the same slot. One
+/// compiled tier therefore serves every RuntimeLimit, so the
+/// tier cache key no longer carries budget.
+pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_count: usize, entry_pc: Option<usize>, mask_regs: u64, mask_args: u32) -> Option<Compiled> {
     if bytecode_len > MAX_BYTECODE_BYTES || register_count > MAX_REGISTERS { return None; }
     let instrs: Vec<(usize, Instruction)> = InstructionIterator::new(bytecode)
         .map(|(pc, _op, ins)| (pc, ins)).collect();
@@ -137,7 +144,10 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
         // Spill-all: one stack slot per register, loaded from / stored to regs[].
         let total = register_file_len(register_count);
         // A5: one native-only budget slot past the register file.
-        let slots: Vec<_> = (0..=total).map(|_| {
+        // slots[total] = runtime budget i64, slots[total + 1] =
+        // budget-was-+inf flag (exit writeback must stay +inf so
+        // the fork never derives consumed from a capped value).
+        let slots: Vec<_> = (0..=total + 1).map(|_| {
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 0))
         }).collect();
         // JIT22: entry loads only regs+acc+sp+args. Operand stack
@@ -149,12 +159,22 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             b.ins().stack_store(types::I64, v, slots[i], 0);
         }
         { let z=b.ins().iconst(types::I64, 0); b.ins().stack_store(types::I64, z, slots[register_count+SAFEPOINT_SLOT], 0); }
-        // A5 budget as i64 (JIT22: integer back-edge, no f64 ops).
-        // Budget > 2^53 caps at i64::MAX; exit writeback is then
-        // +inf, which the fork already treats as uncounted (same
-        // as the old f64 infinity budget).
-        { let bv = if budget <= (1u64 << 53) { budget as i64 } else { i64::MAX };
-          let v=b.ins().iconst(types::I64, bv); b.ins().stack_store(types::I64, v, slots[total], 0); }
+        // A5 budget as i64 (JIT22: integer back-edge, no f64 ops),
+        // loaded from the runtime slot regs[rc + SAFEPOINT_SLOT].
+        // +inf (uncounted, incl. fork budgets > 2^53) caps at
+        // i64::MAX; NaN/negative crafted slots saturate to <= 0
+        // and deopt at the first back-edge, never run unbounded.
+        { let bf = b.ins().load(types::F64, MachMemFlags::new(), regs_ptr, ((register_count + SAFEPOINT_SLOT) * 8) as i32);
+          let inf = b.ins().f64const(f64::INFINITY);
+          let is_inf = b.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, bf, inf);
+          let sat = b.ins().fcvt_to_sint_sat(types::I64, bf);
+          let max = b.ins().iconst(types::I64, i64::MAX);
+          let bv = b.ins().select(is_inf, max, sat);
+          b.ins().stack_store(types::I64, bv, slots[total], 0);
+          let one = b.ins().iconst(types::I64, 1);
+          let zero = b.ins().iconst(types::I64, 0);
+          let flag = b.ins().select(is_inf, one, zero);
+          b.ins().stack_store(types::I64, flag, slots[total + 1], 0); }
         // A4: deopt slot sentinel = plain NaN (no deopt). A deopt
         // stores its pc (0 included); exit status reads the sentinel,
         // never pc != 0, so deopt at pc 0 is not read as Completed.
@@ -548,7 +568,12 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
         // A5: budget remaining writeback (safepoint slot, exit only)
         // so the fork can advance frame loop count by consumed budget.
         { let bud=b.ins().stack_load(types::I64, types::I64, slots[total], 0);
-          let budf = if budget <= (1u64 << 53) { b.ins().fcvt_from_sint(types::F64, bud) } else { b.ins().f64const(f64::INFINITY) };
+          let finite = b.ins().fcvt_from_sint(types::F64, bud);
+          let flag = b.ins().stack_load(types::I64, types::I64, slots[total + 1], 0);
+          let zero = b.ins().iconst(types::I64, 0);
+          let was_inf = b.ins().icmp(IntCC::NotEqual, flag, zero);
+          let inf = b.ins().f64const(f64::INFINITY);
+          let budf = b.ins().select(was_inf, inf, finite);
           b.ins().store(MachMemFlags::new(), budf, regs_ptr, ((register_count+SAFEPOINT_SLOT)*8) as i32); }
         let dpc = b.ins().stack_load(types::I64, types::F64, slots[register_count+DEOPT_SLOT], 0);
         // A4: deopt iff slot is not the NaN sentinel (pc 0 counts).

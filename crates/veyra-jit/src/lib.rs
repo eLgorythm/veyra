@@ -15,7 +15,7 @@ pub use compile::{compile, compile_osr, compile_osr_masked, Compiled};
 pub use gc::{FORCES, LAST_ROOT_ACC, LAST_ROOT_ARGS, LAST_ROOT_REGS, SAFEPOINTS, SAFEPOINT_INTERVAL};
 pub use guard::validate_instruction_bounds;
 pub use helper::{DEFINE_PROPERTY_CALLS, HELPER_CALLS, PROPERTY_CALLS, SET_PROPERTY_CALLS};
-pub use tierup::{register_hook, tier_up_hook, TierUp, COMPILES, RUNS};
+pub use tierup::{register_hook, tier_up_hook, TierUp, COMPILES, NAME_TABLE_BUILDS, RUNS};
 
 pub const OSR_THRESHOLD: u64 = 1000;
 pub const MAX_BYTECODE_BYTES: usize = 64 * 1024;
@@ -1232,6 +1232,155 @@ mod tests {
         reset();
         assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};o.x=i;s+=o.x;}return s;} let t=0;for(let k=0;k<10;k++){t+=f(20000);}t;"), 1999900000.0);
         assert_eq!(COMPILES.load(Ordering::SeqCst),1); assert_eq!(RUNS.load(Ordering::SeqCst),10,"temp re-entry runs=10");
+    }
+
+    #[test]
+    fn jit27_scan_cache_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        let reset = || { for st in [&COMPILES,&RUNS,&SAFEPOINTS,&FORCES,&HELPER_CALLS,&PROPERTY_CALLS,&SET_PROPERTY_CALLS,&DEFINE_PROPERTY_CALLS] { st.store(0, Ordering::SeqCst); } };
+        let scans = || boa_engine::jit_internals::PROPERTY_SCANS.load(Ordering::SeqCst);
+        // Probe1: numeric re-entry x200, one scan for 200 runs.
+        reset(); let s0 = scans();
+        let v = eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=i;}return s;} let t=0;for(let k=0;k<200;k++){t+=f(2000);} t;");
+        println!("jit27 numeric v={v} compiles={} runs={} scans={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), scans()-s0);
+        assert_eq!(v, 399800000.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1);
+        assert_eq!(RUNS.load(Ordering::SeqCst),200); assert_eq!(scans()-s0,1,"numeric scan once");
+        // Probe2: property get re-entry, has_ic path, one scan.
+        reset(); let s0 = scans();
+        let v = eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} let o={x:2};let t=0;for(let k=0;k<200;k++){t+=f(2000,o);} t;");
+        assert_eq!(v, 800000.0); assert_eq!(RUNS.load(Ordering::SeqCst),200);
+        assert!(PROPERTY_CALLS.load(Ordering::SeqCst) > 390000);
+        assert_eq!(scans()-s0,1,"property scan once");
+        // Probe3: literal DefineOwn+get re-entry, both flags, one scan.
+        reset(); let s0 = scans();
+        let v = eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={x:i};s+=o.x;}return s;} let t=0;for(let k=0;k<200;k++){t+=f(2000);} t;");
+        assert_eq!(v, 399800000.0); assert_eq!(RUNS.load(Ordering::SeqCst),200);
+        assert!(DEFINE_PROPERTY_CALLS.load(Ordering::SeqCst) > 390000);
+        assert_eq!(scans()-s0,1,"literal scan once");
+        // Probe4: set-create re-entry, has_ic via set, one scan.
+        reset(); let s0 = scans();
+        let v = eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};o.x=i;s+=o.x;}return s;} let t=0;for(let k=0;k<200;k++){t+=f(2000);} t;");
+        assert_eq!(v, 399800000.0); assert_eq!(RUNS.load(Ordering::SeqCst),200);
+        assert!(SET_PROPERTY_CALLS.load(Ordering::SeqCst) > 390000);
+        assert_eq!(scans()-s0,1,"set-create scan once");
+        // Probe5: mask variant recompiles (bool arg vs numeric arg)
+        // but the code-block scan cache still hits: scans stay 1.
+        reset(); let s0 = scans();
+        let v = eval("function f(n,x){let s=0;for(let i=0;i<n;i++){s+=i;if(x)s+=1;}return s;} f(20000,true)+f(20000,1)+f(20000,true);");
+        println!("jit27 maskvariant v={v} compiles={} runs={} scans={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), scans()-s0);
+        assert_eq!(v, 600030000.0); assert_eq!(scans()-s0,1,"mask variant scan cached");
+        // Probe6: budget variant (tight limit throws, loose native
+        // again); JIT27b runtime budget slot: same tier, no
+        // recompile, scan cached.
+        reset(); let s0 = scans();
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes("function f(n){let s=0;for(let i=0;i<n;i++){let o={x:i};s+=o.x;}return s;}")).unwrap();
+        assert_eq!(ctx.eval(Source::from_bytes("f(20000);")).unwrap().as_number().unwrap(), 199990000.0);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(5000);
+        assert!(ctx.eval(Source::from_bytes("f(20000);")).is_err(), "tight limit throws");
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        assert_eq!(ctx.eval(Source::from_bytes("f(20000);")).unwrap().as_number().unwrap(), 199990000.0);
+        assert_eq!(scans()-s0,1,"budget variant scan cached");
+        assert_eq!(COMPILES.load(Ordering::SeqCst),1,"budget variant compiles=1 (JIT27b)");
+        // Probe7: getter deopt blacklist K=3, scan once, exact.
+        reset(); let s0 = scans();
+        let v = eval("let c=0;let o={get x(){c++;return 1;}};function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(20000,o)+c;");
+        assert_eq!(v, 40000.0); assert_eq!(RUNS.load(Ordering::SeqCst),3,"K=3 blacklist");
+        assert_eq!(scans()-s0,1,"getter scan once");
+        // Probe8: nested inner property re-entry, one scan for inner.
+        reset(); let s0 = scans();
+        let v = eval("function inner(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} function outer(o){let t=0;for(let k=0;k<5;k++){t+=inner(20000,o);}return t;} outer({x:3});");
+        assert_eq!(v, 300000.0); assert_eq!(RUNS.load(Ordering::SeqCst),5);
+        assert_eq!(scans()-s0,1,"nested scan once");
+        // Probe9: two distinct hot functions scan once each.
+        reset(); let s0 = scans();
+        let v = eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=i;}return s;} function g(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} let t=0;for(let k=0;k<10;k++){t+=f(20000)+g(20000,{x:1});} t;");
+        assert_eq!(v, 2000100000.0); assert_eq!(scans()-s0,2,"one scan per code block");
+        // Probe10: A16 falsy + StrictEq regression, cold scans 0.
+        reset();
+        assert_eq!(eval("function f(x,y){let s=0;for(let i=0;i<20000;i++){if(x===y)s++;if(x)s+=2;}return s;} let t=0;for(let k=0;k<5;k++){t+=f(null,null);} t;"), 100000.0);
+        reset(); let s0 = scans();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=i;}return s;} f(10);"), 45.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),0,"cold compiles");
+        assert_eq!(scans()-s0,0,"cold scans");
+        assert_eq!(boa_engine::jit_internals::helper_roots_live(), 0, "roots live 0");
+    }
+
+    #[test]
+    fn jit27b_retpc_rcnames_budget_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        let reset = || { for st in [&COMPILES,&RUNS,&SAFEPOINTS,&FORCES,&HELPER_CALLS,&PROPERTY_CALLS,&SET_PROPERTY_CALLS,&DEFINE_PROPERTY_CALLS] { st.store(0, Ordering::SeqCst); } };
+        let ret_scans = || boa_engine::jit_internals::RET_PC_SCANS.load(Ordering::SeqCst);
+        let builds = || NAME_TABLE_BUILDS.load(Ordering::SeqCst);
+        // Probe1: numeric Completed re-entry x200: ret_pc scanned
+        // once, name tables built once (compile), compiles=1.
+        reset(); let r0 = ret_scans(); let b0 = builds();
+        let v = eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=i;}return s;} let t=0;for(let k=0;k<200;k++){t+=f(2000);} t;");
+        println!("jit27b numeric v={v} compiles={} runs={} ret_scans={} builds={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), ret_scans()-r0, builds()-b0);
+        assert_eq!(v, 399800000.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1);
+        assert_eq!(RUNS.load(Ordering::SeqCst),200);
+        assert_eq!(ret_scans()-r0,1,"ret_pc scan once");
+        assert_eq!(builds()-b0,1,"name tables built once");
+        // Probe2: property+literal re-entry x200: Rc names reused,
+        // no per-run Vec clone (builds stay 1), exact counters.
+        reset(); let r0 = ret_scans(); let b0 = builds();
+        let v = eval("function f(n,o){let s=0;for(let i=0;i<n;i++){let t={x:i};s+=o.x+t.x;}return s;} let o={x:2};let t=0;for(let k=0;k<200;k++){t+=f(2000,o);} t;");
+        assert_eq!(v, 400600000.0); assert_eq!(RUNS.load(Ordering::SeqCst),200);
+        assert!(PROPERTY_CALLS.load(Ordering::SeqCst) > 390000);
+        assert!(DEFINE_PROPERTY_CALLS.load(Ordering::SeqCst) > 390000);
+        assert_eq!(ret_scans()-r0,1,"property ret_pc scan once");
+        assert_eq!(builds()-b0,1,"property name tables built once");
+        // Probe3: constructor Completed x10 (CheckReturn resume):
+        // this/return-object exact, ret_pc cached.
+        reset(); let r0 = ret_scans();
+        let v = eval("function C(n){let s=0;for(let i=0;i<n;i++){s+=i;}return {s:s};} let t=0;for(let k=0;k<10;k++){t+=new C(20000).s;} t;");
+        println!("jit27b ctor v={v} compiles={} runs={} ret_scans={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), ret_scans()-r0);
+        assert_eq!(v, 1999900000.0);
+        assert_eq!(ret_scans()-r0,1,"ctor ret_pc scan once");
+        // Probe4: budget runtime slot: loose -> tight throws ->
+        // loose again, compiles stays 1 across all budgets;
+        // repeated tight/loose cycles still 1.
+        reset();
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes("function f(n){let s=0;for(let i=0;i<n;i++){s+=i;}return s;}")).unwrap();
+        assert_eq!(ctx.eval(Source::from_bytes("f(20000);")).unwrap().as_number().unwrap(), 199990000.0);
+        for _ in 0..3 {
+            ctx.runtime_limits_mut().set_loop_iteration_limit(5000);
+            assert!(ctx.eval(Source::from_bytes("f(20000);")).is_err(), "tight budget throws");
+            ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+            assert_eq!(ctx.eval(Source::from_bytes("f(20000);")).unwrap().as_number().unwrap(), 199990000.0);
+        }
+        println!("jit27b budget compiles={} runs={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst));
+        assert_eq!(COMPILES.load(Ordering::SeqCst),1,"budget variant compiles=1");
+        // Probe5: budget exactness boundary: limit just above the
+        // loop completes native; just below throws (A5 deopt at
+        // the interpreter's throw point), same tier.
+        reset();
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes("function f(n){let s=0;for(let i=0;i<n;i++){s+=i;}return s;} f(20000);")).unwrap();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(21000);
+        assert_eq!(ctx.eval(Source::from_bytes("f(20000);")).unwrap().as_number().unwrap(), 199990000.0);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(15000);
+        assert!(ctx.eval(Source::from_bytes("f(20000);")).is_err(), "below-loop budget throws");
+        assert_eq!(COMPILES.load(Ordering::SeqCst),1,"boundary compiles=1");
+        // Probe6: mask variant still recompiles (guard shape is
+        // codegen), name tables built per tier, ret_pc once.
+        reset(); let r0 = ret_scans(); let b0 = builds();
+        let v = eval("function f(n,x){let s=0;for(let i=0;i<n;i++){s+=i;if(x)s+=1;}return s;} f(20000,true)+f(20000,1)+f(20000,true);");
+        assert_eq!(v, 600030000.0);
+        assert_eq!(ret_scans()-r0,1,"mask variant ret_pc cached");
+        assert!(builds()-b0 >= 1 && builds()-b0 <= 2, "mask variant builds per tier: {}", builds()-b0);
+        // Probe7: getter deopt + A16/StrictEq regression, cold 0.
+        reset();
+        assert_eq!(eval("let c=0;let o={get x(){c++;return 1;}};function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} f(20000,o)+c;"), 40000.0);
+        assert_eq!(eval("function f(x,y){let s=0;for(let i=0;i<20000;i++){if(x===y)s++;if(x)s+=2;}return s;} f(null,null)+f(false,false);"), 40000.0);
+        reset(); let r0 = ret_scans();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=i;}return s;} f(10);"), 45.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),0,"cold compiles");
+        assert_eq!(ret_scans()-r0,0,"cold ret_pc scans");
+        assert_eq!(boa_engine::jit_internals::helper_roots_live(), 0, "roots live 0");
     }
 
 }

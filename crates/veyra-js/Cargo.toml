@@ -49,9 +49,9 @@ veyra-resource = { path = "../veyra-resource" }
 # Spike measured +16.36 MB release and hit its stop
 # clause; subset en/id measured 54.2 MB; El chose all
 # locales 2026-12-27. See docs/M255_EVALUATION.md.
-boa_engine = { git = "https://github.com/eLgorythm/boa", rev = "558e299147bbc82a0ac8da4932ccd2b69f3d29d8", optional = true, features = ["intl_bundled"] }
+boa_engine = { git = "https://github.com/eLgorythm/boa", rev = "d2de97f026dd467052f3ababff1e55f1549e6470", optional = true, features = ["intl_bundled"] }
 veyra-jit = { path = "../veyra-jit", optional = true }
-boa_gc = { git = "https://github.com/eLgorythm/boa", rev = "558e299147bbc82a0ac8da4932ccd2b69f3d29d8", optional = true }
+boa_gc = { git = "https://github.com/eLgorythm/boa", rev = "d2de97f026dd467052f3ababff1e55f1549e6470", optional = true }
 # M177: TextEncoder/TextDecoder — WHATWG label table + legacy
 # decoders + incremental Decoder state. Only with `js` (the stub
 # build has no bindings).

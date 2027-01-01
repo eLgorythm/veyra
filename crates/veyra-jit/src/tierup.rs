@@ -1,20 +1,56 @@
 use crate::compile::{compile, compile_osr, compile_osr_masked, Compiled};
 use crate::guard::guard_check;
-use crate::{register_file_len, DEOPT_SLOT, MAX_ARGS, MAX_REGISTERS};
+use crate::{register_file_len, DEOPT_SLOT, MAX_ARGS, MAX_REGISTERS, SAFEPOINT_SLOT};
 
-pub struct TierUp { compiled: Compiled, register_count: usize }
+/// JIT27b: name tables built once at compile and shared by
+/// `Rc`; re-entry swaps the `Rc` into the fork helper tables
+/// (O(1)) instead of cloning `Vec<JsString>` per native run.
+pub struct TierUp {
+    compiled: Compiled,
+    register_count: usize,
+    names: std::rc::Rc<Vec<boa_engine::JsString>>,
+    const_names: std::rc::Rc<Vec<Option<boa_engine::JsString>>>,
+}
+/// Build the IC/constant name tables for a code block, each
+/// only when the (cached, JIT27a) scan flags say the bytecode
+/// uses it; empty tables otherwise.
+fn name_tables(cb: &boa_engine::jit_internals::CodeBlock)
+    -> (std::rc::Rc<Vec<boa_engine::JsString>>, std::rc::Rc<Vec<Option<boa_engine::JsString>>>)
+{
+    let (has_ic, has_define) = cb.jit_property_scan_flags();
+    NAME_TABLE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let names = if has_ic {
+        cb.jit_inline_caches().iter().map(|ic| ic.jit_name()).collect()
+    } else { Vec::new() };
+    let const_names = if has_define {
+        (0..cb.jit_constant_count()).map(|i| cb.jit_constant_string(i)).collect()
+    } else { Vec::new() };
+    (std::rc::Rc::new(names), std::rc::Rc::new(const_names))
+}
+/// JIT27b proof surface: name tables built (compile time only;
+/// re-entry runs must not move this).
+pub static NAME_TABLE_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Encode a fork budget into the runtime slot (JIT27b):
+/// +inf = uncounted (incl. > 2^53, where f64 stops being exact
+/// and the fork already treats the writeback as uncounted).
+fn budget_slot(budget: u64) -> f64 {
+    if budget <= (1u64 << 53) { budget as f64 } else { f64::INFINITY }
+}
 impl TierUp {
     pub fn compile(cb: &boa_engine::jit_internals::CodeBlock) -> Option<Self> {
         let rc = cb.jit_register_count() as usize;
         if rc > MAX_REGISTERS { return None; }
         let compiled = compile(cb.jit_bytecode(), cb.jit_bytecode_bytes().len(), rc)?;
-        Some(Self { compiled, register_count: rc })
+        let (names, const_names) = name_tables(cb);
+        Some(Self { compiled, register_count: rc, names, const_names })
     }
     pub fn compile_osr(cb: &boa_engine::jit_internals::CodeBlock, entry_pc: u32) -> Option<Self> {
         let rc = cb.jit_register_count() as usize;
         if rc > MAX_REGISTERS { return None; }
         let compiled = compile_osr(cb.jit_bytecode(), cb.jit_bytecode_bytes().len(), rc, Some(entry_pc as usize))?;
-        Some(Self { compiled, register_count: rc })
+        let (names, const_names) = name_tables(cb);
+        Some(Self { compiled, register_count: rc, names, const_names })
     }
     /// Guarded OSR compile: dataflow may-mask; Bail (None) if a masked
     /// (non-numeric NaN-slot) register/argument may be read.
@@ -23,18 +59,27 @@ impl TierUp {
         Self::compile_osr_guarded_acc(cb, entry_pc, mask_regs, mask_args, true)
     }
     pub(crate) fn compile_osr_guarded_acc(cb: &boa_engine::jit_internals::CodeBlock, entry_pc: u32, mask_regs: u64, mask_args: u32, acc_masked: bool) -> Option<Self> {
-        Self::compile_osr_guarded_budget(cb, entry_pc, mask_regs, mask_args, acc_masked, u64::MAX)
-    }
-    pub(crate) fn compile_osr_guarded_budget(cb: &boa_engine::jit_internals::CodeBlock, entry_pc: u32, mask_regs: u64, mask_args: u32, acc_masked: bool, budget: u64) -> Option<Self> {
         let rc = cb.jit_register_count() as usize;
         if rc > MAX_REGISTERS { return None; }
         if !guard_check(cb, entry_pc, mask_regs, mask_args, acc_masked, rc) { return None; }
-        let compiled = compile_osr_masked(cb.jit_bytecode(), cb.jit_bytecode_bytes().len(), rc, Some(entry_pc as usize), mask_regs, mask_args, budget)?;
-        Some(Self { compiled, register_count: rc })
+        // JIT27b: no budget parameter — budget is a runtime slot,
+        // so this tier serves every RuntimeLimit (cache key has
+        // no budget either).
+        let compiled = compile_osr_masked(cb.jit_bytecode(), cb.jit_bytecode_bytes().len(), rc, Some(entry_pc as usize), mask_regs, mask_args)?;
+        let (names, const_names) = name_tables(cb);
+        Some(Self { compiled, register_count: rc, names, const_names })
     }
     /// Run guarded OSR; writes regs back, returns outcome.
     pub fn run_osr_outcome(&self, regs_in: &mut [f64]) -> boa_engine::jit_internals::TierUpOutcome {
+        self.run_osr_outcome_budget(regs_in, u64::MAX)
+    }
+    /// Run with an explicit A5 budget in the runtime slot;
+    /// remaining budget is written back to the same slot.
+    pub fn run_osr_outcome_budget(&self, regs_in: &mut [f64], budget: u64) -> boa_engine::jit_internals::TierUpOutcome {
         use boa_engine::jit_internals::TierUpOutcome;
+        if let Some(slot) = regs_in.get_mut(self.register_count + SAFEPOINT_SLOT) {
+            *slot = budget_slot(budget);
+        }
         // JIT22: run in place when the caller already gave a full
         // register file (the VM hook always does); the vec copy
         // pair was per-run overhead on every tier-up.
@@ -46,6 +91,7 @@ impl TierUp {
         let mut regs = vec![0.0f64; register_file_len(self.register_count)];
         let n = regs_in.len().min(register_file_len(self.register_count));
         regs[..n].copy_from_slice(&regs_in[..n]);
+        regs[self.register_count + SAFEPOINT_SLOT] = budget_slot(budget);
         let status = unsafe { self.compiled.run(&mut regs) };
         regs_in[..n].copy_from_slice(&regs[..n]);
         if status == 0 { TierUpOutcome::Completed(regs[self.register_count]) }
@@ -56,12 +102,14 @@ impl TierUp {
         let mut regs = vec![0.0f64; register_file_len(self.register_count)];
         let n = regs_in.len().min(register_file_len(self.register_count));
         regs[..n].copy_from_slice(&regs_in[..n]);
+        regs[self.register_count + SAFEPOINT_SLOT] = f64::INFINITY;
         let rc = unsafe { self.compiled.run(&mut regs) };
         if rc == 0 { Some(regs[self.register_count]) } else { None }
     }
     /// Run from entry; returns (status, accumulator).
     pub fn run_entry(&self) -> (i32, f64) {
         let mut regs = vec![0.0f64; register_file_len(self.register_count)];
+        regs[self.register_count + SAFEPOINT_SLOT] = f64::INFINITY;
         let rc = unsafe { self.compiled.run(&mut regs) };
         (rc, regs[self.register_count])
     }
@@ -91,11 +139,12 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
     }
     let mask_acc = regs.get(rc).is_some_and(|v| boa_engine::jit_internals::masked_kind(*v).is_some());
     // A11 retry cache: repeat hook (e.g. deopt then re-entry) reuses
-    // the compiled tier instead of recompiling every time. Budget is
-    // part of the key: a tier baked with a larger budget must never
-    // serve a tighter limit (A5).
+    // the compiled tier instead of recompiling every time. JIT27b:
+    // budget is a runtime slot, not baked, so it is NOT part of
+    // the key — one tier serves tight and loose RuntimeLimits,
+    // each run deopting exactly at its own budget (A5).
     thread_local! {
-        static CACHE: std::cell::RefCell<std::collections::HashMap<(u64,u32,u64,u32,bool,u64), std::rc::Rc<TierUp>>> =
+        static CACHE: std::cell::RefCell<std::collections::HashMap<(u64,u32,u64,u32,bool), std::rc::Rc<TierUp>>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
         // JIT22 negative cache: a bail (subset/guard) is
         // deterministic for (codeblock, pc, masks) and independent
@@ -108,12 +157,12 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
     }
     let bail_key = (cb.jit_debug_id(), pc, mask_regs, mask_args, mask_acc);
     if BAILS.with(|b| b.borrow().contains(&bail_key)) { return TierUpOutcome::Bail; }
-    let key = (cb.jit_debug_id(), pc, mask_regs, mask_args, mask_acc, budget);
+    let key = bail_key;
     let tier = CACHE.with(|c| c.borrow().get(&key).cloned());
     let tier = match tier {
         Some(t) => t,
         None => {
-            let Some(t) = TierUp::compile_osr_guarded_budget(cb, pc, mask_regs, mask_args, mask_acc, budget) else {
+            let Some(t) = TierUp::compile_osr_guarded_acc(cb, pc, mask_regs, mask_args, mask_acc) else {
                 BAILS.with(|b| { b.borrow_mut().insert(bail_key); });
                 return TierUpOutcome::Bail;
             };
@@ -134,31 +183,14 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
         regs: mask_regs, args: mask_args, stack: mask_stack, acc: mask_acc,
     }));
     // JIT-23: IC name table for the property helper, restored after
-    // (nested runs swap their own table in/out). JIT24 entry trim:
-    // clone names only when the bytecode actually reads a property
-    // by name; re-entry pays entry cost per call.
-    // JIT-26: DefineOwn names come from the constants table, a
-    // different index space than IC names; clone each table only
-    // when the bytecode actually uses it (entry trim).
-    let (mut has_ic, mut has_define) = (false, false);
-    for (_, _, ins) in boa_engine::jit_internals::InstructionIterator::new(cb.jit_bytecode()) {
-        use boa_engine::jit_internals::Instruction::*;
-        match ins {
-            GetPropertyByName { .. } | SetPropertyByName { .. } => has_ic = true,
-            DefineOwnPropertyByName { .. } => has_define = true,
-            _ => {}
-        }
-    }
-    let names: Vec<_> = if has_ic {
-        cb.jit_inline_caches().iter().map(|ic| ic.jit_name()).collect()
-    } else { Vec::new() };
-    let const_names: Vec<_> = if has_define {
-        (0..cb.jit_constant_count()).map(|i| cb.jit_constant_string(i)).collect()
-    } else { Vec::new() };
-    let prev_names = boa_engine::jit_internals::set_property_names(names);
-    let prev_const_names = boa_engine::jit_internals::set_constant_names(const_names);
+    // (nested runs swap their own table in/out). JIT27b: tables
+    // live in the compiled TierUp as Rc (built once at compile,
+    // scan flags cached JIT27a); re-entry swaps Rc pointers O(1)
+    // instead of cloning Vec<JsString> per run.
+    let prev_names = boa_engine::jit_internals::set_property_names(tier.names.clone());
+    let prev_const_names = boa_engine::jit_internals::set_constant_names(tier.const_names.clone());
     RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let out = tier.run_osr_outcome(regs);
+    let out = tier.run_osr_outcome_budget(regs, budget);
     boa_engine::jit_internals::set_constant_names(prev_const_names);
     boa_engine::jit_internals::set_property_names(prev_names);
     boa_engine::jit_internals::set_current_root_map(prev_root_map);
