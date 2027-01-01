@@ -1013,6 +1013,21 @@ pub enum EngineCommand {
         target_id: u64,
         reply: oneshot::Sender<bool>,
     },
+    /// M271: BiDi browsingContext.setBypassCSP.
+    SetBypassCsp {
+        target_id: u64,
+        bypass: bool,
+        reply: oneshot::Sender<()>,
+    },
+    /// M271: BiDi browsingContext.print (one-page PDF).
+    PrintPdf {
+        target_id: u64,
+        page_w_cm: f64,
+        page_h_cm: f64,
+        margin_cm: f64,
+        scale: f64,
+        reply: oneshot::Sender<Result<Option<Vec<u8>>, String>>,
+    },
     /// M218: CDP Network.emulateNetworkConditions offline.
     SetOffline {
         target_id: u64,
@@ -2691,6 +2706,34 @@ impl EngineActor {
         self.call(|reply| EngineCommand::SetCacheDisabled {
             target_id,
             disabled,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn set_bypass_csp(&self, target_id: u64, bypass: bool) -> Option<()> {
+        self.call(|reply| EngineCommand::SetBypassCsp {
+            target_id,
+            bypass,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn print_pdf(
+        &self,
+        target_id: u64,
+        page_w_cm: f64,
+        page_h_cm: f64,
+        margin_cm: f64,
+        scale: f64,
+    ) -> Option<Result<Option<Vec<u8>>, String>> {
+        self.call(|reply| EngineCommand::PrintPdf {
+            target_id,
+            page_w_cm,
+            page_h_cm,
+            margin_cm,
+            scale,
             reply,
         })
         .await
@@ -4579,6 +4622,29 @@ fn engine_thread_main(
                 // M62: read-only — the BiDi cache test asserts
                 // the flag flips through the actor.
                 let _ = reply.send(engine.is_cache_disabled_for_tab(target_id));
+            }
+            EngineCommand::SetBypassCsp {
+                target_id,
+                bypass,
+                reply,
+            } => {
+                engine.set_bypass_csp_for_tab(target_id, bypass);
+                let _ = reply.send(());
+            }
+            EngineCommand::PrintPdf {
+                target_id,
+                page_w_cm,
+                page_h_cm,
+                margin_cm,
+                scale,
+                reply,
+            } => {
+                let out = if engine.browser_mut().switch_to_tab(target_id) {
+                    Ok(engine.print_pdf(page_w_cm, page_h_cm, margin_cm, scale))
+                } else {
+                    Err(format!("no such target: {target_id}"))
+                };
+                let _ = reply.send(out);
             }
             EngineCommand::SetOffline { target_id, offline, reply } => {
                 engine.set_offline_for_tab(target_id, offline);

@@ -1860,7 +1860,8 @@ sendiri.
 - M267 Checkbox activation (pre-flip, cancel revert, label forwarding) — DONE, parent-verified.
 - M268 Small-fix batch + React hash-filter — DONE, parent-verified.
 - M269 Invalidation tier 0 (sheets/DOM dirty, persistent engine, :has subtree hash, layout skip) — DONE, parent-verified.
-- M270 Service worker disk tier 1 (register/lifecycle/fetch/message, caches on disk, always-fresh documents) — built, parent verification pending.
+- M270 Service worker disk tier 1 (register/lifecycle/fetch/message, caches on disk, always-fresh documents) — DONE, parent-verified.
+- M271 Automation (SW subresource interception, BiDi print + setBypassCSP 64/69) — built, parent verification pending.
 
 ## Current status (M269, 2026-12-30)
 

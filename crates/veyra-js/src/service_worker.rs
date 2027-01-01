@@ -6,9 +6,9 @@
 //!
 //! Honest absent: push, sync, periodicSync, navigation
 //! preload, module workers (`type:"module"` rejects),
-//! router. Fetch interception covers page `fetch()` and
-//! document navigation; subresource loads still go straight
-//! to the network (recorded remainder).
+//! router. Fetch interception covers page `fetch()`,
+//! document navigation, and subresource loads (M271:
+//! img/script/link/css via the engine resource loader).
 //!
 //! Freshness (El 2026-12-30, every website always fresh):
 //! the SW script update check always revalidates
@@ -212,6 +212,7 @@ pub(crate) fn intercept_fetch(
     body: Option<&[u8]>,
     mode: &str,
     client_id: &str,
+    destination: &str,
 ) -> Option<Result<FetchResult, String>> {
     let scope = match store.borrow().controlling(context, url) {
         Some(r) => r.scope.clone(),
@@ -222,6 +223,7 @@ pub(crate) fn intercept_fetch(
     let headers_owned = headers.to_vec();
     let body_owned = body.map(|b| b.to_vec());
     let mode_owned = mode.to_string();
+    let destination_owned = destination.to_string();
     let client_owned = client_id.to_string();
     let inner = dispatch_sw_event(
         store,
@@ -248,7 +250,7 @@ pub(crate) fn intercept_fetch(
                 destination: if mode_owned == "navigate" {
                     "document".into()
                 } else {
-                    String::new()
+                    destination_owned.clone()
                 },
                 duplex: None,
                 signal_state: None,
