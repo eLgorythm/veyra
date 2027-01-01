@@ -14,7 +14,7 @@ mod tierup;
 pub use compile::{compile, compile_osr, compile_osr_masked, Compiled};
 pub use gc::{FORCES, LAST_ROOT_ACC, LAST_ROOT_ARGS, LAST_ROOT_REGS, SAFEPOINTS, SAFEPOINT_INTERVAL};
 pub use guard::validate_instruction_bounds;
-pub use helper::{HELPER_CALLS, PROPERTY_CALLS, SET_PROPERTY_CALLS};
+pub use helper::{DEFINE_PROPERTY_CALLS, HELPER_CALLS, PROPERTY_CALLS, SET_PROPERTY_CALLS};
 pub use tierup::{register_hook, tier_up_hook, TierUp, COMPILES, RUNS};
 
 pub const OSR_THRESHOLD: u64 = 1000;
@@ -1071,6 +1071,167 @@ mod tests {
         reset();
         assert_eq!(eval("function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(10,{x:0});"), 9.0);
         assert_eq!(COMPILES.load(Ordering::SeqCst),0,"cold compiles");
+    }
+
+    #[test]
+    fn jit26_set_create_defineown_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        let reset = || { for st in [&COMPILES,&RUNS,&SAFEPOINTS,&FORCES,&HELPER_CALLS,&PROPERTY_CALLS,&SET_PROPERTY_CALLS,&DEFINE_PROPERTY_CALLS] { st.store(0, Ordering::SeqCst); } };
+        // Probe1: temp set-create+get native (was blacklist runs=3).
+        reset();
+        let v = eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};o.x=i;s+=o.x;}return s;} f(200000);");
+        println!("jit26 temp-setcreate v={v} compiles={} runs={} set={} get={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), SET_PROPERTY_CALLS.load(Ordering::SeqCst), PROPERTY_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 19999900000.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1); assert_eq!(RUNS.load(Ordering::SeqCst),1);
+        assert!(SET_PROPERTY_CALLS.load(Ordering::SeqCst) > 190000 && PROPERTY_CALLS.load(Ordering::SeqCst) > 190000);
+        // Probe2: set-create x4 per-property counter.
+        reset();
+        let v = eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};o.a=i;o.b=i+1;o.c=i+2;o.d=i+3;s+=o.a+o.d;}return s;} f(200000);");
+        assert_eq!(v, 40000400000.0); assert_eq!(RUNS.load(Ordering::SeqCst),1);
+        assert!(SET_PROPERTY_CALLS.load(Ordering::SeqCst) > 760000, "create x4 counter");
+        // Probe3: create then set again same site.
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};o.x=i;o.x=i+1;s+=o.x;}return s;} f(200000);"), 20000100000.0);
+        assert_eq!(RUNS.load(Ordering::SeqCst),1);
+        // Probe4: fresh arg receiver x10, create each call, runs=10.
+        reset();
+        let v = eval("function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} let t=0;for(let k=0;k<10;k++){t+=f(20000,{});} t;");
+        assert_eq!(v, 199990.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1); assert_eq!(RUNS.load(Ordering::SeqCst),10);
+        // Probe5: proto data writable shadowing native, proto intact.
+        reset();
+        let v = eval("let p={x:1};function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} let o=Object.create(p); f(200000,o)+p.x+(o.hasOwnProperty('x')?0:100);");
+        assert_eq!(v, 200000.0); assert_eq!(RUNS.load(Ordering::SeqCst),1, "shadowing create native, no deopt");
+        // Probe6: proto null + deep chain 50 create native.
+        reset();
+        assert_eq!(eval("function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(200000,Object.create(null));"), 199999.0);
+        assert_eq!(RUNS.load(Ordering::SeqCst),1);
+        reset();
+        assert_eq!(eval("let p={};for(let k=0;k<50;k++){p=Object.create(p);}function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(200000,Object.create(p));"), 199999.0);
+        assert_eq!(RUNS.load(Ordering::SeqCst),1, "deep chain create native");
+        // Probe7: attrs w/e/c + key order append + delete/recreate.
+        reset();
+        assert_eq!(eval("function f(n){let o;for(let i=0;i<n;i++){o={};o.b=i;o.a=i+1;}return o;} let r=f(200000);let d=Object.getOwnPropertyDescriptor(r,'b');(d.writable&&d.enumerable&&d.configurable&&Object.keys(r).join('')==='ba'&&r.b===199999&&r.a===200000)?42:41;"), 42.0);
+        assert_eq!(eval("function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} let o={};f(20000,o);delete o.x;let a=o.hasOwnProperty('x')?100:0; a+f(20000,o);"), 19999.0);
+        // Probe8: literal1/2/4 DefineOwn native, define counter.
+        reset();
+        let v = eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={x:i};s+=o.x;}return s;} f(200000);");
+        println!("jit26 literal1 v={v} compiles={} runs={} define={} get={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), DEFINE_PROPERTY_CALLS.load(Ordering::SeqCst), PROPERTY_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 19999900000.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1); assert_eq!(RUNS.load(Ordering::SeqCst),1);
+        assert!(DEFINE_PROPERTY_CALLS.load(Ordering::SeqCst) > 190000 && PROPERTY_CALLS.load(Ordering::SeqCst) > 190000);
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={a:i,b:i+1};s+=o.a+o.b;}return s;} f(200000);"), 40000000000.0);
+        assert!(DEFINE_PROPERTY_CALLS.load(Ordering::SeqCst) > 380000, "define x2 counter");
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={a:i,b:i+1,c:i+2,d:i+3};s+=o.a+o.d;}return s;} f(200000);"), 40000400000.0);
+        assert!(DEFINE_PROPERTY_CALLS.load(Ordering::SeqCst) > 760000, "define x4 counter");
+        // Probe9: duplicate literal overwrite native.
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={x:i,x:i+1};s+=o.x;}return s;} f(200000);"), 20000100000.0);
+        assert_eq!(RUNS.load(Ordering::SeqCst),1);
+        assert!(DEFINE_PROPERTY_CALLS.load(Ordering::SeqCst) > 380000, "duplicate define counter");
+        // Probe10: literal local outside loop + set-own loop compiles.
+        reset();
+        assert_eq!(eval("function f(n){let o={x:0};for(let i=0;i<n;i++){o.x=i;}return o.x;} f(200000);"), 199999.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),1); assert_eq!(RUNS.load(Ordering::SeqCst),1);
+        // Probe11: literal value kinds identity exact (escape-last
+        // check outside f; define counter proves native define with
+        // non-numeric values, no get-deopt masking it), roots live 0.
+        for src in [
+            "function f(n,v){let o;for(let i=0;i<n;i++){o={x:v};}return o;} let r=f(200000,'s');r.x==='s'?42:41;",
+            "function f(n,v){let o;for(let i=0;i<n;i++){o={x:v};}return o;} let r=f(200000,null);r.x===null?42:41;",
+            "function f(n,v){let o;for(let i=0;i<n;i++){o={x:v};}return o;} let r=f(200000,true);r.x===true?42:41;",
+            "let v={};function f(n,v){let o;for(let i=0;i<n;i++){o={x:v};}return o;} let r=f(200000,v);r.x===v?42:41;",
+        ] {
+            reset();
+            assert_eq!(eval(src), 42.0);
+            assert_eq!(RUNS.load(Ordering::SeqCst),1);
+            assert!(DEFINE_PROPERTY_CALLS.load(Ordering::SeqCst) > 190000, "define native non-numeric value");
+        }
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={x:0/0};if(o.x!==o.x)s++;}return s;} f(20000);"), 20000.0);
+        assert_eq!(eval("function f(n){let o;for(let i=0;i<n;i++){o={x:-0};}return 1/o.x;} f(20000);"), f64::NEG_INFINITY);
+        reset();
+        assert_eq!(eval("function f(n){let o;for(let i=0;i<n;i++){o={x:{}};}return o;} let r=f(200000);r.x===r.x?42:41;"), 42.0);
+        assert!(DEFINE_PROPERTY_CALLS.load(Ordering::SeqCst) > 190000);
+        assert_eq!(boa_engine::jit_internals::helper_roots_live(), 0, "roots live 0 literal alloc value");
+        // Probe12: proto setter deopt exact, blacklist K=3.
+        reset();
+        let v = eval("let c=0;let p={set x(v){c++;this._x=v;}};let o=Object.create(p);function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o._x;} f(20000,o)+c+(o.hasOwnProperty('x')?100:0);");
+        println!("jit26 proto-setter v={v} compiles={} runs={} set={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), SET_PROPERTY_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 39999.0); assert_eq!(RUNS.load(Ordering::SeqCst),3, "setter deopt blacklist K=3");
+        // Probe13: proto accessor no setter; proto non-writable sloppy/strict.
+        assert_eq!(eval("let p={get x(){return 7;}};let o=Object.create(p);function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(20000,o)+(o.hasOwnProperty('x')?100:0);"), 7.0);
+        assert_eq!(eval("let p={};Object.defineProperty(p,'x',{value:7,writable:false});let o=Object.create(p);function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(20000,o)+(o.hasOwnProperty('x')?100:0);"), 7.0);
+        assert_eq!(eval("'use strict';let p={};Object.defineProperty(p,'x',{value:7,writable:false});let o=Object.create(p);function f(n,o){try{for(let i=0;i<n;i++){o.x=i;}}catch(e){return 42;}return 41;} f(20000,o);"), 42.0);
+        // Probe14: non-extensible/frozen/sealed create sloppy/strict.
+        assert_eq!(eval("let o=Object.preventExtensions({});function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.hasOwnProperty('x')?100:42;} f(20000,o);"), 42.0);
+        assert_eq!(eval("'use strict';let o=Object.preventExtensions({});function f(n,o){try{for(let i=0;i<n;i++){o.x=i;}}catch(e){return 42;}return 41;} f(20000,o);"), 42.0);
+        assert_eq!(eval("'use strict';let o=Object.freeze({});function f(n,o){try{for(let i=0;i<n;i++){o.x=i;}}catch(e){return 42;}return 41;} f(20000,o);"), 42.0);
+        assert_eq!(eval("'use strict';let o=Object.seal({});function f(n,o){try{for(let i=0;i<n;i++){o.x=i;}}catch(e){return 42;}return 41;} f(20000,o);"), 42.0);
+        reset();
+        assert_eq!(eval("let o=Object.seal({x:0});function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(200000,o);"), 199999.0);
+        assert!(SET_PROPERTY_CALLS.load(Ordering::SeqCst) > 190000, "sealed own writable native");
+        // Probe15: __proto__ alternating, proto Proxy, exotic receivers.
+        assert_eq!(eval("let p={y:9};let q={y:10};function f(n){let s=0;for(let i=0;i<n;i++){let o={};o.__proto__=(i%2)?p:q;s+=o.y;}return s;} f(20000);"), 190000.0);
+        assert_eq!(eval("let c=0;let p=new Proxy({},{set(t,k,v){c++;return true;}});let o=Object.create(p);function f(n,o){for(let i=0;i<n;i++){o.x=i;}return 42;} f(20000,o)+c;"), 20042.0);
+        assert_eq!(eval("let a=[];function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(20000,a);"), 19999.0);
+        assert_eq!(eval("function g(){}function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(20000,g);"), 19999.0);
+        assert_eq!(eval("let d=new Date(0);function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(20000,d);"), 19999.0);
+        assert_eq!(eval("let m=new Map();function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(20000,m);"), 19999.0);
+        assert_eq!(eval("let c=0;let o=new Proxy({},{set(t,k,v){c++;t[k]=v;return true;}});function f(n,o){for(let i=0;i<n;i++){o.x=i;}return o.x;} f(20000,o)+c;"), 39999.0);
+        // Probe17: integer-name create deopt exact, key order index.
+        reset();
+        let v = eval("function f(n){let o;for(let i=0;i<n;i++){o={'2':i,'1':i+1};}return o;} let r=f(20000);(Object.keys(r).join('')==='12'&&r[1]===20000&&r[2]===19999)?42:41;");
+        println!("jit26 intkey v={v} compiles={} runs={} define={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), DEFINE_PROPERTY_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 42.0); assert_eq!(RUNS.load(Ordering::SeqCst),3, "index define deopt blacklist");
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};o['2']=i;s+=o['2'];}return s;} f(20000);"), 199990000.0);
+        // Probe18: getter literal / computed / spread bail, exact.
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={get x(){return i;}};s+=o.x;}return s;} f(20000);"), 199990000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),0,"getter literal bail");
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let k='x';let o={[k]:i};s+=o.x;}return s;} f(20000);"), 199990000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),0,"computed key bail");
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={...{x:i}};s+=o.x;}return s;} f(20000);"), 199990000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),0,"spread bail");
+        // Probe19: regression A16/StrictEq/constructor/inherited exact.
+        assert_eq!(eval("function f(n,x){let s=0;for(let i=0;i<n;i++){if(x)s++;}return s;} f(20000,null)+f(20000,false)+f(20000,'');"), 0.0);
+        assert_eq!(eval("function f(n,x,y){let s=0;for(let i=0;i<n;i++){if(x===y)s++;}return s;} let o={};f(20000,o,o);"), 20000.0);
+        assert_eq!(eval("function C(){return 42;}let s=0;for(let k=0;k<5;k++){let r=new C();s+=(typeof r==='object')?1:0;}s;"), 5.0);
+        assert_eq!(eval("let p={x:3};let o=Object.create(p);function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.x;}return s;} let t=0;for(let k=0;k<10;k++){t+=f(20000,o);}t;"), 600000.0);
+        // Probe20: dead-alloc unchanged; defineown-read not eliminated;
+        // deopt after create exact.
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};s+=i;}return s;} f(200000);"), 19999900000.0);
+        assert_eq!(HELPER_CALLS.load(Ordering::SeqCst),0,"dead alloc still eliminated");
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={x:i};s+=o.x;}return s;} f(200000);"), 19999900000.0);
+        assert!(HELPER_CALLS.load(Ordering::SeqCst) > 190000, "defineown-read alloc kept");
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};o.x=i;if(i===150000)s=0/0;s+=o.x;}return s!==s?42:41;} f(200000);"), 42.0);
+        // Probe21: GC temp create 200k native (safepoints+forces
+        // prove native loop under GC pressure), roots live 0.
+        reset();
+        assert_eq!(eval("function f(n){let s=0,p;for(let i=0;i<n;i++){let o={};o.x=i;p=o;s+=o.x;}return s;} f(200000);"), 19999900000.0);
+        assert_eq!(RUNS.load(Ordering::SeqCst),1);
+        assert!(SAFEPOINTS.load(Ordering::SeqCst) > 0, "safepoints native temp create");
+        assert!(FORCES.load(Ordering::SeqCst) > 0, "forces native temp create");
+        assert_eq!(boa_engine::jit_internals::helper_roots_live(), 0, "roots live 0 temp create gc");
+        println!("jit26 gc forces={} safepoints={}", FORCES.load(Ordering::SeqCst), SAFEPOINTS.load(Ordering::SeqCst));
+        // Probe22: RuntimeLimit temp two ways, cold 0, re-entry x10.
+        reset();
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes("function f(n){let s=0;for(let i=0;i<n;i++){let o={x:i};s+=o.x;}return s;}")).unwrap();
+        assert_eq!(ctx.eval(Source::from_bytes("f(20000);")).unwrap().as_number().unwrap(), 199990000.0);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(5000);
+        assert!(ctx.eval(Source::from_bytes("f(20000);")).is_err(), "tight limit throws with temp literal");
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        assert_eq!(ctx.eval(Source::from_bytes("f(20000);")).unwrap().as_number().unwrap(), 199990000.0);
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={x:i};s+=o.x;}return s;} f(10);"), 45.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),0,"cold compiles");
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){let o={};o.x=i;s+=o.x;}return s;} let t=0;for(let k=0;k<10;k++){t+=f(20000);}t;"), 1999900000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),1); assert_eq!(RUNS.load(Ordering::SeqCst),10,"temp re-entry runs=10");
     }
 
 }

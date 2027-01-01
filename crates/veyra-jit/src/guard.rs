@@ -43,6 +43,10 @@ pub fn validate_instruction_bounds(
             GetArgument{index,dst} => usize::from(*index) < MAX_ARGS && ok(dst),
             GetPropertyByName{dst,value,..} => ok(dst) && ok(value),
             SetPropertyByName{value,object,..} => ok(value) && ok(object),
+            // JIT-26: name_index itself is validated in guard_check
+            // (has the code block) and again by the fork helper's
+            // Option constant table.
+            DefineOwnPropertyByName{object,value,..} => ok(object) && ok(value),
             IncrementLoopIteration|Return|CheckReturn => true,
             _ => false,
         };
@@ -57,6 +61,13 @@ pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_ar
     let instrs: Vec<(usize, Instruction)> = InstructionIterator::new(cb.jit_bytecode())
         .map(|(pc, _op, ins)| (pc, ins)).collect();
     if !validate_instruction_bounds(&instrs, Some(entry_pc as usize), rc) { return false; }
+    // JIT-26: DefineOwn name_index must address a string constant;
+    // an unvalidated index never reaches the helper.
+    for (_, ins) in &instrs {
+        if let Instruction::DefineOwnPropertyByName { name_index, .. } = ins {
+            if cb.jit_constant_string(usize::from(*name_index)).is_none() { return false; }
+        }
+    }
     // CFG dataflow may-mask from OSR entry; join = union.
     #[derive(Clone, PartialEq)]
     struct St { may: Vec<bool>, acc: bool, stack: Vec<bool> }
@@ -117,6 +128,8 @@ pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_ar
             GetPropertyByName{dst,..} => (vec![], Some((reg(*dst), false))),
             // JIT-25: receiver+value may be masked; no destination.
             SetPropertyByName{..} => (vec![], None),
+            // JIT-26: same for DefineOwn.
+            DefineOwnPropertyByName{..} => (vec![], None),
             SetAccumulator{src} => { out.acc = st.may[reg(*src)]; (vec![], None) }
             SetRegisterFromAccumulator{dst} => (vec![], Some((reg(*dst), st.acc))),
             _ => (vec![], None),

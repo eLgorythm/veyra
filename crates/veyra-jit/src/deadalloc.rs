@@ -39,6 +39,10 @@ fn use_def(ins: &Instruction, rc: usize) -> (Vec<usize>, Option<usize>) {
         GetArgument{dst,..} => (vec![], Some(reg(*dst))),
         GetPropertyByName{dst,value,..} => (vec![reg(*value)], Some(reg(*dst))),
         SetPropertyByName{value,object,..} => (vec![reg(*value), reg(*object)], None),
+        // JIT-26: DefineOwn reads object+value observably; an alloc
+        // only DefineOwn'd is never eliminated in tier-2 (create is
+        // observable via shape/keys at any deopt point).
+        DefineOwnPropertyByName{object,value,..} => (vec![reg(*object), reg(*value)], None),
         PushFromRegister{src} => (vec![reg(*src)], None),
         SetAccumulator{src} => (vec![reg(*src)], Some(rc)),
         Return => (vec![rc], None),
@@ -69,7 +73,7 @@ fn can_deopt(ins: &Instruction) -> bool {
     matches!(ins, IncrementLoopIteration
         | LessThan{..}|LessThanOrEq{..}|GreaterThan{..}|GreaterThanOrEq{..}
         | Eq{..}|NotEq{..}
-        | GetPropertyByName{..}|SetPropertyByName{..}
+        | GetPropertyByName{..}|SetPropertyByName{..}|DefineOwnPropertyByName{..}
         | PushFromRegister{..}|PopIntoRegister{..}
         | StoreEmptyObject{..})
 }

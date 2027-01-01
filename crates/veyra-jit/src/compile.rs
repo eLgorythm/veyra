@@ -7,7 +7,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use std::collections::HashMap;
 use crate::gc::{jit_safepoint, SAFEPOINT_INTERVAL};
-use crate::helper::{jit_alloc, jit_get_property, jit_set_property};
+use crate::helper::{jit_alloc, jit_define_property, jit_get_property, jit_set_property};
 use crate::guard::validate_instruction_bounds;
 use crate::deadalloc::dead_alloc_sites;
 use crate::{register_file_len, DEOPT_SLOT, MAX_ARGS, MAX_BYTECODE_BYTES, MAX_REGISTERS, SAFEPOINT_SLOT, STACK_SLOTS};
@@ -76,7 +76,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             |Jump{..}|JumpIfTrue{..}|JumpIfFalse{..}
             |JumpIfNotLessThan{..}|JumpIfNotLessThanOrEqual{..}
             |JumpIfNotGreaterThan{..}|JumpIfNotGreaterThanOrEqual{..}|JumpIfNotEqual{..}
-            |IncrementLoopIteration|Return|GetPropertyByName{..}|SetPropertyByName{..}|StoreEmptyObject{..}|StoreUndefined{..}|StoreNull{..}|StoreNan{..}|StoreTrue{..}|StoreFalse{..}|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
+            |IncrementLoopIteration|Return|GetPropertyByName{..}|SetPropertyByName{..}|DefineOwnPropertyByName{..}|StoreEmptyObject{..}|StoreUndefined{..}|StoreNull{..}|StoreNan{..}|StoreTrue{..}|StoreFalse{..}|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
             _ => return None,
         }
     }
@@ -96,6 +96,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
     builder.symbol("veyra_jit_alloc", jit_alloc as *const u8);
     builder.symbol("veyra_jit_get_property", jit_get_property as *const u8);
     builder.symbol("veyra_jit_set_property", jit_set_property as *const u8);
+    builder.symbol("veyra_jit_define_property", jit_define_property as *const u8);
     let mut module = JITModule::new(builder);
     let mut sp_sig = module.make_signature();
     for _ in 0..4 { sp_sig.params.push(AbiParam::new(types::I64)); }
@@ -117,6 +118,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
     st_sig.params.push(AbiParam::new(types::I64));
     st_sig.returns.push(AbiParam::new(types::I64));
     let st_id = module.declare_function("veyra_jit_set_property", Linkage::Import, &st_sig).ok()?;
+    let df_id = module.declare_function("veyra_jit_define_property", Linkage::Import, &st_sig).ok()?;
     let mut ctx = module.make_context();
     ctx.func.signature.params.push(AbiParam::new(types::I64));
     ctx.func.signature.returns.push(AbiParam::new(types::I32));
@@ -131,6 +133,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
         let al_ref = module.declare_func_in_func(al_id, b.func);
         let gp_ref = module.declare_func_in_func(gp_id, b.func);
         let st_ref = module.declare_func_in_func(st_id, b.func);
+        let df_ref = module.declare_func_in_func(df_id, b.func);
         // Spill-all: one stack slot per register, loaded from / stored to regs[].
         let total = register_file_len(register_count);
         // A5: one native-only budget slot past the register file.
@@ -386,13 +389,34 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     b.ins().jump(next, &[]);
                 }
                 SetPropertyByName{value,object,ic_index} => {
-                    // JIT-25: helper stores own data writable or
+                    // JIT-25/26: helper stores own data writable or
+                    // creates after a permitting proto walk, else
                     // returns 1 before any write; deopt at this pc,
                     // interpreter re-executes [[Set]] exactly.
                     let recv = load(&mut b,&slots,reg(*object));
                     let val = load(&mut b,&slots,reg(*value));
                     let ic = b.ins().iconst(types::I64, usize::from(*ic_index) as i64);
                     let call = b.ins().call(st_ref, &[recv, val, ic]);
+                    let status = b.inst_results(call)[0];
+                    let bad_flag = b.ins().icmp_imm(IntCC::NotEqual, status, 0);
+                    let good = b.create_block(); let bad = b.create_block();
+                    b.ins().brif(bad_flag, bad, &[], good, &[]);
+                    b.switch_to_block(bad);
+                    let pcv = b.ins().f64const(*pc as f64);
+                    b.ins().stack_store(types::I64, pcv, slots[register_count+DEOPT_SLOT], 0);
+                    b.ins().jump(exit, &[]);
+                    b.switch_to_block(good);
+                    b.ins().jump(next, &[]);
+                }
+                DefineOwnPropertyByName{object,value,name_index} => {
+                    // JIT-26: helper creates/overwrites own data
+                    // w/e/c by constant name or returns 1 before any
+                    // write; deopt at this pc, interpreter
+                    // re-executes [[DefineOwnProperty]] exactly.
+                    let recv = load(&mut b,&slots,reg(*object));
+                    let val = load(&mut b,&slots,reg(*value));
+                    let ni = b.ins().iconst(types::I64, usize::from(*name_index) as i64);
+                    let call = b.ins().call(df_ref, &[recv, val, ni]);
                     let status = b.inst_results(call)[0];
                     let bad_flag = b.ins().icmp_imm(IntCC::NotEqual, status, 0);
                     let good = b.create_block(); let bad = b.create_block();

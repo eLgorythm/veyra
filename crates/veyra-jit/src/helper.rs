@@ -47,12 +47,27 @@ pub(crate) extern "C" fn jit_get_property(receiver_slot: f64, ic_index: i64) -> 
 }
 
 pub static SET_PROPERTY_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// JIT-25 set helper tier-1: own data writable write by IC name.
-/// Returns 0 = stored, 1 = deopt before any write (create/setter/
-/// frozen/primitive/exotic), which native turns into a deopt at the
-/// instruction pc; interpreter re-executes [[Set]] exactly.
+/// JIT-25 set helper tier-1 + JIT-26 tier-2 set-create: own data
+/// writable write, or create after a permitting prototype walk, by
+/// IC name. Returns 0 = stored/created, 1 = deopt before any write
+/// (setter/non-writable proto/frozen/primitive/exotic), which
+/// native turns into a deopt at the instruction pc; interpreter
+/// re-executes [[Set]] exactly.
 pub(crate) extern "C" fn jit_set_property(receiver_slot: f64, value_slot: f64, ic_index: i64) -> i64 {
     SET_PROPERTY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if ic_index < 0 { return 1; }
     boa_engine::jit_internals::jit_set_property_by_name(receiver_slot, value_slot, ic_index as usize)
+}
+
+pub static DEFINE_PROPERTY_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// JIT-26 DefineOwn helper: create/overwrite own data w/e/c by
+/// constant name (no prototype walk). Returns 0 = defined,
+/// 1 = deopt before any write, which native turns into a deopt at
+/// the instruction pc; interpreter re-executes the opcode exactly.
+/// Counter is separate from SET so audits can prove literal
+/// creates natively without guessing from a combined count.
+pub(crate) extern "C" fn jit_define_property(receiver_slot: f64, value_slot: f64, name_index: i64) -> i64 {
+    DEFINE_PROPERTY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if name_index < 0 { return 1; }
+    boa_engine::jit_internals::jit_define_own_property_by_name(receiver_slot, value_slot, name_index as usize)
 }

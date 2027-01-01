@@ -137,14 +137,29 @@ pub fn tier_up_hook(cb: &boa_engine::jit_internals::CodeBlock, pc: u32, regs: &m
     // (nested runs swap their own table in/out). JIT24 entry trim:
     // clone names only when the bytecode actually reads a property
     // by name; re-entry pays entry cost per call.
-    let has_property = boa_engine::jit_internals::InstructionIterator::new(cb.jit_bytecode())
-        .any(|(_, _, ins)| matches!(ins, boa_engine::jit_internals::Instruction::GetPropertyByName { .. } | boa_engine::jit_internals::Instruction::SetPropertyByName { .. }));
-    let names: Vec<_> = if has_property {
+    // JIT-26: DefineOwn names come from the constants table, a
+    // different index space than IC names; clone each table only
+    // when the bytecode actually uses it (entry trim).
+    let (mut has_ic, mut has_define) = (false, false);
+    for (_, _, ins) in boa_engine::jit_internals::InstructionIterator::new(cb.jit_bytecode()) {
+        use boa_engine::jit_internals::Instruction::*;
+        match ins {
+            GetPropertyByName { .. } | SetPropertyByName { .. } => has_ic = true,
+            DefineOwnPropertyByName { .. } => has_define = true,
+            _ => {}
+        }
+    }
+    let names: Vec<_> = if has_ic {
         cb.jit_inline_caches().iter().map(|ic| ic.jit_name()).collect()
     } else { Vec::new() };
+    let const_names: Vec<_> = if has_define {
+        (0..cb.jit_constant_count()).map(|i| cb.jit_constant_string(i)).collect()
+    } else { Vec::new() };
     let prev_names = boa_engine::jit_internals::set_property_names(names);
+    let prev_const_names = boa_engine::jit_internals::set_constant_names(const_names);
     RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let out = tier.run_osr_outcome(regs);
+    boa_engine::jit_internals::set_constant_names(prev_const_names);
     boa_engine::jit_internals::set_property_names(prev_names);
     boa_engine::jit_internals::set_current_root_map(prev_root_map);
     out
