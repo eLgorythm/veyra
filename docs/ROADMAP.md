@@ -1861,18 +1861,20 @@ sendiri.
 - M268 Small-fix batch + React hash-filter — DONE, parent-verified.
 - M269 Invalidation tier 0 (sheets/DOM dirty, persistent engine, :has subtree hash, layout skip) — DONE, parent-verified.
 - M270 Service worker disk tier 1 (register/lifecycle/fetch/message, caches on disk, always-fresh documents) — DONE, parent-verified.
-- M271 Automation (SW subresource interception, BiDi print + setBypassCSP 64/69) — built, parent verification pending.
+- M271 Automation (SW subresource interception, BiDi print + setBypassCSP 64/69) — done.
+- M272 Paint damage tier 1 (chunk-diff damage rects, per-rect patch raster into retained layer rasters, occlusion skip, raster-pixel metrics) — DONE, parent-verified.
 
-## Current status (M269, 2026-12-30)
+## Current status (M272, 2027-01-01)
 
-143 milestones verified. Latest: M265 CSS
-animations/transitions, M264 selector pseudo-classes,
-M266 anchor positioning tier 1, M267 checkbox activation,
-M268 small-fix batch + hash-filter, M269 invalidation tier 0.
-Battery 2190/0, regressions 484/484, CDP 122 arms/15 domains, BiDi 62/69, API probe
-954/1203 (79.3%, M266 audit). Next candidates: invalidation
-maps tier 1, service worker tier 1. Big foundation decisions parked:
+146 milestones verified. Latest: M270 service worker disk
+tier 1, M271 automation (SW subresource interception, BiDi
+print + setBypassCSP 64/69), M272 paint damage tier 1.
+Battery 2196/2218/2196, regressions 487/490 (487/488
+non-external effective). Next candidate prepared: M273
+headless-lite lazy layout. Big foundation decisions parked:
 WASM, WebGL, shell GUI.
  JIT programme runs in parallel on branch `veyra-jit`
-(Cranelift, Boa fork, feature off): Fase 1-3 committed, module refactor + security
-patches verified; main stays interpreter-only until El decides merge.
+(Cranelift, Boa fork, feature off): Fase 1-3 committed,
+optimisation batches JIT21-JIT26 landed; main stays
+interpreter-only until El decides merge.
+

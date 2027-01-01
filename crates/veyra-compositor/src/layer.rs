@@ -114,6 +114,10 @@ pub struct Layer {
     /// Cached raster, layer-local coordinates.
     pub raster: Option<Pixmap>,
     pub raster_dirty: bool,
+    /// M272: page-coordinate damage rects for a partial
+    /// re-raster of the retained `raster`. Empty while
+    /// `raster_dirty` means the whole layer re-rasters.
+    pub damage_rects: Vec<LayoutRect>,
     /// M209: index in `items` where items added after the
     /// last child layer was attached begin — they must flush
     /// into a segment child to keep display-list order (see
@@ -137,6 +141,7 @@ impl Layer {
             children: Vec::new(),
             raster: None,
             raster_dirty: true,
+            damage_rects: Vec::new(),
             segment_from: None,
         }
     }
@@ -204,6 +209,7 @@ impl Layer {
     /// Mark this layer and all descendants raster-dirty.
     pub fn mark_subtree_dirty(&mut self) {
         self.raster_dirty = true;
+        self.damage_rects.clear();
         for c in &mut self.children {
             c.mark_subtree_dirty();
         }
