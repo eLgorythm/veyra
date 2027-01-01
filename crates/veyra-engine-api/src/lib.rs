@@ -5917,10 +5917,19 @@ impl Engine {
         for entry in registry.frames.values() {
             nodes += veyra_dom::descendants_inclusive(&entry.doc_root).len();
         }
+        // M272: paint-damage raster accounting (real counts
+        // from the compositor; zero before the first frame).
+        let (last_raster, total_raster) = self
+            .compositor
+            .as_ref()
+            .map(|c| (c.last_raster_pixels, c.total_raster_pixels))
+            .unwrap_or((0, 0));
         vec![
             ("Documents".to_string(), (frames + 1) as f64),
             ("Frames".to_string(), (frames + 1) as f64),
             ("Nodes".to_string(), nodes as f64),
+            ("LastRasterPixels".to_string(), last_raster as f64),
+            ("TotalRasterPixels".to_string(), total_raster as f64),
         ]
     }
 
@@ -12924,6 +12933,7 @@ impl Engine {
             None => FrameOutput {
                 pixmap: Pixmap::new(1, 1),
                 rasterized_layers: 0,
+                rasterized_pixels: 0,
                 damage: Vec::new(),
                 frame_index: 0,
             },
