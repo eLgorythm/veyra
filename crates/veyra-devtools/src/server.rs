@@ -7560,6 +7560,11 @@ impl Connection {
                     None => Err((INVALID_REQUEST, "DevTools server is shutting down".to_string())),
                 }
             }
+            // M274 extension: embed facade surface.
+            "Veyra.getEmbedFacade" => {
+                Ok((json!({"version": veyra_engine_api::embed::Embed::version(),
+                    "methods": veyra_engine_api::embed::EMBED_METHODS}), vec![]))
+            }
             "Performance.disable" => {
                 if let Some(session) = self.session_mut(&session_key) {
                     session.performance_enabled = false;

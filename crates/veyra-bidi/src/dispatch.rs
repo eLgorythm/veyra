@@ -140,6 +140,11 @@ pub async fn dispatch(
         "veyra.setRenderingMode" => {
             (veyra_set_rendering_mode(state, params).await, Vec::new())
         }
+        // M274 extension: embed facade surface.
+        "veyra.getEmbedFacade" => {
+            (Ok(json!({"version": veyra_engine_api::embed::Embed::version(),
+                "methods": veyra_engine_api::embed::EMBED_METHODS})), Vec::new())
+        }
         "browser.createUserContext" => {
             (browser_create_user_context(state, params).await, Vec::new())
         }
