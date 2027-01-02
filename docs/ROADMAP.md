@@ -1865,13 +1865,14 @@ sendiri.
 - M272 Paint damage tier 1 (chunk-diff damage rects, per-rect patch raster into retained layer rasters, occlusion skip, raster-pixel metrics) — DONE, parent-verified.
 - M273 Headless rendering optimization (per-context headless-lite, deferred layout + hook-force, paint/composite elimination, metrics, soak) — DONE, parent-verified.
 - M274 Embed facade tier 1 (39 methods, opaque handles, thread-affine, embedder example, isolation oracle) — DONE, parent-verified.
+- M275 Incremental layout (clean-subtree transplant at forced boundary, geometry oracle, reuse metrics, headless-lite lazy preserved) — built, DONE, parent-verified.
 
-## Current status (M274 DONE, 2027-01-02)
+## Current status (M275 built, DONE, parent-verified, 2027-01-02)
 
-148 milestones verified (M274 DONE, parent-verified). Latest: M272 paint damage tier 1, M273
-headless rendering optimization, M274 embed facade.
-Battery 2203/2225/2203, regressions 489/494 (489/491
-non-external effective). Big foundation decisions parked:
+148 milestones verified (M274 DONE, parent-verified); M275 incremental layout built,
+DONE, parent-verified. Latest: M273 headless rendering optimization,
+M274 embed facade, M275 incremental layout.
+Battery 2206/2228, regressions 490/496. Big foundation decisions parked:
 WASM, WebGL, shell GUI.
  JIT programme runs in parallel on branch `veyra-jit`
 (Cranelift, Boa fork, feature off): Fase 1-3 committed,

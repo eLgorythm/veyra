@@ -145,6 +145,21 @@ pub async fn dispatch(
             (Ok(json!({"version": veyra_engine_api::embed::Embed::version(),
                 "methods": veyra_engine_api::embed::EMBED_METHODS})), Vec::new())
         }
+        // M275 extension: performance metrics (incl.
+        // incremental-layout reuse accounting) for the
+        // active tab, same names as CDP Performance.getMetrics.
+        "veyra.getPerformanceMetrics" => {
+            match state.actor.performance_metrics_active().await {
+                Some(metrics) => {
+                    let obj: serde_json::Map<String, Value> = metrics
+                        .into_iter()
+                        .map(|(k, v)| (k, json!(v)))
+                        .collect();
+                    (Ok(json!({ "metrics": obj })), Vec::new())
+                }
+                None => (Err(engine_gone()), Vec::new()),
+            }
+        }
         "browser.createUserContext" => {
             (browser_create_user_context(state, params).await, Vec::new())
         }
