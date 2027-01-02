@@ -32,7 +32,7 @@ use veyra_engine_api::{
     JsObjectId, JsValue, KeyEventKind, LayoutMetrics, MouseEventKind, NavigationMilestone,
     NetworkEvent, ObjectProperty, ReducedMotion, SelectedFile, TouchEventKind, TouchPointInput,
     AutomationBroker, AutomationEvent, BrokerEvent, EmulationFeature, EmulationValue, FrameEvent, FrameInfo, InterceptDecision, InterceptPhase, InitScriptOwner, WorkerEvent,
-    mint_loader_id,
+    mint_loader_id, RenderingMode,
 };
 
 use crate::protocol::{TargetInfo, VersionInfo};
@@ -545,6 +545,7 @@ pub enum EngineCommand {
     /// id (`ctx-N`) in the engine. `None` when the engine
     /// thread is gone.
     CreateBrowserContext {
+        mode: RenderingMode,
         reply: oneshot::Sender<String>,
     },
     /// CDP `Target.disposeBrowserContext` (M42): close the
@@ -554,6 +555,11 @@ pub enum EngineCommand {
     /// exactly those. `Err` for the default context, an unknown
     /// id, or a tab that could not close. `None` when the engine
     /// thread is gone.
+    SetRenderingMode {
+        browser_context_id: String,
+        mode: RenderingMode,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     DisposeBrowserContext {
         browser_context_id: String,
         reply: oneshot::Sender<Result<Vec<u64>, String>>,
@@ -1822,12 +1828,27 @@ impl EngineActor {
 
     /// CDP `Target.createBrowserContext` (M42).
     pub async fn create_browser_context(&self) -> Option<String> {
-        self.call(|reply| EngineCommand::CreateBrowserContext { reply })
+        self.create_browser_context_with_mode(RenderingMode::Normal).await
+    }
+
+    pub async fn create_browser_context_with_mode(
+        &self,
+        mode: RenderingMode,
+    ) -> Option<String> {
+        self.call(|reply| EngineCommand::CreateBrowserContext { mode, reply })
             .await
     }
 
     /// CDP `Target.disposeBrowserContext` (M42). The reply is
     /// the ids of the tabs that actually closed.
+    pub async fn set_rendering_mode(
+        &self,
+        browser_context_id: String,
+        mode: RenderingMode,
+    ) -> Option<Result<(), String>> {
+        self.call(|reply| EngineCommand::SetRenderingMode { browser_context_id, mode, reply }).await
+    }
+
     pub async fn dispose_browser_context(
         &self,
         browser_context_id: String,
@@ -3808,8 +3829,11 @@ fn engine_thread_main(
                 });
                 let _ = reply.send(Ok(info));
             }
-            EngineCommand::CreateBrowserContext { reply } => {
-                let _ = reply.send(engine.create_browser_context());
+            EngineCommand::CreateBrowserContext { mode, reply } => {
+                let _ = reply.send(engine.create_browser_context_with_mode(mode));
+            }
+            EngineCommand::SetRenderingMode { browser_context_id, mode, reply } => {
+                let _ = reply.send(engine.set_rendering_mode(&browser_context_id, mode));
             }
             EngineCommand::DisposeBrowserContext {
                 browser_context_id,

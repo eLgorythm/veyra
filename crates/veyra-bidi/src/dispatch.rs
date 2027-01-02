@@ -136,6 +136,10 @@ pub async fn dispatch(
         "browser.getUserContexts" => {
             (browser_get_user_contexts(state).await, Vec::new())
         }
+        // M273 extension: opt-in rendering policy per context.
+        "veyra.setRenderingMode" => {
+            (veyra_set_rendering_mode(state, params).await, Vec::new())
+        }
         "browser.createUserContext" => {
             (browser_create_user_context(state, params).await, Vec::new())
         }
@@ -2370,6 +2374,18 @@ async fn browser_get_user_contexts(state: &Arc<ServerState>) -> Result<Value, Bi
 /// argument` when present and non-empty (no proxy support in
 /// Veyra — Puppeteer sends `proxy` only when the user set a
 /// proxy server; an absent or empty `proxy` is fine).
+async fn veyra_set_rendering_mode(state: &Arc<ServerState>, params: &Value) -> Result<Value, BidiError> {
+    let ctx = params.get("userContext").and_then(Value::as_str).unwrap_or("default").to_string();
+    let mode_str = params.get("mode").and_then(Value::as_str).unwrap_or("");
+    let mode = veyra_engine_api::RenderingMode::parse(mode_str)
+        .map_err(BidiError::invalid_argument)?;
+    match state.actor.set_rendering_mode(ctx, mode).await {
+        Some(Ok(())) => Ok(json!({})),
+        Some(Err(e)) => Err(BidiError::invalid_argument(e)),
+        None => Err(engine_gone()),
+    }
+}
+
 async fn browser_create_user_context(
     state: &Arc<ServerState>,
     params: &Value,
@@ -2385,7 +2401,16 @@ async fn browser_create_user_context(
             }
         }
     }
-    match state.actor.create_browser_context().await {
+    // M273: opt-in extension param; unknown = invalid argument.
+    let mode = match params.get("veyraRenderingMode") {
+        None => veyra_engine_api::RenderingMode::Normal,
+        Some(Value::String(m)) => match veyra_engine_api::RenderingMode::parse(m) {
+            Ok(mode) => mode,
+            Err(e) => return Err(BidiError::invalid_argument(e)),
+        },
+        Some(_) => return Err(BidiError::invalid_argument("veyraRenderingMode must be a string")),
+    };
+    match state.actor.create_browser_context_with_mode(mode).await {
         Some(id) => Ok(json!({ "userContext": id })),
         None => Err(engine_gone()),
     }

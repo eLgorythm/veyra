@@ -1,0 +1,57 @@
+// Gate M273 (BiDi): rendering policy + lite geometry oracle.
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import puppeteer from 'puppeteer-core';
+import WebSocket from 'ws';
+const veyraBin = process.env.VEYRA_BIN || new URL('../../../../target/debug/veyra', import.meta.url).pathname;
+const html = `<!doctype html><body style="margin:0"><div id=a style="width:100px;height:40px;margin-left:10px;background:rgb(255,0,0)">x</div></body>`;
+const srv = http.createServer((req,res)=>{res.writeHead(200,{'content-type':'text/html'});res.end(html);});
+await new Promise(r=>srv.listen(0,'127.0.0.1',r));
+const origin=`http://127.0.0.1:${srv.address().port}`;
+const proc=spawn(veyraBin,['bidi','--port','0'],{stdio:['ignore','pipe','pipe']});
+let out='',err='';proc.stdout.on('data',d=>out+=d);proc.stderr.on('data',d=>err+=d);
+const endpoint=await new Promise((res,rej)=>{const t=setTimeout(()=>rej(new Error(err)),10000);const c=()=>{const m=out.match(/(ws:\/\/127\.0\.0\.1:\d+\/\S*)/);if(m){clearTimeout(t);res(m[1]);}else setTimeout(c,50);};c();});
+const browser=await puppeteer.connect({browserWSEndpoint:endpoint,protocol:'webDriverBiDi'});
+const page=await browser.newPage();page.setDefaultTimeout(60000);
+// Raw BiDi side-channel for the extension method.
+const ws=new WebSocket(endpoint);await new Promise(r=>ws.on('open',r));
+let seq=0;const pending=new Map();
+ws.on('message',d=>{const m=JSON.parse(d);if(pending.has(m.id)){pending.get(m.id)(m);pending.delete(m.id);}});
+const raw=(method,params={})=>new Promise(res=>{const id=++seq;pending.set(id,res);ws.send(JSON.stringify({id,method,params}));});
+await raw('session.new',{capabilities:{}});
+const results=[];const record=(n,ok,d='')=>{results.push(!!ok);console.error(`[m273] ${ok?'PASS':'FAIL'} ${n}${ok?'':': '+d}`);};
+const runCheck=async(n,fn)=>{try{const r=await fn();record(n,r?.ok===true,JSON.stringify(r));}catch(e){record(n,false,String(e?.message??e));}};
+const RECT=`(()=>{const a=document.getElementById('a'),r=a.getBoundingClientRect();return [r.x,r.y,r.width,r.height,a.offsetWidth,getComputedStyle(a).width,document.elementFromPoint(20,20)?.id].join(',')})()`;
+try{
+  await page.goto(origin+'/');await new Promise(r=>setTimeout(r,300));
+  const normal=await page.evaluate(RECT);
+  const shotNormal=Buffer.from(await page.screenshot({encoding:'binary'}));
+  await runCheck('1 normal geometry sane',async()=>({ok:normal.startsWith('10,0,100,40'),normal}));
+  await runCheck('2 unknown mode rejected',async()=>{const r=await raw('browser.createUserContext',{veyraRenderingMode:'turbo'});return{ok:r.type==='error',r};});
+  await runCheck('3 create lite user context',async()=>{const r=await raw('browser.createUserContext',{veyraRenderingMode:'headless-lite'});return{ok:!!r.result?.userContext,r};});
+  await runCheck('4 set lite on default',async()=>{const r=await raw('veyra.setRenderingMode',{userContext:'default',mode:'headless-lite'});return{ok:r.type==='success',r};});
+  await page.goto(origin+'/');await new Promise(r=>setTimeout(r,300));
+  await page.evaluate(()=>{document.getElementById('a').style.width='150px';});
+  await page.evaluate(()=>1+1);
+  const lite=await page.evaluate(RECT);
+  await runCheck('5 lite mutated geometry forced correct',async()=>({ok:lite.startsWith('10,0,150,40,150,150px,a'),lite}));
+  await page.evaluate(()=>{document.getElementById('a').style.width='100px';});
+  const lite2=await page.evaluate(RECT);
+  await runCheck('6 lite geometry identical to normal',async()=>({ok:lite2===normal,lite2,normal}));
+  const shotLite=Buffer.from(await page.screenshot({encoding:'binary'}));
+  await runCheck('7 screenshot identical lite vs normal',async()=>({ok:Buffer.compare(shotLite,shotNormal)===0,a:shotLite.length,b:shotNormal.length}));
+  const obs=await page.evaluate(()=>new Promise(res=>{const out=[];const io=new IntersectionObserver(es=>{out.push('io:'+es[0].isIntersecting);io.disconnect();maybe();});const ro=new ResizeObserver(es=>{out.push('ro:'+Math.round(es[0].contentRect.width));ro.disconnect();maybe();});let n=0;const maybe=()=>{if(++n===2)res(out.sort().join(','));};io.observe(document.getElementById('a'));ro.observe(document.getElementById('a'));setTimeout(()=>res('timeout:'+out.join(',')),3000);}));
+  await runCheck('10 lite IO/RO delivery',async()=>({ok:obs==='io:true,ro:100',obs}));
+  const raf=await page.evaluate(()=>new Promise(res=>{document.getElementById('a').style.width='130px';requestAnimationFrame(()=>res(document.getElementById('a').getBoundingClientRect().width));setTimeout(()=>res(-1),3000);}));
+  await runCheck('11 lite rAF geometry current',async()=>({ok:raf===130,raf}));
+  await page.evaluate(()=>{document.getElementById('a').style.width='100px';});
+  const shot2=Buffer.from(await page.screenshot({encoding:'binary'}));
+  await runCheck('12 second lite screenshot identical (rebuild after release)',async()=>({ok:Buffer.compare(shot2,shotNormal)===0}));
+  await raw('veyra.setRenderingMode',{userContext:'default',mode:'normal'});
+  await page.evaluate(()=>{document.getElementById('a').style.width='120px';});
+  const back=await page.evaluate(RECT);
+  await runCheck('13 back to normal correct',async()=>({ok:back.startsWith('10,0,120,40'),back}));
+  await runCheck('14 unknown context rejected',async()=>{const r=await raw('veyra.setRenderingMode',{userContext:'nope',mode:'normal'});return{ok:r.type==='error',r};});
+}finally{ws.close();await browser.close().catch(()=>{});proc.kill('SIGKILL');srv.close();}
+console.error(`[m273] ${results.filter(Boolean).length}/${results.length} passed`);
+process.exit(results.length===12&&results.every(Boolean)?0:1);

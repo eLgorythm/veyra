@@ -1863,15 +1863,15 @@ sendiri.
 - M270 Service worker disk tier 1 (register/lifecycle/fetch/message, caches on disk, always-fresh documents) — DONE, parent-verified.
 - M271 Automation (SW subresource interception, BiDi print + setBypassCSP 64/69) — done.
 - M272 Paint damage tier 1 (chunk-diff damage rects, per-rect patch raster into retained layer rasters, occlusion skip, raster-pixel metrics) — DONE, parent-verified.
+- M273 Headless rendering optimization (per-context headless-lite, deferred layout + hook-force, paint/composite elimination, metrics, soak) — built, parent verification pending.
 
-## Current status (M272, 2027-01-01)
+## Current status (M273 built, 2027-01-02)
 
-146 milestones verified. Latest: M270 service worker disk
-tier 1, M271 automation (SW subresource interception, BiDi
-print + setBypassCSP 64/69), M272 paint damage tier 1.
-Battery 2196/2218/2196, regressions 487/490 (487/488
-non-external effective). Next candidate prepared: M273
-headless-lite lazy layout. Big foundation decisions parked:
+146 milestones verified (M273 built, parent verification
+pending). Latest: M271 automation, M272 paint damage
+tier 1, M273 headless rendering optimization.
+Battery 2201/2223/2201, regressions 488/492 (488/489
+non-external effective). Big foundation decisions parked:
 WASM, WebGL, shell GUI.
  JIT programme runs in parallel on branch `veyra-jit`
 (Cranelift, Boa fork, feature off): Fase 1-3 committed,

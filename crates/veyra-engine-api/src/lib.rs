@@ -11,12 +11,14 @@ mod capped;
 mod dom;
 mod frames;
 mod network;
+mod rendering;
 
 pub use crate::bidi_nodes::{
     BidiDisownHandle, BidiLocator, BidiNodeError, BidiStartNode, InnerTextMatch,
 };
 
 pub use crate::dom::DomRegistry;
+pub use crate::rendering::RenderingMode;
 pub use crate::frames::{FrameEvent, FrameInfo, FRAME_ID_BASE};
 pub use crate::network::{
     content_type_of, epoch_now, next_request_id, status_text, NetworkEvent, NetworkFetchRecord,
@@ -540,6 +542,9 @@ pub(crate) struct LiveStyle {
     /// M232: DOM-mutation generation the geometry map was
     /// last flushed at (forced-reflow bookkeeping).
     flushed_generation: Cell<u64>,
+    /// M273: geometry may be stale (never laid out, viewport
+    /// moved, or lite deferral) — hook flushes on read.
+    layout_pending: Cell<bool>,
     quirks: Cell<bool>,
     /// M260: shared hook-side style cache, keyed by
     /// (style generation, viewport) — checked BEFORE any
@@ -581,6 +586,7 @@ impl LiveStyle {
             scheme: Cell::new(ColorScheme::Light),
             motion: Cell::new(ReducedMotion::NoPreference),
             flushed_generation: Cell::new(0),
+            layout_pending: Cell::new(true),
             quirks: Cell::new(false),
             cache: RefCell::new(None),
             engine: RefCell::new(StyleEngine::new()),
@@ -1797,6 +1803,9 @@ pub struct Engine {
     /// M271: tab ids with BiDi setBypassCSP on (per-tab,
     /// dies with the tab; CSP only, other policy stays).
     bypass_csp_tabs: HashSet<u64>,
+    /// M273: per-context rendering policy (absent = Normal).
+    rendering_modes: HashMap<String, RenderingMode>,
+    rendering_shared: HashMap<String, rendering::RenderingSharedRc>,
     /// Returned by `layout()` when no document is loaded.
     fallback_tree: LayoutTree,
     /// `false` = scripts are parsed but never executed.
@@ -2247,6 +2256,8 @@ impl Engine {
             cache_disabled_tabs: HashSet::new(),
             offline_tabs: HashSet::new(),
             bypass_csp_tabs: HashSet::new(),
+            rendering_modes: HashMap::new(),
+            rendering_shared: HashMap::new(),
             fallback_tree: LayoutTree { root: None, viewport: LayoutSize::zero() },
             scripts_enabled: true,
             max_script_bytes: DEFAULT_MAX_SCRIPT_BYTES,
@@ -2787,6 +2798,70 @@ impl Engine {
         id
     }
 
+    /// M273 Fase 1: create a context with an opt-in rendering
+    /// policy. Unknown mode strings are rejected by the caller
+    /// via `RenderingMode::parse` before minting.
+    pub fn create_browser_context_with_mode(&mut self, mode: RenderingMode) -> String {
+        let id = self.create_browser_context();
+        let _ = self.set_rendering_mode(&id, mode);
+        id
+    }
+
+    pub fn set_rendering_mode(&mut self, context: &str, mode: RenderingMode) -> Result<(), String> {
+        if !self.context_exists(context) {
+            return Err(format!("no such browser context: {context}"));
+        }
+        self.rendering_modes.insert(context.to_string(), mode);
+        self.rendering_shared_for(context).lite.set(mode.is_lite());
+        if mode.is_lite() && context == self.active_context_id() {
+            self.release_lite_visual();
+        }
+        Ok(())
+    }
+
+    pub fn rendering_mode(&self, context: &str) -> RenderingMode {
+        self.rendering_modes.get(context).copied().unwrap_or_default()
+    }
+
+    pub fn active_rendering_mode(&self) -> RenderingMode {
+        self.rendering_mode(&self.active_context_id())
+    }
+
+    pub(crate) fn rendering_shared_for(&mut self, context: &str) -> rendering::RenderingSharedRc {
+        let lite = self.rendering_mode(context).is_lite();
+        let shared = self.rendering_shared.entry(context.to_string()).or_default().clone();
+        shared.lite.set(lite);
+        shared
+    }
+
+    /// (deferred, forced) layout counters for a context (M273).
+    pub fn rendering_counters(&self, context: &str) -> (u64, u64) {
+        self.rendering_shared.get(context)
+            .map(|s| (s.deferred.get(), s.forced.get()))
+            .unwrap_or((0, 0))
+    }
+
+    /// M273 Fase 3/4: shared counters for the active context.
+    fn active_rendering_shared(&mut self) -> rendering::RenderingSharedRc {
+        let ctx = self.active_context_id();
+        self.rendering_shared_for(&ctx)
+    }
+
+    /// M273 Fase 3: in lite, visual state has no consumer
+    /// between explicit outputs — drop compositor + display
+    /// list so retained raster memory is released. Next
+    /// output rebuilds from layout (authoritative path).
+    fn release_lite_visual(&mut self) {
+        if self.active_rendering_mode().is_lite() {
+            self.compositor = None;
+            self.compositor_dirty = true;
+            self.paint_engine.clear_cache();
+        }
+    }
+
+    /// Whether a compositor is currently allocated (M273).
+    pub fn compositor_allocated(&self) -> bool { self.compositor.is_some() }
+
     /// Dispose a browser context (M42): close its tabs, forget
     /// the id, drop its cookie jar + HTTP cache. The default
     /// context and unknown ids are errors. A tab that cannot
@@ -2820,6 +2895,8 @@ impl Engine {
         // leaked — its tabs are closed, so nothing can read
         // them again, but the maps held them forever until
         // `clear_data`.
+        self.rendering_modes.remove(id);
+        self.rendering_shared.remove(id);
         self.fetched_sheets.remove(id);
         self.emulation.borrow_mut().prune_context(id);
         self.script_sources.remove(id);
@@ -4363,12 +4440,26 @@ impl Engine {
     let flush_style_generation = runtime.style_generation();
     let flush_geometry = Rc::clone(geometry_map);
     let flush_scroll = runtime.scroll_maps();
+    // M273: shared lite flag + counters for this context.
+    let flush_rendering = self.rendering_shared_for(&ctx_id);
+    style_live.viewport.set((self.layout_engine.viewport.width, self.layout_engine.viewport.height));
     let layout_hook: LayoutHook = Rc::new(move |node: &NodeRef| {
         let generation = flush_generation.get();
-        if generation != flush_live.flushed_generation.get()
-            && flush_live.root_ptr.get() == Rc::as_ptr(&flush_root) as usize
-            && flush_live.root_ptr.get() != 0
+        if (generation != flush_live.flushed_generation.get()
+            || flush_live.layout_pending.get())
+            && (flush_live.root_ptr.get() == Rc::as_ptr(&flush_root) as usize
+                || flush_live.root_ptr.get() == 0)
         {
+            // M273 hook-force: first geometry read in lite
+            // (or after viewport move) flushes style+layout
+            // synchronously from shared state. Reentrancy:
+            // same M232 path — no Engine borrow held, DOM
+            // node borrows are scoped inside helpers.
+            flush_live.root_ptr.set(Rc::as_ptr(&flush_root) as usize);
+            flush_live.layout_pending.set(false);
+            if flush_rendering.lite.get() {
+                flush_rendering.forced.set(flush_rendering.forced.get() + 1);
+            }
             flush_live.flushed_generation.set(generation);
             // M260: reuse the shared cached style map when
             // the style generation matches (a preceding
@@ -4454,7 +4545,7 @@ impl Engine {
             rect.height,
         ))
     });
-    runtime.set_layout_hook(layout_hook);
+    runtime.set_layout_hook(layout_hook.clone());
     // M88: the scroll hook — the ONLY write path from
     // JS into the engine's scroll state. The closure
     // captures the runtime's shared `ScrollMaps` and
@@ -4518,9 +4609,11 @@ impl Engine {
     let style_generation = runtime.style_generation();
     let style_hook: StyleHook = Rc::new(move |node: &NodeRef| {
         let key = Rc::as_ptr(node) as usize;
-        if style_live.root_ptr.get() == Rc::as_ptr(&style_root) as usize {
+        if style_live.root_ptr.get() == Rc::as_ptr(&style_root) as usize
+            || style_live.root_ptr.get() == 0
+        {
             let generation = style_generation.get();
-            if generation != 0 {
+            if generation != 0 || style_live.root_ptr.get() == 0 {
                 // M260: cache (generation+viewport) first;
                 // the fingerprint walk runs only inside
                 // ensure_style_cache on a generation miss.
@@ -4615,7 +4708,10 @@ impl Engine {
     let geometry_map = Rc::clone(geometry_map);
     let scroll_maps = runtime.scroll_maps();
     let hit_root = doc_root.clone();
+    let hit_layout_hook = layout_hook.clone();
     let hit_test_hook: HitTestHook = Rc::new(move |x, y| {
+        // M273: elementFromPoint is a geometry boundary.
+        let _ = hit_layout_hook(&hit_root);
         crate::dom::hit_test(
             &geometry_map.borrow(),
             &scroll_maps.adjust.borrow(),
@@ -5924,10 +6020,30 @@ impl Engine {
             .as_ref()
             .map(|c| (c.last_raster_pixels, c.total_raster_pixels))
             .unwrap_or((0, 0));
+        let shared = self.rendering_shared.get(&self.active_context_id());
+        let g = |f: fn(&rendering::RenderingShared) -> u64| shared.map(|r| f(r)).unwrap_or(0) as f64;
+        // Process RSS (honest process-level, NOT per-context).
+        let rss_mb = std::fs::read_to_string("/proc/self/status").ok()
+            .and_then(|t| t.lines().find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<f64>().ok()))
+            .map(|kb| kb / 1024.0).unwrap_or(0.0);
         vec![
             ("Documents".to_string(), (frames + 1) as f64),
             ("Frames".to_string(), (frames + 1) as f64),
             ("Nodes".to_string(), nodes as f64),
+            ("LayoutDeferred".to_string(), g(|s| s.deferred.get())),
+            ("LayoutForced".to_string(), g(|s| s.forced.get())),
+            ("LayoutForcedOutput".to_string(), g(|s| s.forced_output.get())),
+            ("LayoutExecution".to_string(), self.layout_engine.layout_count as f64),
+            ("PaintExecution".to_string(), g(|s| s.paint_exec.get())),
+            ("PaintSkipped".to_string(), g(|s| s.paint_skipped.get())),
+            ("CompositingExecution".to_string(), g(|s| s.composite_exec.get())),
+            ("CompositingSkipped".to_string(), g(|s| s.composite_skipped.get())),
+            ("RenderingCpuMs".to_string(), g(|s| s.cpu_ns.get()) / 1e6),
+            ("CompositorAllocated".to_string(), if self.compositor.is_some() { 1.0 } else { 0.0 }),
+            ("DisplayListRetained".to_string(), if self.paint_engine.display_list().is_some() { 1.0 } else { 0.0 }),
+            ("ProcessRssMb".to_string(), rss_mb),
             ("LastRasterPixels".to_string(), last_raster as f64),
             ("TotalRasterPixels".to_string(), total_raster as f64),
         ]
@@ -6098,6 +6214,23 @@ impl Engine {
     /// verified by the M35 regression test in `tests/js.rs`), so
     /// this costs nothing on the common path.
     fn layout_before_js(&mut self) {
+        // M273 Fase 2: headless-lite defers layout before JS;
+        // geometry APIs force it synchronously via the layout
+        // hook (M232 flush). Normal/headless unchanged.
+        if self.active_rendering_mode().is_lite() {
+            if self.layout_engine.dirty {
+                let ctx = self.active_context_id();
+                let shared = self.rendering_shared_for(&ctx);
+                shared.deferred.set(shared.deferred.get() + 1);
+            }
+            return;
+        }
+        self.force_layout();
+    }
+
+    /// Unconditional layout flush for non-JS boundaries
+    /// (hit-test, mouse dispatch, output) — never deferred.
+    fn force_layout(&mut self) {
         let (w, h) = (
             self.layout_engine.viewport.width,
             self.layout_engine.viewport.height,
@@ -7377,7 +7510,7 @@ impl Engine {
             return Vec::new();
         };
         let root = doc.root.clone();
-        self.layout_before_js();
+        self.force_layout();
         // Clone the active tab's map Rc first (M41): the map
         // lives in the tab's `TabJs`, not on the engine. Bind
         // the result to a local — a tail-expression borrow of
@@ -7570,7 +7703,7 @@ impl Engine {
         click_count: i32,
         modifiers: u32,
     ) {
-        self.layout_before_js();
+        self.force_layout();
         let (target, frame, x, y) = match self.hit_in_frame(frame, x, y) {
             Some(hit) => hit,
             None => {
@@ -12630,6 +12763,10 @@ impl Engine {
             })
             .collect();
         for (tab_id, tab) in self.js_runtimes.iter_mut() {
+            if tab.style_live.viewport.get() != (width, height) {
+                tab.style_live.viewport.set((width, height));
+                tab.style_live.layout_pending.set(true);
+            }
             if let Some(mut rt) = tab.runtime_mut() {
                 rt.set_viewport(width, height);
                 // M232/M250: matchMedia preferences, per tab
@@ -12677,11 +12814,13 @@ impl Engine {
         // tree. Read-only lookup (`tab_js_ref`) — no runtime
         // is minted here; a tab with no runtime has no maps.
         let geometry_map = self.tab_js().geometry_map.clone();
+        let style_live = self.tab_js().style_live.clone();
         let scroll_maps = self
             .tab_js_ref(self.browser.active_tab().id)
             .and_then(|tab| tab.runtime_ref())
             .map(|rt| rt.scroll_maps());
         let layout_count_before = self.layout_engine.layout_count;
+        let layout_shared = self.rendering_shared.get(&self.active_context_id()).cloned();
         if self.browser.active_tab().document.is_none() || self.style_map.is_none() {
             return &self.fallback_tree;
         }
@@ -12697,9 +12836,13 @@ impl Engine {
         // via `tree()` below. Returning the `layout()` value
         // directly would keep `layout_engine` borrowed and make
         // the count unreadable (E0503).
+        let layout_t0 = Instant::now();
         let _ = layout_engine.layout(doc, styles, version, measurer);
+        let layout_elapsed = layout_t0.elapsed();
         let tree = layout_engine.tree().unwrap_or(fallback_tree);
         if layout_engine.layout_count != layout_count_before {
+            if let Some(shared) = &layout_shared { shared.add_cpu(layout_elapsed); }
+            style_live.layout_pending.set(false);
             crate::dom::refresh_geometry_map(&geometry_map, tree);
             if let Some(maps) = &scroll_maps {
                 let viewport = (
@@ -12799,6 +12942,11 @@ impl Engine {
                 self.mark_paint_dirty();
             }
         }
+        let paint_rebuild = self.layout_engine.tree()
+            .map(|t| self.paint_engine.will_rebuild(t))
+            .unwrap_or(true);
+        let shared = self.active_rendering_shared();
+        let t0 = Instant::now();
         let Engine {
             layout_engine,
             paint_engine,
@@ -12806,7 +12954,12 @@ impl Engine {
             ..
         } = self;
         let tree = layout_engine.tree().unwrap_or(fallback_tree);
-        paint_engine.paint(tree, &FallbackMeasurer)
+        let list = paint_engine.paint(tree, &FallbackMeasurer);
+        if paint_rebuild {
+            rendering::RenderingShared::bump(&shared.paint_exec);
+            shared.add_cpu(t0.elapsed());
+        }
+        list
     }
 
     /// Rasterize the active document at `width` × `height` and
@@ -12818,7 +12971,9 @@ impl Engine {
         let list = self.paint().clone();
         let mut rasterizer = TinySkiaRasterizer::new();
         let pixmap = rasterizer.rasterize(&list);
-        Some(encode_png(&pixmap))
+        let png = encode_png(&pixmap);
+        self.release_lite_visual();
+        Some(png)
     }
 
     /// No rasterizer without the `skia` feature: always `None`.
@@ -12920,6 +13075,12 @@ impl Engine {
     /// dirty. Never re-rasterizes layers whose content did not
     /// change.
     pub fn composite(&mut self) -> Option<FrameOutput> {
+        if self.active_rendering_mode().is_lite() {
+            let shared = self.active_rendering_shared();
+            rendering::RenderingShared::bump(&shared.paint_skipped);
+            rendering::RenderingShared::bump(&shared.composite_skipped);
+            return None;
+        }
         self.ensure_compositor();
         let now = Instant::now();
         self.compositor.as_mut()?.composite(now)
@@ -12927,8 +13088,13 @@ impl Engine {
 
     /// Composite immediately, ignoring the scheduler.
     pub fn composite_now(&mut self) -> FrameOutput {
+        let shared = self.active_rendering_shared();
+        if self.active_rendering_mode().is_lite() {
+            rendering::RenderingShared::bump(&shared.forced_output);
+        }
+        let t0 = Instant::now();
         self.ensure_compositor();
-        match self.compositor.as_mut() {
+        let out = match self.compositor.as_mut() {
             Some(c) => c.composite_now(),
             None => FrameOutput {
                 pixmap: Pixmap::new(1, 1),
@@ -12937,7 +13103,12 @@ impl Engine {
                 damage: Vec::new(),
                 frame_index: 0,
             },
-        }
+        };
+        rendering::RenderingShared::bump(&shared.composite_exec);
+        shared.add_cpu(t0.elapsed());
+        // Fase 3: no retained visual state in lite between outputs.
+        self.release_lite_visual();
+        out
     }
 
     /// Composite a frame at `width` × `height` and return PNG bytes.
@@ -13232,6 +13403,16 @@ impl Engine {
                 };
             }
         }
+        // M273 Fase 3: lite + scroll maps = maps are truth;
+        // compositor sync deferred to next visual output
+        // (ensure_compositor re-applies offsets). No alloc.
+        if self.active_rendering_mode().is_lite() && maps_answer.is_some() {
+            let shared = self.active_rendering_shared();
+            rendering::RenderingShared::bump(&shared.paint_skipped);
+            rendering::RenderingShared::bump(&shared.composite_skipped);
+            self.compositor_dirty = true;
+            return maps_answer.unwrap();
+        }
         self.ensure_compositor();
         if is_doc_el {
             if let Some(compositor) = self.compositor.as_mut() {
@@ -13266,6 +13447,13 @@ impl Engine {
         {
             veyra_js::apply_document_scroll(&maps, x, y);
             let (cx, cy) = maps.doc_offset.get();
+            if self.active_rendering_mode().is_lite() {
+                let shared = self.active_rendering_shared();
+                rendering::RenderingShared::bump(&shared.paint_skipped);
+                rendering::RenderingShared::bump(&shared.composite_skipped);
+                self.compositor_dirty = true;
+                return true;
+            }
             self.ensure_compositor();
             if let Some(compositor) = self.compositor.as_mut() {
                 if compositor.set_document_scroll(cx, cy) {
@@ -13375,6 +13563,12 @@ impl Engine {
 
     /// Request a frame (scheduler-driven compositing).
     pub fn request_frame(&mut self) {
+        if self.active_rendering_mode().is_lite() {
+            let shared = self.active_rendering_shared();
+            rendering::RenderingShared::bump(&shared.paint_skipped);
+            rendering::RenderingShared::bump(&shared.composite_skipped);
+            return;
+        }
         self.ensure_compositor();
         if let Some(c) = self.compositor.as_mut() {
             c.request_frame();

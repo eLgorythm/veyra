@@ -3665,7 +3665,16 @@ impl Connection {
                         ));
                     }
                 }
-                match self.state.actor.create_browser_context().await {
+                // M273: opt-in extension param; unknown = error.
+                let mode = match params.get("veyraRenderingMode") {
+                    None => veyra_engine_api::RenderingMode::Normal,
+                    Some(Value::String(m)) => match veyra_engine_api::RenderingMode::parse(m) {
+                        Ok(mode) => mode,
+                        Err(e) => return Err((INVALID_PARAMS, e)),
+                    },
+                    Some(_) => return Err((INVALID_PARAMS, "veyraRenderingMode must be a string".to_string())),
+                };
+                match self.state.actor.create_browser_context_with_mode(mode).await {
                     Some(id) => Ok((json!({ "browserContextId": id }), vec![])),
                     None => Err((
                         INVALID_REQUEST,
@@ -7536,6 +7545,20 @@ impl Connection {
                     None => vec![],
                 };
                 Ok((json!({}), extra))
+            }
+            // M273 extension: opt-in rendering policy per context.
+            "Veyra.setRenderingMode" => {
+                let ctx = params.get("browserContextId").and_then(Value::as_str).unwrap_or("default").to_string();
+                let mode_str = params.get("mode").and_then(Value::as_str).unwrap_or("");
+                let mode = match veyra_engine_api::RenderingMode::parse(mode_str) {
+                    Ok(m) => m,
+                    Err(e) => return Err((INVALID_PARAMS, e)),
+                };
+                match self.state.actor.set_rendering_mode(ctx, mode).await {
+                    Some(Ok(())) => Ok((json!({}), vec![])),
+                    Some(Err(e)) => Err((INVALID_PARAMS, e)),
+                    None => Err((INVALID_REQUEST, "DevTools server is shutting down".to_string())),
+                }
             }
             "Performance.disable" => {
                 if let Some(session) = self.session_mut(&session_key) {
