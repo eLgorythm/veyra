@@ -25,7 +25,7 @@ pub fn validate_instruction_bounds(
             |StoreInt32{dst,..}|StoreFloat{dst,..}|StoreDouble{dst,..}
             |StoreUndefined{dst}|StoreNull{dst}|StoreNan{dst}|StoreEmptyObject{dst}|StoreTrue{dst}|StoreFalse{dst}
             |PopIntoRegister{dst}|SetRegisterFromAccumulator{dst} => ok(dst),
-            Add{dst,lhs,rhs}|Sub{dst,lhs,rhs}|Mul{dst,lhs,rhs}|Div{dst,lhs,rhs}
+            Add{dst,lhs,rhs}|Sub{dst,lhs,rhs}|Mul{dst,lhs,rhs}|Div{dst,lhs,rhs}|Mod{dst,lhs,rhs}
             |LessThan{dst,lhs,rhs}|LessThanOrEq{dst,lhs,rhs}
             |GreaterThan{dst,lhs,rhs}|GreaterThanOrEq{dst,lhs,rhs}
             |Eq{dst,lhs,rhs}|StrictEq{dst,lhs,rhs}
@@ -41,7 +41,8 @@ pub fn validate_instruction_bounds(
             |JumpIfNotEqual{address,lhs,rhs} =>
                 ok(lhs) && ok(rhs) && pcs.contains(&(address.as_u32() as usize)),
             GetArgument{index,dst} => usize::from(*index) < MAX_ARGS && ok(dst),
-            GetPropertyByName{dst,value,..} => ok(dst) && ok(value),
+            GetPropertyByName{dst,value,..}|GetLengthProperty{dst,value,..} => ok(dst) && ok(value),
+            GetPropertyByValue{dst,key,receiver,object} => ok(dst) && ok(key) && ok(receiver) && ok(object),
             SetPropertyByName{value,object,..} => ok(value) && ok(object),
             // JIT-26: name_index itself is validated in guard_check
             // (has the code block) and again by the fork helper's
@@ -94,7 +95,7 @@ pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_ar
         let ins = &instrs[i].1;
         use Instruction::*;
         let (reads, write): (Vec<usize>, Option<(usize, bool)>) = match ins {
-            Add{dst,lhs,rhs}|Sub{dst,lhs,rhs}|Mul{dst,lhs,rhs}|Div{dst,lhs,rhs} =>
+            Add{dst,lhs,rhs}|Sub{dst,lhs,rhs}|Mul{dst,lhs,rhs}|Div{dst,lhs,rhs}|Mod{dst,lhs,rhs} =>
                 (vec![reg(*lhs),reg(*rhs)], Some((reg(*dst), st.may[reg(*lhs)]||st.may[reg(*rhs)]))),
             LessThan{dst,lhs,rhs}|LessThanOrEq{dst,lhs,rhs}|GreaterThan{dst,lhs,rhs}
             |GreaterThanOrEq{dst,lhs,rhs}|Eq{dst,lhs,rhs}|NotEq{dst,lhs,rhs} =>
@@ -126,6 +127,14 @@ pub(crate) fn guard_check(cb: &CodeBlock, entry_pc: u32, mask_regs: u64, mask_ar
             // JIT-23: receiver may be masked (object root); result
             // is numeric-or-deopt in native, so write is unmasked.
             GetPropertyByName{dst,..} => (vec![], Some((reg(*dst), false))),
+            // JIT-27b: length receiver may be masked (array/string/
+            // object root); result numeric-or-deopt, write unmasked.
+            GetLengthProperty{dst,..} => (vec![], Some((reg(*dst), false))),
+            // JIT-27b: receiver/object/key may all be masked; a
+            // masked key deopts in the helper instead of bailing
+            // compile, so a sometimes-numeric key stays native on
+            // numeric calls. Write unmasked.
+            GetPropertyByValue{dst,..} => (vec![], Some((reg(*dst), false))),
             // JIT-25: receiver+value may be masked; no destination.
             SetPropertyByName{..} => (vec![], None),
             // JIT-26: same for DefineOwn.

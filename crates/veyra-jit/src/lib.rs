@@ -14,7 +14,7 @@ mod tierup;
 pub use compile::{compile, compile_osr, compile_osr_masked, Compiled};
 pub use gc::{FORCES, LAST_ROOT_ACC, LAST_ROOT_ARGS, LAST_ROOT_REGS, SAFEPOINTS, SAFEPOINT_INTERVAL};
 pub use guard::validate_instruction_bounds;
-pub use helper::{DEFINE_PROPERTY_CALLS, HELPER_CALLS, PROPERTY_CALLS, SET_PROPERTY_CALLS};
+pub use helper::{DEFINE_PROPERTY_CALLS, HELPER_CALLS, INDEX_CALLS, LENGTH_CALLS, MOD_CALLS, PROPERTY_CALLS, SET_PROPERTY_CALLS};
 pub use tierup::{register_hook, tier_up_hook, TierUp, COMPILES, NAME_TABLE_BUILDS, RUNS};
 
 pub const OSR_THRESHOLD: u64 = 1000;
@@ -1380,6 +1380,177 @@ mod tests {
         assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=i;}return s;} f(10);"), 45.0);
         assert_eq!(COMPILES.load(Ordering::SeqCst),0,"cold compiles");
         assert_eq!(ret_scans()-r0,0,"cold ret_pc scans");
+        assert_eq!(boa_engine::jit_internals::helper_roots_live(), 0, "roots live 0");
+    }
+
+    #[test]
+    fn jit27b_length_index_cases() {
+        use std::sync::atomic::Ordering;
+        register_hook();
+        let reset = || { for st in [&COMPILES,&RUNS,&SAFEPOINTS,&FORCES,&HELPER_CALLS,&PROPERTY_CALLS,&SET_PROPERTY_CALLS,&DEFINE_PROPERTY_CALLS,&LENGTH_CALLS,&INDEX_CALLS,&MOD_CALLS] { st.store(0, Ordering::SeqCst); } };
+        let scans = || boa_engine::jit_internals::PROPERTY_SCANS.load(Ordering::SeqCst);
+        // Length 1: array length-only native; scan-flag fix proof
+        // (has_ic table built, LENGTH counter rises, not silent
+        // deopt into blacklist), re-entry x10.
+        reset(); let s0 = scans();
+        let v = eval("function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a.length;}return s;} let a=[1,2,3];let t=0;for(let k=0;k<10;k++){t+=f(20000,a);} t;");
+        println!("jit27b len-array v={v} compiles={} runs={} length={} scans={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), LENGTH_CALLS.load(Ordering::SeqCst), scans()-s0);
+        assert_eq!(v, 600000.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1);
+        assert_eq!(RUNS.load(Ordering::SeqCst),10,"length re-entry runs=10");
+        assert!(LENGTH_CALLS.load(Ordering::SeqCst) > 190000, "length helper per read");
+        assert_eq!(scans()-s0,1,"length-only scan once");
+        // Length 2: string primitive entry root native.
+        reset();
+        assert_eq!(eval("function f(n,s){let t=0;for(let i=0;i<n;i++){t+=s.length;}return t;} f(20000,'abcd');"), 80000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),1);
+        assert!(LENGTH_CALLS.load(Ordering::SeqCst) > 18000, "string length native");
+        // Length 3: own + inherited numeric ordinary native.
+        reset();
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.length;}return s;} f(20000,{length:7});"), 140000.0);
+        assert!(LENGTH_CALLS.load(Ordering::SeqCst) > 18000, "own length native");
+        reset();
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.length;}return s;} f(20000,Object.create({length:9}));"), 180000.0);
+        assert!(LENGTH_CALLS.load(Ordering::SeqCst) > 18000, "inherited length native");
+        // Length 4: accessor deopt exact, getter count + this,
+        // blacklist K=3, no repeated compile.
+        reset();
+        let v = eval("let c=0;let o={v:2,get length(){c++;return this.v;}};function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.length;}return s;} f(20000,o)+c;");
+        assert_eq!(v, 60000.0); assert_eq!(RUNS.load(Ordering::SeqCst),3,"accessor blacklist K=3");
+        assert_eq!(COMPILES.load(Ordering::SeqCst),1);
+        reset();
+        assert_eq!(eval("let c=0;let p={get length(){c++;return 3;}};let o=Object.create(p);function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.length;}return s;} f(20000,o)+c;"), 80000.0);
+        // Length 5: non-numeric / missing deopt exact.
+        reset();
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){if(o.length>0)s++;}return s;} f(20000,{length:'10'});"), 20000.0);
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){if(o.length===undefined)s++;}return s;} f(20000,{});"), 20000.0);
+        // Length 6: null/undefined receiver throws exact.
+        for recv in ["null", "undefined"] {
+            let mut ctx = Context::default();
+            ctx.eval(Source::from_bytes("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.length;}return s;}")).unwrap();
+            assert!(ctx.eval(Source::from_bytes(format!("f(20000,{recv});").as_bytes())).is_err(), "{recv} length throws");
+        }
+        // Length 7: proxy trap / typed array / function arity /
+        // arguments / Map / Date deopt exact, never native result.
+        reset();
+        assert_eq!(eval("let c=0;let p=new Proxy({length:2},{get(t,k){c++;return t[k];}});function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o.length;}return s;} f(20000,p)+c;"), 60000.0);
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a.length;}return s;} f(20000,new Uint8Array(6));"), 120000.0);
+        assert_eq!(eval("function g(a,b,c){return a;}function f(n,g){let s=0;for(let i=0;i<n;i++){s+=g.length;}return s;} f(20000,g);"), 60000.0);
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=arguments.length;}return s;} f(20000,1,2,3);"), 80000.0);
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){if(o.length===undefined)s++;}return s;} f(20000,new Map())+f(20000,new Date(0));"), 40000.0);
+        // Length 8: mutation mid-loop visible, holey + frozen native.
+        reset();
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a.length;if(i===10000)a.length=1;}return s;} f(20000,[1,2,3]);"), 40002.0);
+        assert!(LENGTH_CALLS.load(Ordering::SeqCst) > 9000, "length native before mutation deopt");
+        reset();
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a.length;}return s;} f(20000,[1,,3])+f(20000,Object.freeze([1,2]));"), 100000.0);
+        assert!(LENGTH_CALLS.load(Ordering::SeqCst) > 36000, "holey+frozen length native");
+        // Length 9: dead-branch length no longer bails the loop.
+        reset();
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){if(n<0)s+=a.length;s+=i;}return s;} f(20000,[1,2,3]);"), 199990000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),1,"dead-branch length compiles");
+        // Index 1: dense a[1], a[i%3] with Mod, canonical loop.
+        reset();
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a[1];}return s;} f(20000,[10,20,30]);"), 400000.0);
+        assert!(INDEX_CALLS.load(Ordering::SeqCst) > 18000, "dense index native");
+        reset();
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a[i%3];}return s;} f(20000,[10,20,30]);"), 399990.0);
+        assert!(INDEX_CALLS.load(Ordering::SeqCst) > 18000 && MOD_CALLS.load(Ordering::SeqCst) > 18000, "index+mod native");
+        reset();
+        let v = eval("let a=[];for(let i=0;i<20000;i++){a.push(i%7);}function f(a){let s=0;for(let i=0;i<a.length;i++){s+=a[i];}return s;} f(a);");
+        println!("jit27b canonical v={v} compiles={} runs={} length={} index={}", COMPILES.load(Ordering::SeqCst), RUNS.load(Ordering::SeqCst), LENGTH_CALLS.load(Ordering::SeqCst), INDEX_CALLS.load(Ordering::SeqCst));
+        assert_eq!(v, 59997.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1);
+        assert!(LENGTH_CALLS.load(Ordering::SeqCst) > 18000 && INDEX_CALLS.load(Ordering::SeqCst) > 18000, "canonical native");
+        assert_eq!(eval("function f(a){let s=0;for(let i=0;i<a.length;i++){s+=a[i];}return s;} let t=0;for(let k=0;k<200;k++){t+=f([1,2,3,4,5]);} t;"), 3000.0);
+        // Index 2: hole / proto element / sparse deopt exact.
+        reset();
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){if(a[1]===undefined)s++;}return s;} f(20000,[1,,3]);"), 20000.0);
+        assert_eq!(eval("let a=[1,,3];a.__proto__={1:42};function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a[1];}return s;} f(20000,a);"), 840000.0);
+        assert_eq!(eval("let a=[10,20,30];delete a[1];function f(n,a){let s=0;for(let i=0;i<n;i++){if(a[1]===undefined)s++;}return s;} f(20000,a);"), 20000.0);
+        // Index 3: oob / negative / -0 native / float / NaN /
+        // 2^32-1 / string key / object key toPrimitive exact.
+        reset();
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){if(a[99]===undefined)s++;if(a[-1]===undefined)s++;}return s;} f(20000,[10,20,30]);"), 40000.0);
+        reset();
+        assert_eq!(eval("function f(n,a,k){let s=0;for(let i=0;i<n;i++){s+=a[k];}return s;} f(20000,[10,20,30],-0);"), 200000.0);
+        assert!(INDEX_CALLS.load(Ordering::SeqCst) > 18000, "-0 key native index 0");
+        assert_eq!(eval("let a=[10,20,30];a['1.5']=8;function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a[1.5];}return s;} f(20000,a);"), 160000.0);
+        assert_eq!(eval("function f(n,a,k){let s=0;for(let i=0;i<n;i++){if(a[k]===undefined)s++;}return s;} f(20000,[10,20],NaN);"), 20000.0);
+        assert_eq!(eval("let a=[10,20];a[4294967295]=7;function f(n,a,k){let s=0;for(let i=0;i<n;i++){s+=a[k];}return s;} f(20000,a,4294967295);"), 140000.0);
+        assert_eq!(eval("function f(n,a,k){let s=0;for(let i=0;i<n;i++){s+=a[k];}return s;} f(20000,[10,20,30],'1');"), 400000.0);
+        assert_eq!(eval("let c=0;let k={[Symbol.toPrimitive](){c++;return 1;}};function f(n,a,k){let s=0;for(let i=0;i<n;i++){s+=a[k];}return s;} f(20000,[10,20,30],k)+c;"), 420000.0);
+        // Index 4: element kinds exact, identity not numeric.
+        reset();
+        assert_eq!(eval("let o={};let a=[o];function f(n,a,o){let s=0;for(let i=0;i<n;i++){if(a[0]===o)s++;}return s;} f(20000,a,o);"), 20000.0);
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){if(a[0]>0)s++;}return s;} f(20000,['10']);"), 20000.0);
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){if(a[0]===true)s++;if(a[1]===null)s++;if(a[2]===undefined)s++;}return s;} f(20000,[true,null,undefined]);"), 60000.0);
+        reset();
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){if(a[0]!==a[0])s++;}return s;} f(20000,[NaN]);"), 20000.0);
+        // NaN element: helper canonicalizes (never aliases masked),
+        // exact result; the bytecode Move of the NaN trips the
+        // existing back-edge NaN guard, so deopt+blacklist exact
+        // like a NaN property read today.
+        assert_eq!(RUNS.load(Ordering::SeqCst),3,"NaN element deopt blacklist exact");
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){if((1/a[0])<0)s++;}return s;} f(20000,[-0]);"), 20000.0);
+        // Index 5: ordinary / string / typed / proxy / arguments.
+        reset();
+        assert_eq!(eval("function f(n,o){let s=0;for(let i=0;i<n;i++){s+=o[2];}return s;} f(20000,{2:33});"), 660000.0);
+        assert_eq!(eval("function f(n,s){let t=0;for(let i=0;i<n;i++){if(s[1]>'a')t++;}return t;} f(20000,'abcd');"), 20000.0);
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a[1];}return s;} f(20000,new Uint8Array([5,6]));"), 120000.0);
+        assert_eq!(eval("let c=0;let p=new Proxy([10,20],{get(t,k){c++;return t[k];}});function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a[1];}return s;} f(20000,p)+c;"), 420000.0);
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=arguments[1];}return s;} f(20000,7);"), 140000.0);
+        // Index 6: mutation visible; dense->sparse deopt exact.
+        reset();
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a[0];if(i===10000)a[0]=100;}return s;} f(20000,[10,20]);"), 1099910.0);
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){if(a[1]===20)s++;if(i===10000)delete a[1];}return s;} f(20000,[10,20,30]);"), 10001.0);
+        // Index 7: key type changes between calls, compiles stays 1.
+        reset();
+        // Key local changes type mid-loop: may-mask guard compiles
+        // once, native on numeric key, deopt exact on string key.
+        assert_eq!(eval("function f(n,a,ks){let s=0;let k=1;for(let i=0;i<n;i++){if(i===10000)k=ks;s+=a[k];}return s;} f(20000,[10,20,30],'1');"), 400000.0);
+        // Post-deopt re-entry sees k masked, a second mask variant
+        // compiles (existing cache key); exact either way.
+        assert!(COMPILES.load(Ordering::SeqCst) >= 1 && COMPILES.load(Ordering::SeqCst) <= 2, "key-type change compiles<=2 mask variants");
+        assert!(INDEX_CALLS.load(Ordering::SeqCst) > 9000, "index native before key deopt");
+        // Arg key numeric vs string is a mask variant (existing
+        // cache key), exact either way.
+        assert_eq!(eval("function f(n,a,k){let s=0;for(let i=0;i<n;i++){s+=a[k];}return s;} f(20000,[10,20,30],1)+f(20000,[10,20,30],'1');"), 800000.0);
+        // Mod 1: signs, fraction, NaN, Infinity, -0, large exact.
+        reset();
+        assert_eq!(eval("function f(n){let s=0;let a=5;let b=3;let c=-3;let d=5.5;let e=2;for(let i=0;i<n;i++){s+=(a%b)+(-a%b)+(a%c)+(d%e);}return s;} f(20000);"), 70000.0);
+        assert!(MOD_CALLS.load(Ordering::SeqCst) > 72000, "mod helper per op");
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){if((5%0)!==(5%0))s++;if((Infinity%3)!==(Infinity%3))s++;s+=5%Infinity;}return s;} f(20000);"), 140000.0);
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){if((1/(-4%2))<0)s++;}return s;} f(20000);"), 20000.0);
+        let big = eval("1e20%7;");
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=1e20%7;}return s;} f(20000);"), big * 20000.0);
+        reset();
+        assert_eq!(eval("function f(n){let s=0;for(let i=0;i<n;i++){s+=i%7;}return s;} f(20000);"), 59997.0);
+        assert!(MOD_CALLS.load(Ordering::SeqCst) > 18000, "mod loop native");
+        // Mod 2: masked operand still bails, coercion exact.
+        reset();
+        assert_eq!(eval("function f(n,x){let s=0;for(let i=0;i<n;i++){s+=x%2;}return s;} f(20000,'5');"), 20000.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),0,"masked mod bails");
+        // General: re-entry x10 length+index+mod, RuntimeLimit,
+        // constructor, A16/StrictEq, cold, roots.
+        reset();
+        let v = eval("function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a[i%3]+a.length;}return s;} let t=0;for(let k=0;k<10;k++){t+=f(20000,[10,20,30]);} t;");
+        assert_eq!(v, 4599900.0); assert_eq!(COMPILES.load(Ordering::SeqCst),1);
+        assert_eq!(RUNS.load(Ordering::SeqCst),10,"length+index+mod re-entry");
+        reset();
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes("function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a[i%3]+a.length;}return s;}")).unwrap();
+        assert_eq!(ctx.eval(Source::from_bytes("f(20000,[10,20,30]);")).unwrap().as_number().unwrap(), 459990.0);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(5000);
+        assert!(ctx.eval(Source::from_bytes("f(20000,[10,20,30]);")).is_err(), "tight limit throws");
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        assert_eq!(ctx.eval(Source::from_bytes("f(20000,[10,20,30]);")).unwrap().as_number().unwrap(), 459990.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),1,"budget variant compiles=1");
+        reset();
+        assert_eq!(eval("function C(n,a){let s=0;for(let i=0;i<n;i++){s+=a.length+a[i%2];}return {s:s};} let t=0;for(let k=0;k<10;k++){t+=new C(20000,[10,20]).s;} t;"), 3400000.0);
+        assert_eq!(eval("function f(x,y){let s=0;for(let i=0;i<20000;i++){if(x===y)s++;if(x)s+=2;}return s;} f(null,null)+f(false,false);"), 40000.0);
+        reset();
+        assert_eq!(eval("function f(n,a){let s=0;for(let i=0;i<n;i++){s+=a.length+a[i%3];}return s;} f(10,[10,20,30]);"), 220.0);
+        assert_eq!(COMPILES.load(Ordering::SeqCst),0,"cold compiles");
+        assert_eq!(LENGTH_CALLS.load(Ordering::SeqCst) + INDEX_CALLS.load(Ordering::SeqCst) + MOD_CALLS.load(Ordering::SeqCst), 0, "cold counters");
         assert_eq!(boa_engine::jit_internals::helper_roots_live(), 0, "roots live 0");
     }
 

@@ -7,7 +7,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use std::collections::HashMap;
 use crate::gc::{jit_safepoint, SAFEPOINT_INTERVAL};
-use crate::helper::{jit_alloc, jit_define_property, jit_get_property, jit_set_property};
+use crate::helper::{jit_alloc, jit_define_property, jit_get_index, jit_get_length, jit_get_property, jit_mod, jit_set_property};
 use crate::guard::validate_instruction_bounds;
 use crate::deadalloc::dead_alloc_sites;
 use crate::{register_file_len, DEOPT_SLOT, MAX_ARGS, MAX_BYTECODE_BYTES, MAX_REGISTERS, SAFEPOINT_SLOT, STACK_SLOTS};
@@ -76,14 +76,14 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
         use Instruction::*;
         match ins {
             StoreZero{..}|StoreOne{..}|StoreInt8{..}|StoreInt16{..}|StoreInt32{..}
-            |StoreFloat{..}|StoreDouble{..}|Add{..}|Sub{..}|Mul{..}|Div{..}
+            |StoreFloat{..}|StoreDouble{..}|Add{..}|Sub{..}|Mul{..}|Div{..}|Mod{..}
             |Inc{..}|Dec{..}|Neg{..}|Pos{..}|Move{..}
             |LessThan{..}|LessThanOrEq{..}|GreaterThan{..}|GreaterThanOrEq{..}
             |Eq{..}|StrictEq{..}|NotEq{..}|StrictNotEq{..}
             |Jump{..}|JumpIfTrue{..}|JumpIfFalse{..}
             |JumpIfNotLessThan{..}|JumpIfNotLessThanOrEqual{..}
             |JumpIfNotGreaterThan{..}|JumpIfNotGreaterThanOrEqual{..}|JumpIfNotEqual{..}
-            |IncrementLoopIteration|Return|GetPropertyByName{..}|SetPropertyByName{..}|DefineOwnPropertyByName{..}|StoreEmptyObject{..}|StoreUndefined{..}|StoreNull{..}|StoreNan{..}|StoreTrue{..}|StoreFalse{..}|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
+            |IncrementLoopIteration|Return|GetPropertyByName{..}|GetLengthProperty{..}|GetPropertyByValue{..}|SetPropertyByName{..}|DefineOwnPropertyByName{..}|StoreEmptyObject{..}|StoreUndefined{..}|StoreNull{..}|StoreNan{..}|StoreTrue{..}|StoreFalse{..}|CheckReturn|GetArgument{..}|PushFromRegister{..}|PopIntoRegister{..}|SetAccumulator{..}|SetRegisterFromAccumulator{..} => {}
             _ => return None,
         }
     }
@@ -104,6 +104,9 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
     builder.symbol("veyra_jit_get_property", jit_get_property as *const u8);
     builder.symbol("veyra_jit_set_property", jit_set_property as *const u8);
     builder.symbol("veyra_jit_define_property", jit_define_property as *const u8);
+    builder.symbol("veyra_jit_get_length", jit_get_length as *const u8);
+    builder.symbol("veyra_jit_get_index", jit_get_index as *const u8);
+    builder.symbol("veyra_jit_mod", jit_mod as *const u8);
     let mut module = JITModule::new(builder);
     let mut sp_sig = module.make_signature();
     for _ in 0..4 { sp_sig.params.push(AbiParam::new(types::I64)); }
@@ -126,6 +129,17 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
     st_sig.returns.push(AbiParam::new(types::I64));
     let st_id = module.declare_function("veyra_jit_set_property", Linkage::Import, &st_sig).ok()?;
     let df_id = module.declare_function("veyra_jit_define_property", Linkage::Import, &st_sig).ok()?;
+    // JIT-27b: length shares the get-by-name signature (f64,i64)->f64.
+    let gl_id = module.declare_function("veyra_jit_get_length", Linkage::Import, &gp_sig).ok()?;
+    let mut gi_sig = module.make_signature();
+    for _ in 0..3 { gi_sig.params.push(AbiParam::new(types::F64)); }
+    gi_sig.returns.push(AbiParam::new(types::F64));
+    let gi_id = module.declare_function("veyra_jit_get_index", Linkage::Import, &gi_sig).ok()?;
+    let mut md_sig = module.make_signature();
+    md_sig.params.push(AbiParam::new(types::F64));
+    md_sig.params.push(AbiParam::new(types::F64));
+    md_sig.returns.push(AbiParam::new(types::F64));
+    let md_id = module.declare_function("veyra_jit_mod", Linkage::Import, &md_sig).ok()?;
     let mut ctx = module.make_context();
     ctx.func.signature.params.push(AbiParam::new(types::I64));
     ctx.func.signature.returns.push(AbiParam::new(types::I32));
@@ -141,6 +155,9 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
         let gp_ref = module.declare_func_in_func(gp_id, b.func);
         let st_ref = module.declare_func_in_func(st_id, b.func);
         let df_ref = module.declare_func_in_func(df_id, b.func);
+        let gl_ref = module.declare_func_in_func(gl_id, b.func);
+        let gi_ref = module.declare_func_in_func(gi_id, b.func);
+        let md_ref = module.declare_func_in_func(md_id, b.func);
         // Spill-all: one stack slot per register, loaded from / stored to regs[].
         let total = register_file_len(register_count);
         // A5: one native-only budget slot past the register file.
@@ -188,7 +205,7 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
             for (_, ins) in &instrs {
                 use Instruction::*;
                 let dst = match ins {
-                    Add{dst,..}|Sub{dst,..}|Mul{dst,..}|Div{dst,..}|Inc{dst,..}|Dec{dst,..}|Move{dst,..}
+                    Add{dst,..}|Sub{dst,..}|Mul{dst,..}|Div{dst,..}|Mod{dst,..}|Inc{dst,..}|Dec{dst,..}|Move{dst,..}
                     |StoreUndefined{dst}|StoreNan{dst} => Some(reg(*dst)),
                     Neg{value}|Pos{value} => Some(reg(*value)),
                     _ => None,
@@ -250,6 +267,27 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                 b.ins().jump(next, &[]);
             }}}
             use cranelift_codegen::ir::condcodes::FloatCC as FCC;
+            // JIT-27b: shared helper-result sentinel handling for
+            // length/index (same top-16 masked/kind-5 range as the
+            // JIT-23 get): masked result deopts at this pc before
+            // dst is written, plain numeric stores and continues.
+            macro_rules! helper_result { ($v:expr, $dst:expr) => {{
+                let v = $v;
+                let bits = b.ins().bitcast(types::I64, MachMemFlags::new(), v);
+                let top = b.ins().ushr_imm(bits, 48);
+                let ge = b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, top, 0xFFF9);
+                let le = b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, top, 0xFFFD);
+                let bad_flag = b.ins().band(ge, le);
+                let good = b.create_block(); let bad = b.create_block();
+                b.ins().brif(bad_flag, bad, &[], good, &[]);
+                b.switch_to_block(bad);
+                let pcv = b.ins().f64const(*pc as f64);
+                b.ins().stack_store(types::I64, pcv, slots[register_count+DEOPT_SLOT], 0);
+                b.ins().jump(exit, &[]);
+                b.switch_to_block(good);
+                b.ins().stack_store(types::I64, v, slots[reg(*$dst)], 0);
+                b.ins().jump(next, &[]);
+            }}}
             match ins {
                 StoreZero{dst} => { let v=b.ins().f64const(0.0); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 StoreOne{dst} => { let v=b.ins().f64const(1.0); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
@@ -262,6 +300,17 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                 Sub{dst,lhs,rhs} => bin!(dst,lhs,rhs,fsub),
                 Mul{dst,lhs,rhs} => bin!(dst,lhs,rhs,fmul),
                 Div{dst,lhs,rhs} => bin!(dst,lhs,rhs,fdiv),
+                Mod{dst,lhs,rhs} => {
+                    // JIT-27b: no Cranelift f64 frem; helper is the
+                    // exact platform fmod (fork rem_fast). Operand
+                    // numeric by guard, result always numeric.
+                    let lv = load(&mut b,&slots,reg(*lhs));
+                    let rv = load(&mut b,&slots,reg(*rhs));
+                    let call = b.ins().call(md_ref, &[lv, rv]);
+                    let v = b.inst_results(call)[0];
+                    b.ins().stack_store(types::I64, v, slots[reg(*dst)], 0);
+                    b.ins().jump(next, &[]);
+                }
                 Inc{dst,src} => { let v=load(&mut b,&slots,reg(*src)); let one=b.ins().f64const(1.0); let v=b.ins().fadd(v,one); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 Dec{dst,src} => { let v=load(&mut b,&slots,reg(*src)); let one=b.ins().f64const(1.0); let v=b.ins().fsub(v,one); b.ins().stack_store(types::I64, v,slots[reg(*dst)],0); b.ins().jump(next,&[]); }
                 Neg{value} => { let v=load(&mut b,&slots,reg(*value)); let v=b.ins().fneg(v); b.ins().stack_store(types::I64, v,slots[reg(*value)],0); b.ins().jump(next,&[]); }
@@ -407,6 +456,27 @@ pub fn compile_osr_masked(bytecode: &Bytecode, bytecode_len: usize, register_cou
                     b.switch_to_block(good);
                     b.ins().stack_store(types::I64, v, slots[reg(*dst)], 0);
                     b.ins().jump(next, &[]);
+                }
+                GetLengthProperty{dst,value,ic_index} => {
+                    // JIT-27b: helper reads array/string/ordinary
+                    // numeric length or returns the sentinel;
+                    // masked deopts at this pc, interpreter
+                    // re-executes get_by_name::<true> exactly.
+                    let recv = load(&mut b,&slots,reg(*value));
+                    let ic = b.ins().iconst(types::I64, usize::from(*ic_index) as i64);
+                    let call = b.ins().call(gl_ref, &[recv, ic]);
+                    helper_result!(b.inst_results(call)[0], dst);
+                }
+                GetPropertyByValue{dst,key,receiver,object} => {
+                    // JIT-27b: all argument slots load before the
+                    // call, so dst aliasing key/receiver/object is
+                    // safe. Helper returns dense numeric element
+                    // or the sentinel; masked deopts at this pc.
+                    let recv = load(&mut b,&slots,reg(*receiver));
+                    let obj = load(&mut b,&slots,reg(*object));
+                    let k = load(&mut b,&slots,reg(*key));
+                    let call = b.ins().call(gi_ref, &[recv, obj, k]);
+                    helper_result!(b.inst_results(call)[0], dst);
                 }
                 SetPropertyByName{value,object,ic_index} => {
                     // JIT-25/26: helper stores own data writable or

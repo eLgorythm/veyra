@@ -19,7 +19,7 @@ use std::collections::HashSet;
 fn use_def(ins: &Instruction, rc: usize) -> (Vec<usize>, Option<usize>) {
     use Instruction::*;
     match ins {
-        Add{dst,lhs,rhs}|Sub{dst,lhs,rhs}|Mul{dst,lhs,rhs}|Div{dst,lhs,rhs}
+        Add{dst,lhs,rhs}|Sub{dst,lhs,rhs}|Mul{dst,lhs,rhs}|Div{dst,lhs,rhs}|Mod{dst,lhs,rhs}
         |LessThan{dst,lhs,rhs}|LessThanOrEq{dst,lhs,rhs}
         |GreaterThan{dst,lhs,rhs}|GreaterThanOrEq{dst,lhs,rhs}
         |Eq{dst,lhs,rhs}|StrictEq{dst,lhs,rhs}
@@ -37,7 +37,10 @@ fn use_def(ins: &Instruction, rc: usize) -> (Vec<usize>, Option<usize>) {
         |StoreTrue{dst}|StoreFalse{dst}|PopIntoRegister{dst}
         |SetRegisterFromAccumulator{dst} => (vec![], Some(reg(*dst))),
         GetArgument{dst,..} => (vec![], Some(reg(*dst))),
-        GetPropertyByName{dst,value,..} => (vec![reg(*value)], Some(reg(*dst))),
+        GetPropertyByName{dst,value,..}|GetLengthProperty{dst,value,..} => (vec![reg(*value)], Some(reg(*dst))),
+        // JIT-27b: index reads key+receiver+object observably.
+        GetPropertyByValue{dst,key,receiver,object} =>
+            (vec![reg(*key), reg(*receiver), reg(*object)], Some(reg(*dst))),
         SetPropertyByName{value,object,..} => (vec![reg(*value), reg(*object)], None),
         // JIT-26: DefineOwn reads object+value observably; an alloc
         // only DefineOwn'd is never eliminated in tier-2 (create is
@@ -74,6 +77,7 @@ fn can_deopt(ins: &Instruction) -> bool {
         | LessThan{..}|LessThanOrEq{..}|GreaterThan{..}|GreaterThanOrEq{..}
         | Eq{..}|NotEq{..}
         | GetPropertyByName{..}|SetPropertyByName{..}|DefineOwnPropertyByName{..}
+        | GetLengthProperty{..}|GetPropertyByValue{..}
         | PushFromRegister{..}|PopIntoRegister{..}
         | StoreEmptyObject{..})
 }
