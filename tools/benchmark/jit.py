@@ -3,8 +3,10 @@
 Usage: python3 tools/benchmark/jit.py --jit-binary PATH --interp-binary PATH
        [--out jit-results.json] [--note "..."]
 Scenarios run via `veyra js-eval` on both binaries: hot arithmetic,
-alloc, property get/set, reentry (nested hot call), cold code below
-the tier-up threshold (must not regress). Warmup 2 + median-of-7.
+alloc, property get/set, length/index (JIT27b tier-1), temp-object
+set-create/literal (JIT25/26 helpers, scalar-replacement gate),
+reentry (nested hot call), cold code below the tier-up threshold
+(must not regress). Warmup 2 + median-of-7.
 Correctness: both binaries must print the same result per scenario."""
 import argparse, datetime, json, os, platform, socket, statistics, subprocess, pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -14,6 +16,12 @@ SCENARIOS = {
  "jit-alloc": "function f(n){let s=0;for(let i=0;i<n;i++){const o={a:i,b:i+1};s+=o.a+o.b}return s} f(500000)",
  "jit-property-get": "const o={a:1,b:2,c:3,d:4}; function f(n){let s=0;for(let i=0;i<n;i++)s+=o.a+o.b+o.c+o.d;return s} f(1000000)",
  "jit-property-set": "const o={a:0}; function f(n){for(let i=0;i<n;i++)o.a=i;return o.a} f(1000000)",
+ "jit-length": "const a=[];for(let i=0;i<1024;i++)a.push(i); function f(n){let s=0;for(let i=0;i<n;i++)s+=a.length;return s} f(1000000)",
+ "jit-index": "const a=[];for(let i=0;i<1024;i++)a.push(i); function f(n){let s=0;for(let i=0;i<n;i++)s+=a[i%1024];return s} f(1000000)",
+ "jit-length-index": "const a=[];for(let i=0;i<1024;i++)a.push(i); function f(n){let s=0;for(let k=0;k<n;k++)for(let i=0;i<a.length;i++)s+=a[i];return s} f(2000)",
+ "jit-temp-set-create": "function f(n){let s=0;for(let i=0;i<n;i++){const o={};o.x=i;s+=o.x}return s} f(500000)",
+ "jit-temp-literal": "function f(n){let s=0;for(let i=0;i<n;i++){const o={x:i};s+=o.x}return s} f(500000)",
+ "jit-temp-literal4": "function f(n){let s=0;for(let i=0;i<n;i++){const o={a:i,b:i+1,c:i+2,d:i+3};s+=o.a+o.d}return s} f(500000)",
  "jit-reentry": "function g(x){return x*2+1} function f(n){let s=0;for(let i=0;i<n;i++)s+=g(i);return s} f(1000000)",
  "jit-cold": "let s=0; for(let i=0;i<100;i++)s+=i; s",
 }
