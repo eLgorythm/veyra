@@ -39,3 +39,9 @@ python3 tools/benchmark/all.py --jit-binary PATH --interp-binary PATH
 phase, reports blocked phases as skipped with a reason, and writes a
 combined JSON summary plus per-phase logs. See
 `docs/BENCHMARK_PLAN.md` for the 16-category map.
+
+The `jit` phase (`jit.py`, needs `--jit-binary` + `--interp-binary`
+built from the same basis) covers hot arithmetic/float, alloc,
+property get/set, length, index, length+index, temp-object
+set-create/literal/literal4, reentry, and cold code; both binaries
+must print identical results per scenario.
