@@ -9,6 +9,7 @@ mod bfcache;
 mod bidi_nodes;
 mod capped;
 mod dom;
+pub mod embed;
 mod frames;
 mod network;
 mod rendering;
