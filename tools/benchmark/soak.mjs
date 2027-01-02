@@ -33,9 +33,15 @@ server.on('exit', () => { crashes++; });
 try {
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`, { timeout: 10000 });
   const rssBefore = rss();
+  const mode = process.env.VEYRA_SOAK_MODE || 'normal';
   const pages = [];
   for (let i = 0; i < CONTEXTS; i++) {
     const ctx = await browser.newContext(); pages.push(await ctx.newPage());
+  }
+  if (mode !== 'normal') {
+    const bcdp = await browser.newBrowserCDPSession();
+    for (const id of (await bcdp.send('Target.getBrowserContexts')).browserContextIds)
+      await bcdp.send('Veyra.setRenderingMode', { browserContextId: id, mode });
   }
   const rssContexts = rss();
   const deadline = Date.now() + SECONDS * 1000; let round = 0;
@@ -47,7 +53,7 @@ try {
   }
   const rssEnd = rss();
   await browser.close();
-  console.log(JSON.stringify({ ok: true, seconds: SECONDS, contexts: CONTEXTS, rounds: round,
+  console.log(JSON.stringify({ ok: true, mode, binary: VEYRA, seconds: SECONDS, contexts: CONTEXTS, rounds: round,
     navigations, crashes, rss_before_mb: rssBefore, rss_contexts_mb: rssContexts,
     rss_end_mb: rssEnd, rss_peak_mb: Math.max(...samples.map((s) => s.rss_mb || 0)),
     per_context_mb: rssContexts && rssBefore ? +((rssContexts - rssBefore) / CONTEXTS).toFixed(2) : null,

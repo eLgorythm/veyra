@@ -112,6 +112,13 @@ impl PaintEngine {
         self.dirty
     }
 
+    /// Whether `paint(tree)` would rebuild (M273 metrics).
+    pub fn will_rebuild(&self, tree: &LayoutTree) -> bool {
+        let ptr = tree.root.as_ref().map_or(0, |r| r as *const _ as usize);
+        self.dirty || self.cached_list.is_none()
+            || ptr != self.cached_tree_ptr || tree.viewport != self.cached_viewport
+    }
+
     /// Paint the layout tree, rebuilding the display list only when
     /// dirty or when the tree changed. Returns the cached list.
     ///

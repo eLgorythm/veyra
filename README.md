@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M272 (2027-01-01).**
+> **Development status: work in progress, milestone M273 (2027-01-02, parent verification pending).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -135,13 +135,13 @@ Compatibility numbers below are test results with provenance, not browser
 compatibility percentages. Test coverage, pass rates, spec compliance, and
 real-world site compatibility are different measurements.
 
-- Capability matrix: **146 milestones verified** (M272).
+- Capability matrix: **146 milestones verified** (M272; M273 built, parent verification pending).
 - JS compatibility suite: **149 + 149 + 6** checks green on CDP and BiDi
-  paths (M272).
-- Regression suite: **487/488** scripts (M272, non-external effective; 487/490 with external timeouts).
+  paths (M273).
+- Regression suite: **488/489** scripts (M273, non-external effective; 488/492 with external timeouts).
 - WPT html5lib tree-construction: **1344/1692 (79.4%)** at last measurement.
-- Unit/integration battery: **2196 / 2218 / 2196** (default / real-text /
-  no-default-features configurations, M272).
+- Unit/integration battery: **2201 / 2223 / 2201** (default / real-text /
+  no-default-features configurations, M273).
 
 Known major gaps: WebGL, WebAssembly, `document.write`,
 GPU rendering, disk persistence, HTTP/3, brotli. See
@@ -183,11 +183,11 @@ raw protocol checks, and the JS compatibility suite.
 
 | Milestone | Date | What landed |
 |---|---|---|
-| M268 | 2026-12-30 | Small-fix batch + hash-filter: popstate, pointer capture, getHTML, cookieStore, CompressionStream |
 | M269 | 2026-12-30 | Invalidation tier 0: sheets/DOM dirty, persistent style engine, :has subtree hash, layout skip |
 | M270 | 2026-12-31 | Service worker disk tier 1: register/lifecycle/fetch/message, caches on disk, documents always revalidate |
 | M271 | 2027-01-01 | Automation: SW subresource interception (img/script/link), BiDi print (PDF) + setBypassCSP (64/69) |
 | M272 | 2027-01-01 | Paint damage tier 1: chunk-diff damage rects, per-rect patch raster, occlusion skip |
+| M273 | 2027-01-02 | Headless rendering optimization: per-context headless-lite, deferred layout, paint/composite elimination, metrics |
 
 ## Project Structure
 
