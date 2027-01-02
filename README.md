@@ -14,7 +14,7 @@ bindings are implemented in this repository. JavaScript execution is provided
 by the embedded [Boa](https://boajs.dev/) engine; everything above the
 language runtime — the browser environment — is Veyra's own code.
 
-> **Development status: work in progress, milestone M274 (2027-01-02, parent verification pending).**
+> **Development status: work in progress, milestone M274 (2027-01-02, DONE, parent-verified).**
 > Veyra is not production-ready and does not claim full compatibility with
 > any browser or automation framework. Known gaps are tracked honestly in
 > [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
@@ -135,7 +135,7 @@ Compatibility numbers below are test results with provenance, not browser
 compatibility percentages. Test coverage, pass rates, spec compliance, and
 real-world site compatibility are different measurements.
 
-- Capability matrix: **147 milestones verified** (M273; M274 built, parent verification pending).
+- Capability matrix: **148 milestones verified** (M274, DONE, parent-verified).
 - JS compatibility suite: **149 + 149 + 6** checks green on CDP and BiDi
   paths (M274).
 - Regression suite: **489/491** scripts (M274, non-external effective; 489/494 with external timeouts).
