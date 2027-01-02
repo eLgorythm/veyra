@@ -26,7 +26,7 @@ pub use computed::{
     adopted_list_ref, adopted_sheets_of, attach_sheet_state, collect_author_stylesheets,
     collect_author_stylesheets_ordered, materialize_for_cascade, parse_inline_style_for,
     sheet_state_of, style_element_sheet, sync_owner_attrs, user_agent_stylesheet, AuthorSheet,
-    ComputedStyle, ExternalStylesheet, StyleEngine, StyleMap,
+    style_identity, ComputedStyle, ExternalStylesheet, StyleEngine, StyleMap,
 };
 pub use matching::{
     matches_pseudo_element, matches_selector, matches_selector_ctx, matches_selector_list,

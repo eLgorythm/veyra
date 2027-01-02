@@ -998,6 +998,8 @@ mod tests {
             viewport: LayoutSize::new(800.0, 600.0),
             measurer,
             root_font_size: 16.0,
+            reuse: None,
+            measurer_id: 0,
         }
     }
 

@@ -19,6 +19,7 @@ pub mod build;
 pub mod flex;
 pub mod geometry;
 pub mod grid;
+pub mod incremental;
 pub mod inline;
 pub mod layout;
 pub mod lengths;
@@ -27,9 +28,10 @@ pub mod text;
 pub mod tree;
 
 pub use geometry::{BoxModel, EdgeSizes, LayoutPoint, LayoutRect, LayoutSize, Px};
+pub use incremental::{ReuseCache, ReuseStats};
 pub use layout::{
-    layout_document, layout_document_with_intrinsic, LayoutConstraints, LayoutContext,
-    LayoutEngine,
+    layout_document, layout_document_with_intrinsic, layout_document_with_reuse,
+    LayoutConstraints, LayoutContext, LayoutEngine,
 };
 pub use probe_stats::{
     phase_stats, probe_stats, reset_phase_stats, reset_probe_stats, sub_stats,

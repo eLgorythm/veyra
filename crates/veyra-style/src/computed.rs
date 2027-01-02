@@ -1307,7 +1307,7 @@ fn feed_unit(h: &mut FxHasher, unit: &LengthUnit) {
 /// byte-identical (modulo a 64-bit FxHash collision; `compute_map`
 /// resolves hits by full content equality, so collisions are
 /// harmless).
-pub(crate) fn style_identity(style: &ComputedStyle) -> u64 {
+pub fn style_identity(style: &ComputedStyle) -> u64 {
     let mut h = FxHasher::default();
     let mut values: Vec<(&PropertyId, &Rc<CssValue>)> = style.values.iter().collect();
     values.sort_by(|a, b| a.0.cmp(b.0));

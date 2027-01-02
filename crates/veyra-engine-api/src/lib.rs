@@ -6037,6 +6037,14 @@ impl Engine {
             ("LayoutForced".to_string(), g(|s| s.forced.get())),
             ("LayoutForcedOutput".to_string(), g(|s| s.forced_output.get())),
             ("LayoutExecution".to_string(), self.layout_engine.layout_count as f64),
+            // M275: incremental-layout reuse accounting of the
+            // most recent rebuild (real counts from the reuse
+            // cache; zero before the first rebuild).
+            ("LayoutReusedNodes".to_string(), self.layout_engine.reuse_stats().reused_nodes as f64),
+            ("LayoutReusedSubtrees".to_string(), self.layout_engine.reuse_stats().reused_subtrees as f64),
+            ("LayoutReuseHits".to_string(), self.layout_engine.reuse_stats().hits as f64),
+            ("LayoutReuseMisses".to_string(), self.layout_engine.reuse_stats().misses as f64),
+            ("LayoutTotalNodes".to_string(), self.layout_engine.tree().map(|t| t.element_count()).unwrap_or(0) as f64),
             ("PaintExecution".to_string(), g(|s| s.paint_exec.get())),
             ("PaintSkipped".to_string(), g(|s| s.paint_skipped.get())),
             ("CompositingExecution".to_string(), g(|s| s.composite_exec.get())),
@@ -6048,6 +6056,13 @@ impl Engine {
             ("LastRasterPixels".to_string(), last_raster as f64),
             ("TotalRasterPixels".to_string(), total_raster as f64),
         ]
+    }
+
+    /// M275: `performance_metrics` for the active tab (BiDi
+    /// extension surface; CDP passes its target id).
+    pub fn performance_metrics_active(&self) -> Vec<(String, f64)> {
+        let tab_id = self.browser.active_tab().id;
+        self.performance_metrics(tab_id)
     }
 
     /// Fire due timers and drain microtask jobs. The caller drives

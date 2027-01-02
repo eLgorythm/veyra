@@ -113,6 +113,16 @@ pub struct LayoutNode {
     /// applied in a final pass so siblings are not affected and
     /// fixed-position descendants do not move with the ancestor).
     pub relative_offset: LayoutPoint,
+    /// M275 incremental-layout fingerprint of this subtree
+    /// (see `incremental::annotate`); `(0, 0)` when the tree
+    /// was built without annotation (full-layout oracle path).
+    pub reuse_fp: (u64, u64),
+    /// Layout-node count of this subtree (M275).
+    pub reuse_nodes: u32,
+    /// True when this subtree must never be transplanted
+    /// (out-of-flow descendant with an external containing
+    /// block — M275).
+    pub reuse_blocked: bool,
 }
 
 impl LayoutNode {
@@ -135,6 +145,9 @@ impl LayoutNode {
             intrinsic_size: None,
             baseline: 0.0,
             relative_offset: LayoutPoint::new(0.0, 0.0),
+            reuse_fp: (0, 0),
+            reuse_nodes: 0,
+            reuse_blocked: false,
         }
     }
 

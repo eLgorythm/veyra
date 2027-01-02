@@ -922,6 +922,10 @@ pub enum EngineCommand {
         target_id: u64,
         reply: oneshot::Sender<Vec<(String, f64)>>,
     },
+    /// M275: performance metrics for the active tab (BiDi).
+    PerformanceMetricsActive {
+        reply: oneshot::Sender<Vec<(String, f64)>>,
+    },
     /// Route a frame id to its owning tab (M179): `None` =
     /// not a live frame.
     ResolveFrame {
@@ -2582,6 +2586,12 @@ impl EngineActor {
         target_id: u64,
     ) -> Option<Vec<(String, f64)>> {
         self.call(|reply| EngineCommand::PerformanceMetrics { target_id, reply })
+            .await
+    }
+
+    /// M275: performance metrics for the active tab.
+    pub async fn performance_metrics_active(&self) -> Option<Vec<(String, f64)>> {
+        self.call(|reply| EngineCommand::PerformanceMetricsActive { reply })
             .await
     }
 
@@ -4510,6 +4520,9 @@ fn engine_thread_main(
             }
             EngineCommand::PerformanceMetrics { target_id, reply } => {
                 let _ = reply.send(engine.performance_metrics(target_id));
+            }
+            EngineCommand::PerformanceMetricsActive { reply } => {
+                let _ = reply.send(engine.performance_metrics_active());
             }
             EngineCommand::ResolveFrame { frame_id, reply } => {
                 let _ = reply.send(engine.frame_tab(frame_id));

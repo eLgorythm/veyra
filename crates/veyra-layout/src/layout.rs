@@ -12,6 +12,7 @@
 //! the parent is not a flow-root/flex container. Empty blocks and
 //! self-collapsing margins are NOT implemented.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -45,6 +46,11 @@ pub struct LayoutContext<'a> {
     pub viewport: LayoutSize,
     pub measurer: &'a dyn TextMeasurer,
     pub root_font_size: f32,
+    /// M275: clean-subtree reuse cache for this pass. `None`
+    /// on the full-layout oracle path (`layout_document`).
+    pub reuse: Option<&'a RefCell<crate::incremental::ReuseCache>>,
+    /// M275: identity probe of `measurer` (reuse key input).
+    pub measurer_id: u64,
 }
 
 /// Containing block for a box: its content rect (origin + size for
@@ -186,7 +192,98 @@ fn phase_for_node(node: &LayoutNode) -> crate::probe_stats::Phase {
     }
 }
 
+/// M275 wrapper: clean-subtree transplant around the full
+/// layout algorithm (`layout_node_inner`). Reuse only inside
+/// a pass a forced boundary already triggered — headless-lite
+/// deferral (M273) is upstream of here and untouched.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_node(
+    node: &mut LayoutNode,
+    ctx: &LayoutContext,
+    cb: &Cb,
+    constraints: &LayoutConstraints,
+    parent_font_size: f32,
+    parent_weight: u16,
+    override_w: Option<f32>,
+    override_h: Option<f32>,
+    forced_xy: Option<LayoutPoint>,
+    forced_y: Option<f32>,
+) {
+    let key = if let Some(cache) = ctx.reuse.filter(|_| {
+        node.display != Display::None
+            && node.text.is_none()
+            && crate::incremental::eligible(node)
+    }) {
+        // Style content identity at entry: layout-time style
+        // mutation (margin zeroing) is part of the key, so a
+        // mutated entry can only hit an identically mutated
+        // cached entry.
+        let style_id = cache.borrow_mut().style_identity(&node.style);
+        Some(crate::incremental::make_key(
+            node.reuse_fp,
+            crate::incremental::inputs_hash(
+                cb.content.width,
+                cb.content.height,
+                cb.positioned_padding.width,
+                cb.positioned_padding.height,
+                constraints.available_width,
+                constraints.available_height,
+                parent_font_size,
+                parent_weight,
+                override_w,
+                override_h,
+                forced_xy.is_some(),
+                forced_y.is_some(),
+                ctx.viewport.width,
+                ctx.viewport.height,
+                ctx.root_font_size,
+                style_id,
+                ctx.measurer_id,
+            ),
+        ))
+    } else {
+        None
+    };
+    if let (Some(key), Some(cache)) = (key, ctx.reuse) {
+        if let Some(transplant) = cache.borrow_mut().take(
+            key,
+            (cb.content.x, cb.content.y),
+            forced_xy.map(|p| (p.x, p.y)),
+            forced_y,
+        ) {
+            *node = transplant;
+            return;
+        }
+        cache.borrow_mut().note_miss();
+    }
+    layout_node_inner(
+        node,
+        ctx,
+        cb,
+        constraints,
+        parent_font_size,
+        parent_weight,
+        override_w,
+        override_h,
+        forced_xy,
+        forced_y,
+    );
+    if let (Some(key), Some(cache)) = (key, ctx.reuse) {
+        // Store the pre-relative-shift, pre-anchor subtree;
+        // final passes apply exactly once on a transplant,
+        // exactly as on this fresh layout.
+        cache.borrow_mut().store(
+            key,
+            node,
+            (cb.content.x, cb.content.y),
+            forced_xy.map(|p| (p.x, p.y)),
+            forced_y,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_node_inner(
     node: &mut LayoutNode,
     ctx: &LayoutContext,
     cb: &Cb,
@@ -1293,12 +1390,49 @@ pub fn layout_document_with_intrinsic(
     measurer: &dyn TextMeasurer,
     intrinsic: &HashMap<usize, (u32, u32)>,
 ) -> LayoutTree {
+    layout_document_inner(doc, styles, viewport, measurer, intrinsic, None)
+}
+
+/// M275: like `layout_document_with_intrinsic`, but clean
+/// subtrees from previous passes may be transplanted from
+/// `cache` instead of re-laid-out. Geometry is identical to
+/// the full-layout oracle (`layout_document`); the cache is
+/// an optimization only, keyed on every geometry input.
+pub fn layout_document_with_reuse(
+    doc: &Document,
+    styles: &StyleMap,
+    viewport: LayoutSize,
+    measurer: &dyn TextMeasurer,
+    intrinsic: &HashMap<usize, (u32, u32)>,
+    cache: &RefCell<crate::incremental::ReuseCache>,
+) -> LayoutTree {
+    layout_document_inner(doc, styles, viewport, measurer, intrinsic, Some(cache))
+}
+
+fn layout_document_inner(
+    doc: &Document,
+    styles: &StyleMap,
+    viewport: LayoutSize,
+    measurer: &dyn TextMeasurer,
+    intrinsic: &HashMap<usize, (u32, u32)>,
+    reuse: Option<&RefCell<crate::incremental::ReuseCache>>,
+) -> LayoutTree {
     let root_font_size = doc
         .document_element()
         .and_then(|html| styles.get(&html))
         .map(|style| resolve_font_size(style, 16.0, 16.0))
         .unwrap_or(16.0);
-    let ctx = LayoutContext { viewport, measurer, root_font_size };
+    let ctx = LayoutContext {
+        viewport,
+        measurer,
+        root_font_size,
+        reuse,
+        measurer_id: if reuse.is_some() {
+            crate::incremental::measurer_id(measurer)
+        } else {
+            0
+        },
+    };
     // M12 Fase A: tree build is its own phase (the M11 share
     // comparison), the rest of this function is the document-level
     // pass phase (exclusive of tree build and of child phases).
@@ -1309,6 +1443,11 @@ pub fn layout_document_with_intrinsic(
     let Some(mut root) = root_opt else {
         return LayoutTree { root: None, viewport };
     };
+    if let Some(cache) = reuse {
+        // M275: fingerprint the fresh tree once, bottom-up,
+        // before any layout mutation of styles.
+        crate::incremental::annotate(&mut root, &mut cache.borrow_mut());
+    }
     let _pass = crate::probe_stats::PhaseTimer::new(crate::probe_stats::Phase::Layout);
     // The root has no parent to apply its top margin, so its
     // collapsed top margin (html/body/first-child chain) offsets the
@@ -1354,6 +1493,8 @@ pub struct LayoutEngine {
     /// set by the engine from its image cache. Changing them marks
     /// the engine dirty, so the next layout rebuilds the tree.
     intrinsic_sizes: HashMap<usize, (u32, u32)>,
+    /// M275: clean-subtree reuse cache across rebuilds.
+    reuse_cache: RefCell<crate::incremental::ReuseCache>,
 }
 
 impl LayoutEngine {
@@ -1367,7 +1508,21 @@ impl LayoutEngine {
             cached_style_version: u64::MAX,
             cached_viewport: LayoutSize::zero(),
             intrinsic_sizes: HashMap::new(),
+            reuse_cache: RefCell::new(crate::incremental::ReuseCache::new()),
         }
+    }
+
+    /// M275: reuse accounting of the most recent rebuild
+    /// (hits/misses/reused nodes). Zero before the first
+    /// rebuild.
+    pub fn reuse_stats(&self) -> crate::incremental::ReuseStats {
+        self.reuse_cache.borrow().last
+    }
+
+    /// M275: cumulative reuse accounting since the cache was
+    /// last cleared (document change).
+    pub fn reuse_stats_total(&self) -> crate::incremental::ReuseStats {
+        self.reuse_cache.borrow().total
     }
 
     pub fn mark_dirty(&mut self) {
@@ -1383,6 +1538,13 @@ impl LayoutEngine {
     /// field and is never touched.
     pub fn drop_tree(&mut self) {
         self.tree = None;
+        // M275: the reuse cache deliberately SURVIVES
+        // drop_tree — the engine drops the tree on every
+        // style recompute (M47), which is exactly the
+        // mutation path incremental layout serves. Cached
+        // clones pin old styles, bounded by the cache's
+        // node cap; a document change clears it in
+        // `layout()` before the next rebuild.
     }
 
     /// Replace the decoded `<img>` intrinsic-size map (DOM-node
@@ -1415,12 +1577,20 @@ impl LayoutEngine {
             && self.cached_style_version == style_version
             && self.cached_viewport == self.viewport;
         if !clean {
-            let tree = layout_document_with_intrinsic(
+            // M275: a different document root (navigation)
+            // invalidates every cached subtree; same-document
+            // rebuilds reuse clean subtrees.
+            if self.cached_doc_ptr != 0 && self.cached_doc_ptr != ptr {
+                self.reuse_cache.borrow_mut().clear();
+            }
+            self.reuse_cache.borrow_mut().begin_pass();
+            let tree = layout_document_with_reuse(
                 doc,
                 styles,
                 self.viewport,
                 measurer,
                 &self.intrinsic_sizes,
+                &self.reuse_cache,
             );
             self.tree = Some(tree);
             self.cached_doc_ptr = ptr;
